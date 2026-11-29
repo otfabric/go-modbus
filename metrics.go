@@ -87,23 +87,37 @@ type AttemptMetrics interface {
 // any value from 0 to 255 can arrive. A method that does not return normally
 // is stopped there and logged at error level with its stack, as for a handler
 // method; the request is then served and answered as if the method had
-// returned, and the other methods are still called for it.
+// returned, and the other methods are still called for it. A method that
+// calls runtime.Goexit ends the connection (CloseCallbackExited); the
+// request's outcome is then reported to OnError with ErrCallbackExited.
 //
 // A method may call Stop or Shutdown on the server that calls it; see
 // RequestHandler.
+//
+// The optional extensions below are found by type assertion on
+// ServerConfig.Metrics: a type that wraps a ServerMetrics must implement and
+// forward the ones of the value it wraps, or the server does not see them
+// (Server.MetricsExtensions says which it found).
 type ServerMetrics interface {
-	// OnRequest is called immediately before the handler is invoked.
-	// unitID and functionCode identify the incoming request.
+	// OnRequest is called once for every request the server read, as soon as
+	// it was framed: before the server checked it, asked
+	// ServerConfig.Authorizer about it or handed it to a handler. A request
+	// it reports may be malformed, of a function code no handler serves, or
+	// refused; it is not a record that a handler ran. unitID and
+	// functionCode are as the client sent them.
 	OnRequest(unitID uint8, functionCode FunctionCode)
 
-	// OnResponse is called after the handler returns without error.
-	// duration is the handler execution time.
+	// OnResponse is called after the handler returned without error, before
+	// the response is written. duration runs from OnRequest: the checks and
+	// the authorizer are part of it.
 	OnResponse(unitID uint8, functionCode FunctionCode, duration time.Duration)
 
-	// OnError is called when the handler returns an error, and when the server
-	// answers with an exception of its own: ErrIllegalFunction for a function
-	// code it does not serve, ErrServerDeviceFailure for a response too large
-	// to send. duration is the handler execution time.
+	// OnError is called when the handler returns an error, when the server
+	// answers with an exception of its own (ErrIllegalFunction for a
+	// function code it does not serve, ErrServerDeviceFailure for a response
+	// too large to send, ErrIllegalDataValue for a malformed request), and
+	// for a request ServerConfig.Authorizer refused (an error matching
+	// ErrNotAuthorized). duration runs from OnRequest.
 	OnError(unitID uint8, functionCode FunctionCode, duration time.Duration, err error)
 }
 
@@ -209,12 +223,22 @@ const (
 	// in full within ServerConfig.FrameTimeout of its first byte (err wraps
 	// os.ErrDeadlineExceeded). Only with FrameTimeout set.
 	CloseFrameTimeout
+	// CloseByApplication is a connection the application closed with
+	// Server.CloseConnection: err is ErrConnectionClosed. Since v1.24.0.
+	CloseByApplication
+	// CloseCallbackExited is a connection closed because a callback the
+	// server ran on its goroutine (a handler method, ServerConfig.Authorizer,
+	// a method of ServerConfig.Metrics, the Logger, ServerConfig.PDUTap)
+	// called runtime.Goexit: err is ErrCallbackExited. The request in
+	// progress is not answered. Since v1.24.0.
+	CloseCallbackExited
 )
 
 // String returns the name of the reason ("client closed", "idle timeout",
 // "malformed frame", "protocol error", "write failed", "read failed", "server
-// stopped", "first request timeout", "frame timeout"), or "CloseReason(n)"
-// for a value without one.
+// stopped", "first request timeout", "frame timeout", "closed by
+// application", "callback exited"), or "CloseReason(n)" for a value without
+// one.
 func (r CloseReason) String() string {
 	switch r {
 	case CloseClientClosed:
@@ -235,6 +259,10 @@ func (r CloseReason) String() string {
 		return "first request timeout"
 	case CloseFrameTimeout:
 		return "frame timeout"
+	case CloseByApplication:
+		return "closed by application"
+	case CloseCallbackExited:
+		return "callback exited"
 	default:
 		return "CloseReason(" + strconv.Itoa(int(r)) + ")"
 	}

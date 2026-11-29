@@ -59,9 +59,14 @@ type ServerConfig struct {
 	// as soon as it is accepted, with the client's address: false closes it
 	// before anything is read from it, and ConnectionMetrics reports it as
 	// RejectNotAllowed. A refused connection takes no MaxClients slot. It runs
-	// on the goroutine that accepts connections, so it should return quickly;
-	// one that panics refuses the connection. A function serves as one through
-	// ClientFilterFunc.
+	// on the goroutine that accepts connections: every new connection waits
+	// for it, so it should return quickly. It is supplemental (it can only
+	// refuse) and grants admission to what follows, the TLS handshake and
+	// ServerConfig.ConnectionAuthorizer on tcp+tls, not to any request. One
+	// that panics or calls runtime.Goexit refuses the connection, and the
+	// server goes on accepting; a connection it allows after the server
+	// stopped is closed without being served. A function serves as one
+	// through ClientFilterFunc.
 	AllowClient ClientFilter
 	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
 	// the server serves at once from one remote host (the IP address of the
@@ -107,6 +112,21 @@ type ServerConfig struct {
 	ConnectionAuthorizer ConnectionAuthorizer
 	TLSServerCert        *tls.Certificate
 	TLSClientCAs         *x509.CertPool
+	// ConfigureTLS, when set, is asked once by NewServer to add to the TLS
+	// configuration a tcp+tls server uses for every connection (TLSServerCert,
+	// TLSClientCAs, tls.RequireAndVerifyClientCert, TLS 1.2 or later). It
+	// may add to it (cipher suites, curves, GetCertificate for a certificate
+	// that is rotated, VerifyPeerCertificate or VerifyConnection for checks of
+	// its own, which run during the handshake on the connection's goroutine)
+	// but not remove what MBAPS requires: NewServer returns a configuration
+	// error when the result does not require and verify a client certificate
+	// against a non-nil ClientCAs with TLS 1.2 or later, has no certificate,
+	// or sets GetConfigForClient. An error it returns is wrapped in the
+	// configuration error. The server keeps the configuration: it must not be
+	// changed after NewServer returns. Setting it on a tcp server is a
+	// configuration error. A function serves as one through
+	// TLSConfigurerFunc. Since v1.24.0.
+	ConfigureTLS TLSConfigurer
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
 	// from accept. Defaults to 10 s.
 	TLSHandshakeTimeout time.Duration
@@ -192,10 +212,14 @@ var ErrNoResponse = errors.New("modbus: no response")
 //
 // Each handler method receives a context that is cancelled when the client
 // disconnects (also while the handler is running; a client that merely shuts
-// down its sending side counts as disconnected) or the server stops. A handler
-// method that does not return normally is stopped there and logged at error
-// level with its stack; the client receives a ServerDeviceFailure exception
-// response, and the connection and the server go on.
+// down its sending side counts as disconnected), when the server stops and
+// when the application closes the connection (Server.CloseConnection). A
+// handler method that panics is stopped there and logged at error level with
+// its stack; the client receives a ServerDeviceFailure exception response,
+// and the connection and the server go on. One that calls runtime.Goexit
+// ends the connection's goroutine: the request is not answered, its outcome
+// is reported to ServerMetrics.OnError with ErrCallbackExited, and the
+// connection is closed (CloseCallbackExited); the server goes on.
 //
 // An error returned by a handler method is sent to the client as the matching
 // Modbus exception (ServerDeviceFailure when there is none), with one exception:
@@ -235,7 +259,9 @@ var ErrNoResponse = errors.New("modbus: no response")
 // still served on the caller's goroutine until the request in progress is
 // complete: that request is not answered (its connection is closed), its
 // handler is still called, with its context cancelled, when the call came
-// from OnRequest, and its outcome is reported to ServerMetrics as usual. Then
+// from OnRequest or OnAuthorizationDecision (but not when ServerConfig.
+// Authorizer is still to decide: a decision made after the stop refuses), and
+// its outcome is reported to ServerMetrics as usual. Then
 // no further request of the connection is dispatched and its goroutines end;
 // they may still write log entries. A Stop on any other goroutine (go
 // srv.Stop() from a handler, say) waits for them too, and so for the handler
@@ -355,8 +381,14 @@ type Server struct {
 	tlsPending []net.Conn
 	// pendingIDs holds the ConnectionID of every socket in tlsPending, for
 	// the report of one that is evicted.
-	pendingIDs    map[net.Conn]ConnectionID
+	pendingIDs map[net.Conn]ConnectionID
+	// conns holds every connection of tcpClients by its ConnectionID, for
+	// CloseConnection.
+	conns         map[ConnectionID]*serverConn
 	transportType transportType
+	// tlsConfig is the TLS configuration of a tcp+tls server, built by
+	// NewServer (see ServerConfig.ConfigureTLS) and never changed.
+	tlsConfig *tls.Config
 
 	// run is what the last Start created. The fields below it are copies of its
 	// members, written by Start under lock and kept after the server has stopped.
@@ -430,7 +462,11 @@ func (ms *Server) leave(run *serverRun) {
 	ms.lock.Unlock()
 }
 
-// Returns a new modbus server.
+// NewServer returns a new modbus server for conf and reqHandler, or a
+// *ConfigurationError for a configuration it cannot use. It copies conf: a
+// field changed after NewServer returns has no effect on the server. The
+// optional extensions of conf.Metrics are found here, once (see
+// Server.MetricsExtensions).
 func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	ms *Server, err error) {
 	if conf == nil {
@@ -487,6 +523,9 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		if ms.conf.ConnectionAuthorizer != nil {
 			return nil, newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
 		}
+		if ms.conf.ConfigureTLS != nil {
+			return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+		}
 		ms.transportType = modbusTCP
 
 	case "tcp+tls":
@@ -508,6 +547,9 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 			ms.logger.Errorf("missing CA/client certificates")
 			err = newConfigurationError("TLSClientCAs", "required for tcp+tls scheme")
 			return
+		}
+		if ms.tlsConfig, err = newServerTLSConfig(&ms.conf); err != nil {
+			return nil, err
 		}
 		ms.transportType = modbusTCPOverTLS
 
@@ -544,7 +586,7 @@ func (ms *Server) Start() (err error) {
 		ms.tcpListener = run.listener
 		// The accept loop is part of what Stop and Shutdown wait for.
 		run.wg.Add(1)
-		go ms.acceptTCPClients(run)
+		go ms.acceptTCPClients(run, nil)
 
 	default:
 		run.cancel()
@@ -562,6 +604,9 @@ func (ms *Server) Start() (err error) {
 // Shutdown gracefully shuts down the server. It stops accepting new
 // connections, cancels all per-connection contexts, closes client sockets,
 // and waits for the accept loop and the in-flight handler goroutines to exit.
+// A request a client sent ahead and the server had read but not yet
+// dispatched is not dispatched after the stop, and a decision that returns
+// after it refuses (see ErrDecisionEnded).
 // If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use
 // Stop() as a convenience wrapper that waits indefinitely.
 //

@@ -64,7 +64,26 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   verified certificate; setting it on a `tcp://` server is a configuration
   error. It runs after the TLS handshake completed, so a refused client has
   completed its handshake and sees its connection closed, not a TLS alert.
-  The library checks no CRL or OCSP itself: revocation is the authorizer's.
+  The library checks no CRL or OCSP itself: revocation is the application's,
+  in the authorizer or in a `VerifyConnection` set through `ConfigureTLS`
+  (since v1.24.0).
+- **A connection is authorized once.** `ConnectionAuthorizer` is not asked
+  again while the connection is open, also not when the client's certificate
+  expires or is revoked meanwhile. The application ends a connection it no
+  longer accepts with `Server.CloseConnection` (since v1.24.0); nothing does
+  it periodically.
+- **No deadline for a decision.** The server sets none for `AllowClient`,
+  `ConnectionAuthorizer` or `Authorizer`, and cannot stop one that ignores its
+  context. A decision that allows after the server stopped or the connection
+  was closed refuses (since v1.24.0), but a blocking one holds what it holds
+  until it returns: the accept loop for `AllowClient`, the connection's
+  `MaxClients` slot and per-host count for the others.
+- **TLS configuration within MBAPS.** `ConfigureTLS` (since v1.24.0) can add
+  to the `tls.Config` but not remove client-certificate verification on the
+  server, server verification on the client, or TLS 1.2 as the minimum, and
+  not choose a configuration per handshake (`GetConfigForClient`). Before
+  v1.24.0 neither the server nor the client accepted any TLS setting beyond
+  the certificate and the roots.
 - **Request sequence numbers are per connection.** `RequestSeq` (since
   v1.23.0) counts the requests the server read from one connection, from 1; it
   identifies a request only together with its `ConnectionID`, is not exchanged
@@ -75,7 +94,13 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   the decisions of `ServerConfig.Authorizer`; a request the server answers
   itself (malformed, unserved function code) is never decided and is reported
   through `ServerMetrics.OnError`, `ProtocolViolationMetrics` and
-  `ServerConfig.PDUTap` only.
+  `ServerConfig.PDUTap` only. The authorizer sees the addresses and quantities
+  a request writes, not the values: a decision on values is the handler's.
+- **Optional interfaces are found by type assertion.** The extensions of
+  `ServerMetrics` and `ClientMetrics` are found on the configured value once,
+  at construction; a wrapper that does not forward them hides them without an
+  error. `Server.MetricsExtensions` and `ClientInfo.MetricsExtensions` say
+  what was found (since v1.24.0).
 - **Per-host means per IP address.** Clients behind one NAT or proxy share a
   `MaxClientsPerHost` budget; an IPv6 client that rotates addresses within its
   prefix counts as several hosts.
@@ -197,8 +222,11 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   ([API.md § 3.2](API.md#32-lifecycle)). Only the first `Stop` or `Shutdown`
   waits: after a `Shutdown` whose context ended, nothing waits for the handlers
   that are still running.
-- The guard on the application's code stops a call that does not return
-  normally, not one that ends its goroutine with `runtime.Goexit`. The methods
+- The guard on the application's code stops a call that panics. A server
+  callback that calls `runtime.Goexit` cannot be stopped: its goroutine ends,
+  and the server releases what it held and reports it (`CloseCallbackExited`,
+  `ErrCallbackExited`; since v1.24.0). On the client, `runtime.Goexit` in a
+  callback ends the caller's goroutine. The methods
   of errors a `Config.Dialer` or its connections return, and the interfaces of
   `batch`, `sunspec` and `codec`, run on the caller's goroutine unguarded
   ([OBSERVABILITY.md](OBSERVABILITY.md#callbacks-that-do-not-return-normally)).

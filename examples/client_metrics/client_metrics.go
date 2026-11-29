@@ -54,6 +54,17 @@ type clientCounters struct {
 	lastConnection                      atomic.Uint64    // a ConnectionID, for a log line
 }
 
+// The extensions clientCounters implements, checked at compile time (the
+// client finds them by type assertion; see ClientInfo.MetricsExtensions).
+var (
+	_ modbus.ClientMetrics           = (*clientCounters)(nil)
+	_ modbus.AttemptMetrics          = (*clientCounters)(nil)
+	_ modbus.ResponseAnomalyMetrics  = (*clientCounters)(nil)
+	_ modbus.TLSHandshakeMetrics     = (*clientCounters)(nil)
+	_ modbus.ClientConnectionMetrics = (*clientCounters)(nil)
+	_ modbus.PDUTap                  = (*clientCounters)(nil)
+)
+
 // ClientMetrics: one call per client method, whatever its retries.
 func (c *clientCounters) OnRequest(_ uint8, fc modbus.FunctionCode) { c.requests[fc].Add(1) }
 func (c *clientCounters) OnResponse(_ uint8, fc modbus.FunctionCode, d time.Duration) {

@@ -1,5 +1,59 @@
 # go-modbus Releases
 
+## v1.24.0
+
+**Date:** 2026-11-29
+**Previous release:** v1.23.1
+
+Closes what the policy 1.7 review of v1.23.1 found in the server's decision points and observations (SEC-R02, OBS-R02 of otfabric/engineering): a callback that ends its goroutine now releases its connection, a decision that comes back after the server stopped no longer grants, an application can end what a connection authorizer granted, add to the TLS configuration within what MBAPS requires, and learn which optional metrics interfaces were found. Nothing changes on the wire. The behaviour changes are listed under Breaking: each is a fix where the old behaviour granted after a stop or contradicted the documentation. Without the new settings the request path allocates what it did in v1.23.1.
+
+### Added
+
+- `Server.CloseConnection(ConnectionID) bool`: closes one served connection, the way an application ends what `ServerConfig.ConnectionAuthorizer` granted (for a certificate that was revoked or expired while the connection was open) or a client it no longer serves. A request still being decided is refused; the requests read but not dispatched are not handled. Reported as the new `CloseByApplication` with `ErrConnectionClosed`. False for an ID the server does not serve.
+- `ServerConfig.ConfigureTLS` and `Config.ConfigureTLS` (also `TransportConfig.ConfigureTLS`), of the new `TLSConfigurer` interface with the adapter `TLSConfigurerFunc`: asked once, by `NewServer` or `New`, to add to the `tls.Config` the library builds for `tcp+tls` (suites, curves, `GetCertificate` or `GetClientCertificate` for rotation, `VerifyPeerCertificate`, `VerifyConnection`, a higher minimum version, another `ServerName` for the client). A result that removes what MBAPS requires is a configuration error: on the server a `ClientAuth` other than `RequireAndVerifyClientCert`, nil `ClientCAs`, `GetConfigForClient`, no certificate; on the client `InsecureSkipVerify`, nil `RootCAs`, an empty `ServerName`, no certificate; on both a version below TLS 1.2. So is the hook's own error, and setting it on another scheme. A hook can restrict whom the library trusts, never widen it.
+- `Server.MetricsExtensions()` (`ServerMetricsExtensions`) and `ClientInfo.MetricsExtensions` (`ClientMetricsExtensions`): which optional extensions of `ServerConfig.Metrics` and `Config.Metrics` the library found by type assertion, one field per interface. A wrapper that does not forward them hides them; this is how to see it at run time.
+- `CloseByApplication` (`"closed by application"`) and `CloseCallbackExited` (`"callback exited"`).
+- `ErrDecisionEnded`, `ErrCallbackExited`, `ErrConnectionClosed`.
+
+### Fixed
+
+- A callback that called `runtime.Goexit` on a connection's goroutine (a handler method, an authorizer, a method of `Metrics`, `PDUTap`, the `Logger`) left the socket open and held the connection's `MaxClients` and `MaxClientsPerHost` slots until `Stop`; the request got no answer and no decision was reported, although `AuthorizationDecisionEvent.Failed` was documented for it. The connection is now closed and its slots released: the decision is reported `Failed` with `ErrCallbackExited`, the request in progress goes to `ServerMetrics.OnError` with it, and the close is reported as `CloseCallbackExited`. A `ConnectionAuthorizer` that exits refuses the connection (`RejectNotAuthorized`). An `AllowClient` that exits ended the accept loop without a word, so that the server accepted nobody more; the loop is restarted and the connection refused (`RejectNotAllowed`).
+- After such a Goexit `OnConnectionClosed` and `ServerConnectionMetrics` reported Closed while the socket was still open, and `OnConnectionCloseReason` reported `CloseReason(0)` with a nil error, against "after the socket is closed" and "never nil". The socket is closed first and the reason is `CloseCallbackExited` with `ErrCallbackExited`.
+- `ServerMetrics.OnRequest` was documented as called "immediately before the handler is invoked". It is called for every request read, before it is checked, authorized or handled, refused requests included, as the interface comment says; the method comment now says so, and that the duration of `OnResponse` and `OnError` runs from there.
+
+### Breaking
+
+Behaviour changes in a minor, as security fixes: each decision granted after the event that should have ended it (otfabric/engineering standards/api-design.md, ADR-0010). No exported identifier is removed or changed and no method is added to an existing interface.
+
+- A `ServerConfig.Authorizer` decision that allows (returns nil) after `Stop` or `Shutdown`, or after `CloseConnection` of its connection, refuses: the request is not handled and not answered, and the decision is reported with `ErrDecisionEnded`. Up to v1.23.1 it was handled. An authorizer that itself calls `Stop` or `Shutdown` and then allows is refused too; up to v1.23.1 its request was handled. A client that disconnects does not end a decision: a request already read from it is still served, as before.
+- A `ServerConfig.ConnectionAuthorizer` that allows after `Stop`, `Shutdown` or `CloseConnection` refuses the connection (`RejectNotAuthorized`, `ErrDecisionEnded` in `ServerConnectionEvent.Err`). Up to v1.23.1 a connection whose authorizer returned after a `Stop` from elsewhere was served.
+- Requests already read from a connection but not yet dispatched when the server stops, or when the connection is closed with `CloseConnection`, are not dispatched. Up to v1.23.1 the next one was handled before the stop was noticed.
+
+No option restores the old behaviour: it would not be safe, since each case served a request or a connection after the operator ended the server or the application ended the connection. An application that wants a request served returns its decision before it stops the server.
+
+### Tests
+
+- `runtime.Goexit` in a handler, the request authorizer, `ServerMetrics.OnRequest`, `OnConnectionOpened`, `AllowClient` and the connection authorizer, each with `MaxClients: 1`: the connection is closed, nothing reaches a handler, the close is reported once with a defined reason and the next client is served.
+- Late decisions of both authorizers, queued requests after `Stop` and after `CloseConnection`, `CloseConnection` itself, a blocking `ConnectionAuthorizer` holding its slot and per-host count without being evicted, an `AllowClient` that allows after a shutdown.
+- A refuse-all `Authorizer` over all 256 function codes, all 65536 FC08 sub-functions and all 256 FC43 MEI types: no request reaches a handler.
+- `TestServeRequest_AllocationBudgetUnset`: allocations of the request path with nothing configured, pinned at the counts of v1.23.1 (FC03 5, FC06 6, FC16 6 with go1.27.4).
+- `ConfigureTLS` on server and client: every refusal, and that the configuration the hook returns is the one each handshake uses.
+- The accept loop after a Goexit in `AllowClient` when `AllowClient` called `Shutdown` first, when the report of the refusal calls `Shutdown`, and when a `Stop` began while `AllowClient` ran; a connection closed with `CloseConnection` after its handshake and before it is served is not served.
+- The benchmark's no-op security observer implements the interfaces its comment names, asserted at compile time.
+
+### Documentation
+
+- For each decision point (`AllowClient`, `ConnectionAuthorizer`, `Authorizer`): what the peer holds while it runs, its context and what cancels it, which events end a pending decision, that it is supplemental to the library's checks, what it grants and how the grant ends, what a Goexit does. That changing an `AuthorizationRequest` changes nothing and that write values are not in it, and that `NewServer` copies `ServerConfig` (API.md, SECURITY.md, LIMITATIONS.md).
+- OBSERVABILITY.md: a wrapper of `Metrics` must implement and forward every optional extension, with compile-time assertions in `examples/security_hooks`, `examples/server_metrics` and `examples/client_metrics`; the new close reasons; what each report says after a Goexit.
+- LIMITATIONS.md: revocation is the application's (`ConfigureTLS` with `VerifyConnection`, `CloseConnection`), a connection is authorized once, a decision has no deadline of the library's.
+- docs/FEATURE-STATUS.md at v1.24.0.
+
+### Changed
+
+- `.otfabric/policy.yaml` pins otfabric/engineering policy 1.7, and the Docs workflow runs otfabric-policy v1.7.0 (superseding otfabric/go-modbus#91).
+
+---
+
 ## v1.23.1
 
 **Date:** 2026-11-23

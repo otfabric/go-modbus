@@ -367,7 +367,7 @@ func acceptLoop(t *testing.T, ln net.Listener, logger Logger) (stop func(), done
 	run.wg.Add(1)
 	ended := make(chan struct{})
 	go func() {
-		ms.acceptTCPClients(run)
+		ms.acceptTCPClients(run, nil)
 		close(ended)
 	}()
 	// As Shutdown: the stop context first, then the listener.

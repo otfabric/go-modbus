@@ -122,6 +122,14 @@ type Config struct {
     // certificate (tcp+tls only). Required.
     TLSRootCAs *x509.CertPool
 
+    // ConfigureTLS, when set, is asked once by New to add to the tls.Config
+    // of every tcp+tls connection (suites, curves, GetClientCertificate,
+    // VerifyPeerCertificate, VerifyConnection, another ServerName). A result
+    // with InsecureSkipVerify, nil RootCAs, an empty ServerName, no
+    // certificate or below TLS 1.2 is a configuration error; so is setting
+    // it on another scheme. Since v1.24.0.
+    ConfigureTLS TLSConfigurer
+
     // Logger is the sink for log output. If nil (default), logging is disabled
     // (no-op logger). Build a value with NewStdLogger, NewSlogLogger, or NopLogger.
     Logger Logger
@@ -389,6 +397,10 @@ type ClientInfo struct {
     Transport   TransportKind // "rtu", "tcp", "tcp+tls", "udp", "rtuovertcp", "rtuoverudp", "ascii", "asciiovertcp"
     PoolEnabled bool          // true when MaxConns > 1 AND transport supports pooling
     MaxConns    int           // configured maximum connections
+
+    // MetricsExtensions: which optional extensions of ClientMetrics
+    // Config.Metrics implements, as New found them. Since v1.24.0.
+    MetricsExtensions ClientMetricsExtensions
 }
 ```
 
@@ -1218,8 +1230,12 @@ type ServerConfig struct {
     // AllowClient, when set, is asked about every tcp and tcp+tls connection
     // as soon as it is accepted, with the client's address. false closes it
     // before anything is read from it (reported as RejectNotAllowed) and it
-    // takes no MaxClients slot. It runs on the accept loop: return quickly. A
-    // panic refuses the connection. A function serves as one through
+    // takes no MaxClients slot. It runs on the accept loop: every new
+    // connection waits for it, so return quickly. It can only refuse, and
+    // grants admission to the handshake and ConnectionAuthorizer, not to any
+    // request. A panic or runtime.Goexit refuses the connection and the
+    // server goes on accepting; a connection it allows after the server
+    // stopped is not served. A function serves as one through
     // ClientFilterFunc.
     AllowClient ClientFilter
 
@@ -1265,6 +1281,15 @@ type ServerConfig struct {
     // TLSClientCAs contains CAs (or leaf certs) used to verify client certificates
     // (tcp+tls only). Required.
     TLSClientCAs *x509.CertPool
+
+    // ConfigureTLS, when set, is asked once by NewServer to add to the
+    // tls.Config every tcp+tls connection uses (suites, curves,
+    // GetCertificate, VerifyPeerCertificate, VerifyConnection). A result
+    // without RequireAndVerifyClientCert and ClientCAs, below TLS 1.2,
+    // without a certificate, or with GetConfigForClient is a configuration
+    // error; so is setting it on tcp. Must not be changed after NewServer.
+    // A function serves as one through TLSConfigurerFunc. Since v1.24.0.
+    ConfigureTLS TLSConfigurer
 
     // TLSHandshakeTimeout is the maximum time for the TLS handshake, from
     // accept. Default: 10 s.
@@ -1313,13 +1338,35 @@ func (ms *Server) Stop() error
 func (ms *Server) Addr() net.Addr
 ```
 
+```go
+func (ms *Server) CloseConnection(id ConnectionID) bool            // since v1.24.0
+func (ms *Server) MetricsExtensions() ServerMetricsExtensions      // since v1.24.0
+```
+
 `NewServer` validates the configuration and handler (handler must be non-nil).
+It copies the configuration: a field changed after it returns has no effect,
+and the optional extensions of `Metrics` are found there, once
+(`MetricsExtensions` says which; see
+[OBSERVABILITY.md](OBSERVABILITY.md#metrics)).
 `ValidateServerConfig` runs the same validation without creating a server.
 `Start` binds the listener and begins accepting connections. `Shutdown(ctx)` stops
 accepting, cancels per-connection contexts, closes sockets, and blocks until the
 accept loop and all handler goroutines exit or `ctx` expires (returning
 `ctx.Err()`). `Stop()` is equivalent to `Shutdown(context.Background())` — it
-blocks indefinitely. A stopped server can be started again with `Start`.
+blocks indefinitely. A stopped server can be started again with `Start`. Since
+v1.24.0 a request a client sent ahead, which the server read but had not
+dispatched when it stopped, is not dispatched after the stop, and a decision
+of `Authorizer` or `ConnectionAuthorizer` that allows after the stop refuses
+(`ErrDecisionEnded`).
+
+`CloseConnection(id)` closes one connection, served or still in its handshake
+or `ConnectionAuthorizer`, by the `ConnectionID` of its reports, and reports
+whether there was one (since v1.24.0). Its context is cancelled and its socket
+closed at once; the request in progress is not answered and no further request
+of it is dispatched; a pending decision refuses. A served connection is
+reported closed with `CloseByApplication` and `ErrConnectionClosed`. It is how
+an application ends what `ConnectionAuthorizer` granted (§ 3.7), and may be
+called from any goroutine, the server's callbacks included.
 `Addr` is the address the server listens on, with the port the system chose
 when the URL names port 0: nil before the first `Start`, and after a stop the
 address it last listened on.
@@ -1349,8 +1396,9 @@ When the call returns, the listener and the client sockets are closed and every
 other goroutine of the server has ended. The caller's connection is still served
 on the caller's goroutine until the request in progress is complete: that request
 is not answered (its connection is closed), its handler is still called, with its
-context cancelled, when the call came from `OnRequest`, and its outcome is reported
-to `ServerMetrics` as usual. Then no further request of the connection is
+context cancelled, when the call came from `OnRequest` or `OnAuthorizationDecision`
+(not when `Authorizer` is still to decide: a decision after the stop refuses), and
+its outcome is reported to `ServerMetrics` as usual. Then no further request of the connection is
 dispatched and its goroutines end; they may still write log entries.
 
 **Accept errors.** When `Accept` fails for a reason other than the listener being
@@ -1374,10 +1422,12 @@ Identification). The function codes beyond the first eight are served when the
 handler implements the corresponding optional interface; otherwise, and for any
 other function code, the client receives an `Illegal Function` exception.
 
-**Callbacks that do not return normally:** a handler method that does not return
-normally is stopped there; the client receives a `ServerDeviceFailure` exception
+**Callbacks that do not return normally:** a handler method that panics is
+stopped there; the client receives a `ServerDeviceFailure` exception
 response, the server logs it at error level with its stack, and the connection
-goes on with the next request. The same holds for the other code of the
+goes on with the next request. A callback that calls `runtime.Goexit` ends its
+goroutine: the server closes the connection (`CloseCallbackExited`), gives its
+slot back and reports what ended with `ErrCallbackExited` (since v1.24.0). The same holds for the other code of the
 application the server runs; see
 [OBSERVABILITY.md](OBSERVABILITY.md#callbacks-that-do-not-return-normally).
 
@@ -1898,6 +1948,8 @@ called, so the request has no effect, and:
 | an error matching `ErrNoResponse` | no answer; the connection is kept |
 | any other error | Illegal Function (01): "not an allowable action for the server", MODBUS Application Protocol V1.1b3 § 7 |
 | a panic | Server Device Failure (04); logged at error level with its stack |
+| `runtime.Goexit` | no answer; the connection is closed (`CloseCallbackExited`); the decision is `Failed` with `ErrCallbackExited`. Since v1.24.0 |
+| `nil` after `Stop`, `Shutdown` or `CloseConnection` of its connection | no answer: it refused (`ErrDecisionEnded`); the handler is not called. Since v1.24.0 |
 
 `ServerMetrics.OnError` receives an error that matches `ErrNotAuthorized` and
 the exception error answered, and wraps the authorizer's. `ServerConfig.PDUTap`
@@ -1905,8 +1957,18 @@ sees the request and the exception. Refusals are logged at debug level.
 
 The authorizer runs on the connection's goroutine with no lock held: it must
 be safe for concurrent use and return quickly. It may call `Stop` or
-`Shutdown`; the request is then not answered. `RequestAccess` has a `String`
-method (`"read"`, `"write"`, `"read/write"`, `"diagnostic"`).
+`Shutdown`; the request is then refused and not answered. `RequestAccess` has a
+`String` method (`"read"`, `"write"`, `"read/write"`, `"diagnostic"`).
+
+| What the documentation states for it | |
+|---|---|
+| Kind | supplemental: after the server's own checks, it can only refuse |
+| Goroutine | the connection's; other connections are served meanwhile |
+| Held while it runs | the connection's `MaxClients` slot and per-host count; up to 16 further requests of the connection read ahead, not served |
+| Context | the connection's: cancelled when the client disconnects, the server stops, or `CloseConnection` closes it. No deadline; nothing stops an authorizer that ignores it |
+| Events that end a decision | `Stop`, `Shutdown`, `CloseConnection`: an allow after them refuses (`ErrDecisionEnded`). A client that disconnects does not end it: the requests it sent are still decided and served |
+| Input | `AuthorizationRequest` describes the request; changing it changes nothing. It has the addresses and quantities written, not the values |
+| Grants | one request |
 
 `OnError` carries no `ConnectionID` and none of the authorizer's inputs: for
 an audit record of each decision, implement `AuthorizationDecisionMetrics`
@@ -1948,10 +2010,18 @@ type ConnectionAuthorizerFunc func(ctx context.Context, info TLSHandshakeInfo) e
 | an error | the connection is closed without reading a request; `OnConnectionRejected` and `ServerConnectionRejected` with `RejectNotAuthorized`, `ServerConnectionEvent.Err` matching `ErrNotAuthorized` and wrapping the error; logged at warning level. Never opened or closed |
 | a panic | as an error (fail closed), logged at error level with its stack; `Err` matches `ErrNotAuthorized` |
 | `Stop` or `Shutdown` from it | the connection is closed without being served; nothing more is reported for it |
+| `runtime.Goexit` | as an error: refused (`RejectNotAuthorized`), `Err` wrapping `ErrCallbackExited`, the slot given back. Since v1.24.0 |
+| `nil` after `Stop`, `Shutdown` or `CloseConnection` | refused (`RejectNotAuthorized`), `Err` wrapping `ErrDecisionEnded`; what the client sent meanwhile is not read. Since v1.24.0 |
 
-The connection holds its `MaxClients` slot while the authorizer runs and is
-not evicted for a newer one: the authorizer must be safe for concurrent use,
-must not block and should return quickly. On a `tcp` server, which has no
+The connection holds its `MaxClients` slot and its `MaxClientsPerHost` count
+while the authorizer runs and is not evicted for a newer one: the authorizer
+must be safe for concurrent use, must not block and should return quickly.
+The server sets no deadline for it, and does not notice a client that leaves
+meanwhile. It is supplemental (after the chain was verified, it can only
+refuse) and grants the connection for its life: it is not asked again, also
+not when the client's certificate expires or is revoked while the connection
+is open. The application ends a grant with `Server.CloseConnection(info.ConnectionID)`
+(§ 3.2, since v1.24.0), and decides each request with `Authorizer` (§ 3.6). On a `tcp` server, which has no
 verified identity, `NewServer` returns a configuration error when it is set;
 `AllowClient` decides by address there.
 
@@ -2420,6 +2490,8 @@ const (
     CloseServerStopped                         // Shutdown or Stop (err: the closed socket's, typically net.ErrClosed)
     CloseFirstRequestTimeout                   // no complete request within FirstRequestTimeout (err wraps os.ErrDeadlineExceeded; v1.21.0)
     CloseFrameTimeout                          // a request not complete within FrameTimeout of its first byte (err wraps os.ErrDeadlineExceeded; v1.21.0)
+    CloseByApplication                         // closed by Server.CloseConnection (err is ErrConnectionClosed; v1.24.0)
+    CloseCallbackExited                        // a callback on its goroutine called runtime.Goexit (err is ErrCallbackExited; v1.24.0)
 )
 ```
 
@@ -2435,7 +2507,8 @@ written), the first one the server saw is reported. It runs on the connection's
 goroutine; a panic is logged and the server goes on. `CloseReason` has a
 `String` method (`"client closed"`, `"idle timeout"`, `"malformed frame"`,
 `"protocol error"`, `"write failed"`, `"read failed"`, `"server stopped"`,
-`"first request timeout"`, `"frame timeout"`). A response the client did not read
+`"first request timeout"`, `"frame timeout"`, `"closed by application"`,
+`"callback exited"`). A response the client did not read
 in time is `CloseWriteFailed` with an `err` matching `os.ErrDeadlineExceeded`.
 
 ### Connection identity and lifecycle (since v1.22.0)

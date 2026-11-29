@@ -4,8 +4,10 @@ package modbus
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
@@ -37,17 +39,40 @@ import (
 // happens.
 
 // call runs fn, application code that name names, and returns fn's error.
-// When fn does not return normally, call logs that at error level, as line()
-// followed by the value fn ended with and the stack, and returns an error that
-// describes it ("<name> did not return normally: <value>"), which the caller
-// handles as the error of that call. line is only called then.
+// When fn panics, call logs that at error level, as line() followed by the
+// value fn ended with and the stack, and returns an error that describes it
+// ("<name> did not return normally: <value>"), which the caller handles as
+// the error of that call. line is only called then.
+//
+// When fn calls runtime.Goexit, nothing can stop the goroutine from ending:
+// call logs it the same way and the goroutine goes on ending, through the
+// deferred functions of its callers. Those release what the goroutine holds
+// and report the outcome with ErrCallbackExited; nothing after the call runs.
 func (ms *Server) call(name string, line func() string, fn func() error) error {
+	returned := false
+	defer func() {
+		if !returned {
+			ms.logger.Errorf("%s: runtime.Goexit\n%s", line(), debug.Stack())
+		}
+	}()
 	fail, err := callback.Run(name, fn)
+	returned = true
 	if fail != nil {
 		ms.logger.Errorf("%s: %v\n%s", line(), fail.Value, fail.Stack)
 	}
 	return err
 }
+
+// ErrCallbackExited is the error of what ends when a callback of the server
+// (a handler method, an authorizer, ServerConfig.AllowClient, a method of
+// ServerConfig.Metrics, the Logger, ServerConfig.PDUTap) calls
+// runtime.Goexit: it ends the goroutine the server called it on, which
+// nothing can prevent. The server then releases what that goroutine held and
+// reports the outcome with this error: ConnectionCloseMetrics and
+// ServerConnectionMetrics report the connection closed with
+// CloseCallbackExited, AuthorizationDecisionMetrics a decision that Failed,
+// ServerMetrics.OnError the request in progress. Since v1.24.0.
+var ErrCallbackExited = errors.New("modbus: a callback of the application called runtime.Goexit")
 
 // reportRejected reports sock, the connection id closed for reason, to
 // ConnectionMetrics.OnConnectionRejected and then, unless a Shutdown was
