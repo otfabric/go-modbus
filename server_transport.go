@@ -1206,14 +1206,7 @@ func (ms *Server) startTLS(tcpSock net.Conn) (
 		return
 	}
 
-	cfg := ms.tlsConfig
-	if cfg == nil {
-		// A Server the tests made without NewServer.
-		if cfg, err = newServerTLSConfig(&ms.conf); err != nil {
-			return
-		}
-	}
-	tlsSock = tls.Server(tcpSock, cfg)
+	tlsSock = tls.Server(tcpSock, ms.tlsConfig)
 
 	// The handshake signs with the private key of TLSServerCert, which may be
 	// the application's own crypto.Signer, and runs the callbacks

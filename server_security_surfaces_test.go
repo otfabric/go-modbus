@@ -806,3 +806,157 @@ func TestClientInfo_MetricsExtensions(t *testing.T) {
 		})
 	}
 }
+
+// --- the accept loop after a Goexit -----------------------------------------
+
+// shutdownOnReject is surfaceMetrics whose OnConnectionRejected calls
+// Shutdown on the server it is given.
+type shutdownOnReject struct {
+	*surfaceMetrics
+	srv      atomic.Pointer[Server]
+	shutdown chan error
+}
+
+func (m *shutdownOnReject) OnConnectionRejected(addr string, r RejectReason) {
+	m.surfaceMetrics.OnConnectionRejected(addr, r)
+	m.shutdown <- m.srv.Load().Shutdown(context.Background())
+}
+
+// An AllowClient that calls Shutdown and then runtime.Goexit stops the
+// server: the connection it was asked about is closed, nothing is reported
+// for it and the accept loop is not restarted.
+func TestServerGoexit_AllowClientAfterShutdown(t *testing.T) {
+	var srv atomic.Pointer[Server]
+	ready := make(chan struct{})
+	shutdown := make(chan error, 1)
+	m := &surfaceMetrics{}
+	ms, conn := startCallbackServer(t, e2eNewDevice(), func(c *ServerConfig) {
+		c.Metrics = m
+		c.AllowClient = ClientFilterFunc(func(net.Addr) bool {
+			<-ready
+			shutdown <- srv.Load().Shutdown(context.Background())
+			runtime.Goexit()
+			return true
+		})
+	})
+	srv.Store(ms)
+	close(ready)
+	if err := <-shutdown; err != nil {
+		t.Fatalf("Shutdown from AllowClient: %v", err)
+	}
+	wantClosedUnanswered(t, conn)
+	if got := m.rejectedSnap(); len(got) != 0 {
+		t.Errorf("rejected %v, want nothing after the shutdown", got)
+	}
+	if _, err := net.DialTimeout("tcp", ms.Addr().String(), time.Second); err == nil {
+		t.Error("the server accepts after the shutdown")
+	}
+}
+
+// The accept loop that takes over after a Goexit in AllowClient reports the
+// refusal first; a Shutdown from that report ends it without accepting more.
+func TestServerGoexit_AllowClientShutdownOnReport(t *testing.T) {
+	m := &shutdownOnReject{surfaceMetrics: &surfaceMetrics{}, shutdown: make(chan error, 1)}
+	ready := make(chan struct{})
+	ms, conn := startCallbackServer(t, e2eNewDevice(), func(c *ServerConfig) {
+		c.Metrics = m
+		c.AllowClient = ClientFilterFunc(func(net.Addr) bool {
+			<-ready
+			runtime.Goexit()
+			return true
+		})
+	})
+	m.srv.Store(ms)
+	close(ready)
+	select {
+	case err := <-m.shutdown:
+		if err != nil {
+			t.Fatalf("Shutdown from OnConnectionRejected: %v", err)
+		}
+	case <-time.After(e2eWait):
+		t.Fatal("the refusal was not reported")
+	}
+	wantClosedUnanswered(t, conn)
+	if got := m.rejectedSnap(); len(got) != 1 || got[0] != RejectNotAllowed {
+		t.Errorf("rejected %v, want RejectNotAllowed once", got)
+	}
+}
+
+// A Stop that began while AllowClient was running is not undone by a Goexit
+// in it: the accept loop is not restarted and Stop returns.
+func TestServerGoexit_AllowClientDuringStop(t *testing.T) {
+	entered := make(chan struct{})
+	exit := make(chan struct{})
+	ms, conn := startCallbackServer(t, e2eNewDevice(), func(c *ServerConfig) {
+		c.AllowClient = ClientFilterFunc(func(net.Addr) bool {
+			close(entered)
+			<-exit
+			runtime.Goexit()
+			return true
+		})
+	})
+	<-entered
+	stopped := make(chan error, 1)
+	go func() { stopped <- ms.Stop() }()
+	e2eEventually(t, "Stop begun", func() bool {
+		ms.lock.Lock()
+		defer ms.lock.Unlock()
+		return !ms.started
+	})
+	close(exit)
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(e2eWait):
+		t.Fatal("Stop did not return")
+	}
+	wantClosedUnanswered(t, conn)
+}
+
+// A connection that Server.CloseConnection closed after its handshake and
+// before it was served (here from TLSHandshakeMetrics.OnTLSHandshake, with no
+// ConnectionAuthorizer) is not served: no request reaches a handler.
+func TestServerCloseConnection_BeforeServed(t *testing.T) {
+	dev := e2eNewDevice()
+	m := &closeOnHandshake{surfaceMetrics: &surfaceMetrics{}, closed: make(chan bool, 1)}
+	p := e2eStart(t, "tcp+tls", dev, e2eOpts{noOpen: true, server: func(c *ServerConfig) {
+		c.Metrics = m
+	}})
+	m.srv.Store(p.server)
+	conn := dialTLSClient(t, p.hostPort)
+	select {
+	case ok := <-m.closed:
+		if !ok {
+			t.Fatal("CloseConnection: false for the connection in its handshake report")
+		}
+	case <-time.After(e2eWait):
+		t.Fatal("the handshake was not reported")
+	}
+	_, _ = conn.Write(rawRequestFrame(1, e2eUnit, byte(FCReadHoldingRegisters), u16(0, 1)))
+	_ = conn.SetReadDeadline(time.Now().Add(e2eWait))
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil {
+		t.Fatalf("read %d bytes, %v; want the connection closed", n, err)
+	}
+	e2eEventually(t, "the slot given back", func() bool { return p.conns() == 0 })
+	if n := dev.callCount(); n != 0 {
+		t.Errorf("%d requests reached a handler", n)
+	}
+	if opened, _ := m.counts(); opened != 0 {
+		t.Errorf("opened %d, want 0", opened)
+	}
+}
+
+// closeOnHandshake is surfaceMetrics whose OnTLSHandshake closes the
+// connection it reports.
+type closeOnHandshake struct {
+	*surfaceMetrics
+	srv    atomic.Pointer[Server]
+	closed chan bool
+}
+
+func (m *closeOnHandshake) OnTLSHandshake(info TLSHandshakeInfo) {
+	m.surfaceMetrics.OnTLSHandshake(info)
+	m.closed <- m.srv.Load().CloseConnection(info.ConnectionID)
+}

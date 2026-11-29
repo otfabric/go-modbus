@@ -290,6 +290,8 @@ func TestCloseReasonString(t *testing.T) {
 		CloseWriteFailed:    "write failed",
 		CloseReadFailed:     "read failed",
 		CloseServerStopped:  "server stopped",
+		CloseByApplication:  "closed by application",
+		CloseCallbackExited: "callback exited",
 		0:                   "CloseReason(0)",
 		99:                  "CloseReason(99)",
 	} {
@@ -322,6 +324,15 @@ func TestCloseReasonClassification(t *testing.T) {
 		{"read protocol id", CloseMalformedFrame, ErrUnknownProtocolID, func() (CloseReason, error) { return readCloseReason(running, nil, ErrUnknownProtocolID) }},
 		{"read other", CloseReadFailed, reset, func() (CloseReason, error) { return readCloseReason(running, nil, reset) }},
 		{"write stopped", CloseServerStopped, net.ErrClosed, func() (CloseReason, error) { return writeCloseReason(stopped, nil, net.ErrClosed) }},
+		{"read closed by application", CloseByApplication, ErrConnectionClosed, func() (CloseReason, error) {
+			return readCloseReason(running, closedConn(), net.ErrClosed)
+		}},
+		{"write closed by application", CloseByApplication, ErrConnectionClosed, func() (CloseReason, error) {
+			return writeCloseReason(running, closedConn(), net.ErrClosed)
+		}},
+		{"write stopped and closed", CloseServerStopped, net.ErrClosed, func() (CloseReason, error) {
+			return writeCloseReason(stopped, closedConn(), net.ErrClosed)
+		}},
 		{"write failed", CloseWriteFailed, os.ErrDeadlineExceeded, func() (CloseReason, error) {
 			return writeCloseReason(running, nil, os.ErrDeadlineExceeded)
 		}},
@@ -331,6 +342,13 @@ func TestCloseReasonClassification(t *testing.T) {
 			t.Errorf("%s: %v, %v; want %v, %v", tc.name, reason, err, tc.reason, tc.err)
 		}
 	}
+}
+
+// closedConn is a connection Server.CloseConnection closed.
+func closedConn() *serverConn {
+	sc := &serverConn{}
+	sc.closed.Store(true)
+	return sc
 }
 
 // The first cause set is kept.

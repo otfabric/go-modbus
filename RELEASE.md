@@ -38,6 +38,7 @@ No option restores the old behaviour: it would not be safe, since each case serv
 - A refuse-all `Authorizer` over all 256 function codes, all 65536 FC08 sub-functions and all 256 FC43 MEI types: no request reaches a handler.
 - `TestServeRequest_AllocationBudgetUnset`: allocations of the request path with nothing configured, pinned at the counts of v1.23.1 (FC03 5, FC06 6, FC16 6 with go1.27.4).
 - `ConfigureTLS` on server and client: every refusal, and that the configuration the hook returns is the one each handshake uses.
+- The accept loop after a Goexit in `AllowClient` when `AllowClient` called `Shutdown` first, when the report of the refusal calls `Shutdown`, and when a `Stop` began while `AllowClient` ran; a connection closed with `CloseConnection` after its handshake and before it is served is not served.
 - The benchmark's no-op security observer implements the interfaces its comment names, asserted at compile time.
 
 ### Documentation
