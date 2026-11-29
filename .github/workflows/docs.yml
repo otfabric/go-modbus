@@ -17,7 +17,7 @@ jobs:
     uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
     with:
       docsync-version: v0.4.0
-      policy-version: v1.6.1
+      policy-version: v1.7.0
     secrets: inherit
 
   docs-cli:
@@ -26,5 +26,5 @@ jobs:
     with:
       module-dir: cmd/modbus-cli
       docsync-version: v0.4.0
-      policy-version: v1.6.1
+      policy-version: v1.7.0
     secrets: inherit
