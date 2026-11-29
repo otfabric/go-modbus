@@ -106,6 +106,20 @@ type Config struct {
 	// the server (tcp+tls only). Leaf (i.e. server) certificates can also
 	// be used in case of self-signed certs, or if cert pinning is required.
 	TLSRootCAs *x509.CertPool
+	// ConfigureTLS, when set, is asked once by New to add to the TLS
+	// configuration a tcp+tls client uses for every connection
+	// (TLSClientCert, TLSRootCAs, TLS 1.2 or later, and ServerName the host
+	// of URL). It may add to it (cipher suites, curves, GetClientCertificate
+	// for a certificate that is rotated, VerifyPeerCertificate or
+	// VerifyConnection for checks of its own, another ServerName for an
+	// endpoint given by its address) but not remove what MBAPS requires: New
+	// returns a configuration error when the result sets InsecureSkipVerify,
+	// has a nil RootCAs (which would trust the system's roots), an empty
+	// ServerName, no certificate, or allows a version below TLS 1.2. An error
+	// it returns is wrapped in the configuration error. The client keeps the
+	// configuration: it must not be changed after New returns. Setting it on
+	// another scheme is a configuration error. Since v1.24.0.
+	ConfigureTLS TLSConfigurer
 	// Logger provides a custom sink for log messages.
 	// If nil (default), logging is disabled (no-op logger).
 	// Use NewStdLogger, NewSlogLogger, or NopLogger to build a value.
@@ -203,6 +217,8 @@ type TransportConfig struct {
 	Dialer        Dialer
 	TLSClientCert *tls.Certificate
 	TLSRootCAs    *x509.CertPool
+	// ConfigureTLS: see Config.ConfigureTLS (tcp+tls only). Since v1.24.0.
+	ConfigureTLS TLSConfigurer
 	// SerialVerifySettings and SerialUncheckedAddress: see the Config
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
@@ -242,6 +258,7 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 		Dialer:               tc.Dialer,
 		TLSClientCert:        tc.TLSClientCert,
 		TLSRootCAs:           tc.TLSRootCAs,
+		ConfigureTLS:         tc.ConfigureTLS,
 		Timeout:              ec.Timeout,
 		RetryPolicy:          ec.RetryPolicy,
 		MinConns:             ec.MinConns,
@@ -288,6 +305,9 @@ type Client struct {
 	// after New.
 	tlsMetrics     TLSHandshakeMetrics
 	anomalyMetrics ResponseAnomalyMetrics
+	// tlsConf is the TLS configuration of a tcp+tls client, built by New (see
+	// Config.ConfigureTLS) and never modified.
+	tlsConf *tls.Config
 }
 
 // New creates, configures and returns a modbus client object.
@@ -430,6 +450,10 @@ func New(conf Config) (mc *Client, err error) {
 			return
 		}
 
+		if mc.tlsConf, err = newClientTLSConfig(&mc.conf, mc.endpoint); err != nil {
+			return nil, err
+		}
+
 		mc.transportType = modbusTCPOverTLS
 
 	case "udp":
@@ -448,6 +472,10 @@ func New(conf Config) (mc *Client, err error) {
 			err = newConfigurationError("URL", fmt.Sprintf("unsupported scheme %q", clientType))
 		}
 		return
+	}
+
+	if mc.conf.ConfigureTLS != nil && mc.transportType != modbusTCPOverTLS {
+		return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
 	}
 
 	if mc.conf.MaxConns > 1 && !mc.supportsPooling() {
@@ -814,17 +842,14 @@ func (mc *Client) dialTLS(ctx context.Context) (*tls.Conn, error) {
 
 // tlsConfig returns the client TLS configuration. ServerName is the host part
 // of the endpoint, as tls.DialWithDialer derives it.
+// It is the one New built (see Config.ConfigureTLS).
 func (mc *Client) tlsConfig() *tls.Config {
-	host, _, err := net.SplitHostPort(mc.endpoint)
-	if err != nil {
-		host = mc.endpoint
+	if mc.tlsConf != nil {
+		return mc.tlsConf
 	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{*mc.conf.TLSClientCert},
-		RootCAs:      mc.conf.TLSRootCAs,
-		MinVersion:   tls.VersionTLS12,
-		ServerName:   host,
-	}
+	// A Client the tests made without New: the configuration without a hook.
+	c, _ := newClientTLSConfig(&Config{TLSClientCert: mc.conf.TLSClientCert, TLSRootCAs: mc.conf.TLSRootCAs}, mc.endpoint)
+	return c
 }
 
 // dialSessionTransport dials and returns a new internal transport for the session engine.
@@ -1028,6 +1053,10 @@ type ClientInfo struct {
 	PoolEnabled bool
 	// MaxConns is the configured maximum connection count.
 	MaxConns int
+	// MetricsExtensions says which optional extensions of ClientMetrics
+	// Config.Metrics implements, as New found them (see
+	// ClientMetricsExtensions). Since v1.24.0.
+	MetricsExtensions ClientMetricsExtensions
 }
 
 // Info returns a snapshot of the client's current diagnostic state.
@@ -1041,6 +1070,8 @@ func (mc *Client) Info() ClientInfo {
 		Transport:   mc.transportKind(),
 		PoolEnabled: mc.conf.MaxConns > 1 && mc.supportsPooling(),
 		MaxConns:    mc.conf.MaxConns,
+
+		MetricsExtensions: mc.metricsExtensions(),
 	}
 }
 

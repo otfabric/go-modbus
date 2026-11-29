@@ -101,6 +101,20 @@ type auditor struct {
 	subjects sync.Map
 }
 
+// The interfaces auditor relies on, checked at compile time: the server
+// finds the optional ones by type assertion, and a type that lacks one (or a
+// wrapper that does not forward it) would otherwise go unnoticed.
+var (
+	_ modbus.ConnectionAuthorizer         = (*auditor)(nil)
+	_ modbus.RequestAuthorizer            = (*auditor)(nil)
+	_ modbus.ServerPDUTap                 = (*auditor)(nil)
+	_ modbus.ServerMetrics                = (*auditor)(nil)
+	_ modbus.AuthorizationDecisionMetrics = (*auditor)(nil)
+	_ modbus.ProtocolViolationMetrics     = (*auditor)(nil)
+	_ modbus.TLSHandshakeMetrics          = (*auditor)(nil)
+	_ modbus.ServerConnectionMetrics      = (*auditor)(nil)
+)
+
 // emit hands e to the consumer without blocking.
 func (a *auditor) emit(e auditEvent) {
 	e.Time = time.Now()
@@ -319,6 +333,11 @@ func run(out io.Writer) ([]auditEvent, uint64, error) {
 	}, &registers{})
 	if err != nil {
 		return nil, 0, err
+	}
+	// An audit trail that is configured must be active: say so at start
+	// rather than find out from a missing record.
+	if ext := srv.MetricsExtensions(); !ext.AuthorizationDecisionMetrics || !ext.ServerConnectionMetrics {
+		return nil, 0, fmt.Errorf("the server did not find the audit interfaces on Metrics: %+v", ext)
 	}
 	if err := srv.Start(); err != nil {
 		return nil, 0, err

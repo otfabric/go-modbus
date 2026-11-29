@@ -58,6 +58,17 @@ type serverCounters struct {
 	lastConn string // the last connection closed, for a log line
 }
 
+// The extensions serverCounters implements, checked at compile time (the
+// server finds them by type assertion; see Server.MetricsExtensions).
+var (
+	_ modbus.ServerMetrics              = (*serverCounters)(nil)
+	_ modbus.ConnectionMetrics          = (*serverCounters)(nil)
+	_ modbus.ConnectionLifecycleMetrics = (*serverCounters)(nil)
+	_ modbus.ConnectionCloseMetrics     = (*serverCounters)(nil)
+	_ modbus.ServerConnectionMetrics    = (*serverCounters)(nil)
+	_ modbus.ServerPDUTap               = (*serverCounters)(nil)
+)
+
 // ServerMetrics: one call per request, and its outcome.
 func (s *serverCounters) OnRequest(_ uint8, fc modbus.FunctionCode) { s.requests[fc].Add(1) }
 func (s *serverCounters) OnResponse(_ uint8, fc modbus.FunctionCode, _ time.Duration) {

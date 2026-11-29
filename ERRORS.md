@@ -45,7 +45,10 @@ Modbus exception from the unit.
 | `batch` `Plan.Execute` that did not read every window | result **and** `*batch.ExecError` (`errors.Is` → `batch.ErrIncomplete`, the first window error, and the reason the batch stopped) |
 | Server: request refused by `ServerConfig.Authorizer` | to `ServerMetrics.OnError` an error matching `ErrNotAuthorized`, the exception error answered, and the authorizer's own error (`errors.Is`); the handler was not called. Since v1.21.0 |
 | Server: tcp+tls connection refused by `ServerConfig.ConnectionAuthorizer` | `ServerConnectionEvent.Err` (kind `ServerConnectionRejected`, `RejectNotAuthorized`) matching `ErrNotAuthorized` and wrapping the authorizer's error, or, for an authorizer that did not return normally, an error saying so; the connection was closed before any request was read. Since v1.23.0 |
-| Server: a decision of `ServerConfig.Authorizer`, with the request's `ConnectionID` and `RequestSeq` | `AuthorizationDecisionEvent.Err`: nil when allowed, the authorizer's own error when refused, or an error saying it did not return normally (`Failed`). Since v1.23.0 |
+| Server: a decision of `ServerConfig.Authorizer`, with the request's `ConnectionID` and `RequestSeq` | `AuthorizationDecisionEvent.Err`: nil when allowed, the authorizer's own error when refused, an error saying it did not return normally (`Failed`; `ErrCallbackExited` for one that called `runtime.Goexit`), or `ErrDecisionEnded` for one that allowed after the server stopped or the connection was closed. Since v1.23.0 (`ErrCallbackExited`, `ErrDecisionEnded`: v1.24.0) |
+| Server: a decision that allowed after the server stopped or the application closed the connection | refused: `ErrDecisionEnded` in `AuthorizationDecisionEvent.Err`, or wrapped in `ServerConnectionEvent.Err` (`RejectNotAuthorized`) for `ServerConfig.ConnectionAuthorizer`. Since v1.24.0 |
+| Server: a callback that called `runtime.Goexit` | the connection closed with `CloseCallbackExited` and `ErrCallbackExited`; the request in progress reported to `ServerMetrics.OnError` with it. Since v1.24.0 |
+| Server: a connection closed with `Server.CloseConnection` | `CloseByApplication` with `ErrConnectionClosed`. Since v1.24.0 |
 | Server: client certificate with an unusable Modbus Role extension | `TLSHandshakeInfo.RoleErr` wrapping `ErrInvalidRole`; the client is served with no role. Since v1.21.0 |
 
 Prefer:
@@ -122,6 +125,9 @@ built-in retry policies. `ErrBadCRC`, `ErrBadLRC`, `ErrShortFrame` and
 | `ErrNoResponse` | Returned **by a `RequestHandler`**, not by the client: the server sends nothing and keeps the connection, so the client runs into its timeout. It models a silent device |
 | `ErrProtocolError` (server) | Returned by a `RequestHandler`, the server closes the connection without answering (`CloseProtocolError`). The server's own request checks report to `ServerMetrics.OnError` an error that matches it and `ErrIllegalDataValue`: for a PDU whose length disagrees with its fields or byte count (answered with exception 3, then the connection is closed), an FC21 sub-request that overruns the byte count or FC08 data of odd length (answered with exception 3, the connection kept). Since v1.20.0 these errors, and the one for a request with an exception function code (which matches `ErrIllegalFunction`), are not the sentinels themselves: compare with `errors.Is`, not `==`. `ErrProtocolError` there does not mean the connection was closed; `ConnectionCloseMetrics` says that |
 | `ErrNotAuthorized` (server) | Matched by the error `ServerMetrics.OnError` receives for a request `ServerConfig.Authorizer` refused. The error also matches the exception error the client was answered with (`ErrIllegalFunction` for a plain refusal, `ErrServerDeviceFailure` for an authorizer that panicked, or the exception error the authorizer returned; `ErrNoResponse` for a silent refusal) and wraps the authorizer's error. Since v1.23.0 it is also matched by `ServerConnectionEvent.Err` for a `tcp+tls` connection `ServerConfig.ConnectionAuthorizer` refused (`RejectNotAuthorized`), which wraps the authorizer's error and matches no exception error. Never returned by the client: a client sees the exception, or a closed connection. Since v1.21.0 |
+| `ErrDecisionEnded` (server) | The decision of `ServerConfig.Authorizer` or `ServerConfig.ConnectionAuthorizer` allowed after an event that ends it: the server stopped (`Shutdown`, `Stop`) or the application closed the connection (`Server.CloseConnection`). It refused: the request is not handled and not answered, the connection is not served. It is `AuthorizationDecisionEvent.Err` for a request and wrapped, with `ErrNotAuthorized`, in `ServerConnectionEvent.Err` for a connection. A client that disconnects does not end a decision. Since v1.24.0 |
+| `ErrCallbackExited` (server) | A callback the server ran (a handler method, an authorizer, `ServerConfig.AllowClient`, a method of `ServerConfig.Metrics`, `ServerConfig.PDUTap`, the `Logger`) called `runtime.Goexit`, which ends the goroutine it runs on. The server releases the connection and reports with it: `CloseCallbackExited` to `ConnectionCloseMetrics` and `ServerConnectionMetrics`, a `Failed` decision to `AuthorizationDecisionMetrics`, the request in progress to `ServerMetrics.OnError`, and wrapped in `ServerConnectionEvent.Err` for a `ConnectionAuthorizer` that exited. Since v1.24.0 |
+| `ErrConnectionClosed` (server) | The error of `CloseByApplication`, for a connection the application closed with `Server.CloseConnection`. Since v1.24.0 |
 | `ErrInvalidRole` (server) | Wrapped in `TLSHandshakeInfo.RoleErr` for a client certificate whose Modbus Role extension the server cannot use: more than one, or not exactly one DER UTF8String (bytes after it included). Such a client is served with an empty `ClientRole`; the error lets a `TLSHandshakeMetrics`, and `ServerConfig.Authorizer` through `AuthorizationRequest.ClientRoleErr`, tell it from a certificate without a role. Since v1.21.0 |
 
 ### SunSpec discovery
@@ -206,6 +212,12 @@ v1.15.3 a `Stop` called there did not return. See
 A handler error whose `Is` or `Unwrap` method does not return normally is
 answered with `ServerDeviceFailure`, as a handler that does not return normally
 is.
+
+`ServerConfig.ConfigureTLS` and `Config.ConfigureTLS` that leave a configuration
+MBAPS does not allow (no verified client certificate on the server, a skipped or
+system-root verification on the client, a version below TLS 1.2), or that return
+an error, make `NewServer` and `New` return a `*ConfigurationError` (wrapping
+the hook's error). Since v1.24.0.
 
 ## Batch execution
 

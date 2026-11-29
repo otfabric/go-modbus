@@ -9,8 +9,28 @@ import (
 )
 
 // nopSecurityMetrics implements ServerMetrics, ClientMetrics and every
-// optional observation interface, doing nothing.
+// optional observation interface of both, doing nothing (the assertions
+// below keep it complete when an interface is added).
 type nopSecurityMetrics struct{}
+
+var (
+	_ ConnectionMetrics            = nopSecurityMetrics{}
+	_ ConnectionLifecycleMetrics   = nopSecurityMetrics{}
+	_ ConnectionCloseMetrics       = nopSecurityMetrics{}
+	_ TLSHandshakeMetrics          = nopSecurityMetrics{}
+	_ AcceptErrorMetrics           = nopSecurityMetrics{}
+	_ ProtocolViolationMetrics     = nopSecurityMetrics{}
+	_ ServerConnectionMetrics      = nopSecurityMetrics{}
+	_ AuthorizationDecisionMetrics = nopSecurityMetrics{}
+	_ ClientMetrics                = nopSecurityMetrics{}
+	_ AttemptMetrics               = nopSecurityMetrics{}
+	_ ClientConnectionMetrics      = nopSecurityMetrics{}
+	_ ResponseAnomalyMetrics       = nopSecurityMetrics{}
+)
+
+func (nopSecurityMetrics) OnServerConnection(ServerConnectionEvent)           {}
+func (nopSecurityMetrics) OnAuthorizationDecision(AuthorizationDecisionEvent) {}
+func (nopSecurityMetrics) OnClientConnection(ClientConnectionEvent)           {}
 
 func (nopSecurityMetrics) OnRequest(uint8, FunctionCode)                            {}
 func (nopSecurityMetrics) OnResponse(uint8, FunctionCode, time.Duration)            {}

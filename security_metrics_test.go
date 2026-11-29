@@ -513,7 +513,7 @@ func TestAcceptErrorMetrics(t *testing.T) {
 		run.ctx, run.cancel = context.WithCancel(context.Background())
 		defer run.cancel()
 		run.wg.Add(1)
-		ms.acceptTCPClients(run)
+		ms.acceptTCPClients(run, nil)
 		m.mu.Lock()
 		got := append([]error(nil), m.accepts...)
 		m.mu.Unlock()
@@ -537,7 +537,7 @@ func TestAcceptErrorMetrics_StopFromHook(t *testing.T) {
 	ms.run = run
 	run.wg.Add(1)
 	done := make(chan struct{})
-	go func() { ms.acceptTCPClients(run); close(done) }()
+	go func() { ms.acceptTCPClients(run, nil); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(e2eWait):
