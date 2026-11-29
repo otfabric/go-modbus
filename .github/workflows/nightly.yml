@@ -35,10 +35,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      # Stable, as in go-ci: Go 1.26's fuzz coordinator has a race.
+      # Go 1.26 up to 1.26.11 can report "context deadline exceeded" as a
+      # failure when -fuzztime expires, without any failing input: the
+      # deadline is set on the parent context before the child is canceled
+      # (go.dev/issue/75804, fixed in Go 1.27.0 internal/fuzz/fuzz.go).
       - uses: actions/setup-go@v7
         with:
-          go-version: stable
+          go-version: "1.27"
           cache: true
           cache-dependency-path: |
             go.sum

@@ -5,6 +5,9 @@ package modbus
 import (
 	"context"
 	"errors"
+	"net"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -76,15 +79,32 @@ func TestChaosRegressionNoStaleBytesAfterTimeout(t *testing.T) {
 // dials a new connection and succeeds, with and without a RetryPolicy. (With a
 // RetryPolicy it used to return ErrClientNotOpen forever; without one it kept
 // using the dead connection.)
+//
+// While the server is down its dials are refused by the Dialer, not by the
+// kernel: the stopped server's port is free, and another test binary running in
+// parallel (make stress-load runs eight) can listen on it and answer the reconnect
+// with the same chaos device, so a refused dial cannot be relied on otherwise.
 func TestChaosRegressionRecoversAfterServerOutage(t *testing.T) {
 	for _, mode := range []chaosMode{chaosModeSingle, chaosModeSingleRetry} {
 		t.Run(mode.name, func(t *testing.T) {
 			srv := chaosStartServer(t, "tcp", chaosNewDevice(1), nil)
-			client := chaosOpenClient(t, chaosClientConfig(t, "tcp", srv.port(), mode, 500*time.Millisecond, nil))
+			conf := chaosClientConfig(t, "tcp", srv.port(), mode, 500*time.Millisecond, nil)
+			var down atomic.Bool
+			var refused atomic.Int32
+			conf.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if down.Load() {
+					refused.Add(1)
+					return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			}
+			client := chaosOpenClient(t, conf)
 			if ok, err := chaosProbe(client, 5*time.Second); err != nil || !ok {
 				t.Fatalf("warm-up: ok=%v err=%v", ok, err)
 			}
 
+			down.Store(true)
 			srv.stop()
 			for i := range 2 {
 				_, err := chaosProbe(client, 2*time.Second)
@@ -92,9 +112,13 @@ func TestChaosRegressionRecoversAfterServerOutage(t *testing.T) {
 					t.Fatalf("request %d while the server is down: class %q (%v), want a transport error", i, class, err)
 				}
 			}
+			if refused.Load() == 0 {
+				t.Fatal("no reconnect was attempted while the server was down")
+			}
 			if !chaosEventually(2*time.Second, func() bool { return srv.start() == nil }) {
 				t.Skip("environment: the server port was taken during the restart")
 			}
+			down.Store(false)
 			if ok, err := chaosProbe(client, 2*time.Second); err != nil || !ok {
 				t.Fatalf("first request after the server came back: ok=%v err=%v", ok, err)
 			}
