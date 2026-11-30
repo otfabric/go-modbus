@@ -1,5 +1,19 @@
 # go-modbus Releases
 
+## v1.24.1
+
+**Date:** 2026-11-30
+**Previous release:** v1.24.0
+
+Builds the bundled `modbus-cli` on v1.24.0 and moves the release workflow to otfabric/.github v3.9.0. The library is unchanged from v1.24.0.
+
+### Changed
+
+- The bundled `modbus-cli` is built on go-modbus v1.24.0 (was v1.23.0). `modbus-cli` is a client: the fixes of v1.24.0 are in the server (decision points, connection close after a callback's `runtime.Goexit`, `CloseConnection`), and the client additions (`Config.ConfigureTLS`, `ClientInfo.MetricsExtensions`) are not exposed by the tool, so its flags, output and exit codes are unchanged.
+- The Release workflow uses `go-package-release.yml` and `go-binary-release.yml` of otfabric/.github v3.9.0 (was v3.8.0), which refuses release notes marked as a draft.
+
+---
+
 ## v1.24.0
 
 **Date:** 2026-11-29
