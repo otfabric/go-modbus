@@ -136,6 +136,12 @@ var ErrConnectionClosed = errors.New("modbus: connection closed by the applicati
 ErrConnectionClosed is the error ConnectionCloseMetrics and ServerConnectionMetrics report with CloseByApplication, for a connection the application closed with Server.CloseConnection. Since v1.24.0.
 
 ```go
+var ErrConnectionEnded = errors.New("modbus: connection ended")
+```
+
+ErrConnectionEnded is matched by the cause (context.Cause) of the context the server hands a RequestHandler method and its decision points once it is cancelled because the connection ended for a reason other than the server's stop (ErrServerStopped) or Server.CloseConnection (ErrConnectionClosed): the client disconnected or shut down its sending side, a read from it or a write to it failed or timed out, the server closed it after a malformed request or ErrProtocolError, or a callback called runtime.Goexit. The cause also wraps the error that ended the connection where there is one, as ConnectionCloseMetrics reports it (io.EOF for a client that closed it, ErrCallbackExited, ...). See RequestHandler, "Why the context ended". Since v1.25.0.
+
+```go
 var ErrDecisionEnded = errors.New("modbus: the server stopped, or the connection was closed, before the decision allowed it")
 ```
 
@@ -167,7 +173,23 @@ var ErrSerialPortNotOpen = errors.New("modbus: serial port not open")
 
 ErrSerialPortNotOpen is returned by Read and Write when the serial port has not been opened or has been closed. Use errors.Is(err, ErrSerialPortNotOpen) to detect.
 
+```go
+var ErrServerStopped = errors.New("modbus: server stopped")
+```
+
+ErrServerStopped is the cause (context.Cause) of the context the server hands a RequestHandler method and its decision points (ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer) once it is cancelled because the server stopped (Shutdown, Stop). See RequestHandler, "Why the context ended". Since v1.25.0.
+
 ## Functions
+
+### func DecisionEnded
+
+```go
+func DecisionEnded(ctx context.Context) error
+```
+
+DecisionEnded reports whether the events that end a decision of the server have happened for the request or the connection whose context is ctx, as the server's own decision points see them (see ErrDecisionEnded): ErrServerStopped once the server stopped (Shutdown, Stop), else ErrConnectionClosed once the application closed the connection (Server.CloseConnection), else nil. A client that disconnected does not end a decision, and nil is returned for it.
+
+ctx is the context the server passed to a RequestHandler method or a decision point, or one derived from it; for any other context it returns nil. Unlike context.Cause(ctx), which keeps the first reason ctx was cancelled for, it reports the server's state when it is called: a handler that decides something itself (whether to store a write, say) calls it after its decision, and refuses when it is not nil, so that a decision that returns after the server stopped grants nothing, also when its client had left before. It does not allocate. Since v1.25.0.
 
 ### func LoadCertPool
 
@@ -1137,6 +1159,10 @@ type CoilsRequest struct {
 	Quantity     uint16
 	IsWrite      bool
 	Args         []bool
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1162,6 +1188,10 @@ type CommEventCounterRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1196,6 +1226,10 @@ type CommEventLogRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1380,7 +1414,7 @@ type ConnectionAuthorizer interface {
 
 ConnectionAuthorizer decides whether the server serves a tcp+tls connection once its TLS handshake has completed and the client's certificate chain has been verified against ServerConfig.TLSClientCAs (ServerConfig.ConnectionAuthorizer). It is the place for an application's own rules about which verified clients may connect at all: pinning a certificate or an issuing CA, checking a subject, a SAN or the Modbus Role, consulting a revocation list the application keeps. The server imposes no model of users, tenants or roles of its own.
 
-AuthorizeConnection is called once for every connection whose handshake completed and that the server would serve, on the connection's goroutine, after TLSHandshakeMetrics.OnTLSHandshake and before the connection is served: before ConnectionLifecycleMetrics.OnConnectionOpened and before any request is read. info is what TLSHandshakeMetrics reports for the handshake (Err nil, Verified true, the role and RoleErr included), parsed afresh for this call: it is the receiver's. ctx is the connection's context, cancelled when the server stops and when the application closes the connection (Server.CloseConnection). The server sets no deadline, and does not notice a client that leaves meanwhile: nothing is read from the connection before the decision.
+AuthorizeConnection is called once for every connection whose handshake completed and that the server would serve, on the connection's goroutine, after TLSHandshakeMetrics.OnTLSHandshake and before the connection is served: before ConnectionLifecycleMetrics.OnConnectionOpened and before any request is read. info is what TLSHandshakeMetrics reports for the handshake (Err nil, Verified true, the role and RoleErr included), parsed afresh for this call: it is the receiver's. ctx is the connection's context, cancelled when the server stops and when the application closes the connection (Server.CloseConnection), with ErrServerStopped or ErrConnectionClosed as its cause. The server sets no deadline, and does not notice a client that leaves meanwhile: nothing is read from the connection before the decision.
 
 nil serves the connection. Any other error refuses it: the connection is closed, no request of it is read, and it is reported to ConnectionMetrics.OnConnectionRejected and ServerConnectionMetrics as RejectNotAuthorized, with ServerConnectionEvent.Err matching ErrNotAuthorized and wrapping the error. It is never reported as opened or closed. A decision ends with the server's stop and with CloseConnection: nil returned after either refuses, reported the same way with an error that wraps ErrDecisionEnded, and the requests the client sent meanwhile are not read.
 
@@ -1601,6 +1635,10 @@ type DeviceIdentificationRequest struct {
 	// ObjectID is the first object to return for stream access (0x01-0x03) or
 	// the requested object for individual access (0x04).
 	ObjectID DeviceIDObjectID
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1694,6 +1732,10 @@ type DiagnosticsRequest struct {
 	SubFunction DiagnosticSubFunction
 	// Data is the request data after the sub-function, possibly empty.
 	Data []byte
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1762,6 +1804,10 @@ type DiscreteInputsRequest struct {
 	FunctionCode FunctionCode
 	Addr         uint16
 	Quantity     uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1805,6 +1851,10 @@ type ExceptionStatusRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1854,6 +1904,10 @@ type FIFOQueueRequest struct {
 	FunctionCode FunctionCode
 	// Addr is the FIFO pointer address.
 	Addr uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1931,6 +1985,10 @@ type HoldingRegistersRequest struct {
 	Quantity     uint16
 	IsWrite      bool
 	Args         []uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -1948,6 +2006,10 @@ type InputRegistersRequest struct {
 	FunctionCode FunctionCode
 	Addr         uint16
 	Quantity     uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -2027,6 +2089,10 @@ type MaskWriteRequest struct {
 	Addr         uint16
 	AndMask      uint16
 	OrMask       uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -2267,6 +2333,10 @@ type ReadFileRecordsRequest struct {
 	FunctionCode FunctionCode
 	// Requests are the sub-requests, in request order.
 	Requests []FileRecordRequest
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -2306,6 +2376,10 @@ type ReadWriteRegistersRequest struct {
 	ReadQty      uint16
 	WriteAddr    uint16
 	WriteValues  []uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -2377,6 +2451,10 @@ type ReportServerIDRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 
@@ -2459,7 +2537,7 @@ nil serves the request. Any other error refuses it: the handler method is not ca
 
 ServerMetrics.OnError is called for a refused request with an error that matches ErrNotAuthorized and wraps the authorizer's error, and ServerConfig.PDUTap sees the request and the exception answered.
 
-The server holds no lock while it calls AuthorizeRequest, on the connection's goroutine: it must be safe for concurrent use, and should return quickly. While it runs the connection holds its MaxClients slot and its MaxClientsPerHost count, the server reads up to 16 further requests of the connection ahead and does not serve them, and other connections are served as usual. The server sets no deadline: ctx is cancelled when the client disconnects, when the server stops (Shutdown, Stop) and when the application closes the connection (Server.CloseConnection), and nothing stops an authorizer that ignores it.
+The server holds no lock while it calls AuthorizeRequest, on the connection's goroutine: it must be safe for concurrent use, and should return quickly. While it runs the connection holds its MaxClients slot and its MaxClientsPerHost count, the server reads up to 16 further requests of the connection ahead and does not serve them, and other connections are served as usual. The server sets no deadline: ctx is cancelled when the client disconnects, when the server stops (Shutdown, Stop) and when the application closes the connection (Server.CloseConnection), and nothing stops an authorizer that ignores it. Its cause says which (see RequestHandler, "Why the context ended").
 
 A decision ends with the server's stop and with CloseConnection: an authorizer that returns nil after either has refused, the request is not handled and not answered, and AuthorizationDecisionMetrics reports it refused with ErrDecisionEnded. A client that disconnects does not end it: the requests the server already read from it are still decided and served, in order (see RequestHandler).
 
@@ -2497,6 +2575,10 @@ type RequestHandler interface {
 RequestHandler is the interface implemented by the application to serve Modbus requests. Each connected client is served in its own goroutine, so handler methods may be called concurrently from different client goroutines. Implementations must be safe for concurrent use (e.g. use sync.Mutex or other synchronization when accessing shared state).
 
 Each handler method receives a context that is cancelled when the client disconnects (also while the handler is running; a client that merely shuts down its sending side counts as disconnected), when the server stops and when the application closes the connection (Server.CloseConnection). A handler method that panics is stopped there and logged at error level with its stack; the client receives a ServerDeviceFailure exception response, and the connection and the server go on. One that calls runtime.Goexit ends the connection's goroutine: the request is not answered, its outcome is reported to ServerMetrics.OnError with ErrCallbackExited, and the connection is closed (CloseCallbackExited); the server goes on.
+
+Why the context ended. context.Cause of a cancelled handler context (and of the context ServerConfig.Authorizer and ServerConfig.ConnectionAuthorizer receive, which is the same) says which event cancelled it first: ErrServerStopped for Shutdown or Stop, ErrConnectionClosed for Server.CloseConnection, and an error matching ErrConnectionEnded for any other end of the connection, the client's disconnect among them. ctx.Err() is context.Canceled in each case, as before v1.25.0. The first two are the events that end a decision of the server's own decision points (see ErrDecisionEnded); a client that leaves does not end one. A cause keeps the first event: one whose client left and whose server then stopped keeps ErrConnectionEnded. A handler that decides something itself, and must not grant once the server stopped, asks DecisionEnded after its decision, which reports the server's state when it is called. Since v1.25.0.
+
+Request identity. Every request struct carries ConnectionID and RequestSeq, the identifiers the server's own reports give the request: AuthorizationRequest, AuthorizationDecisionEvent, ServerPDUExchange, ProtocolViolation. A handler that reports something of its own about a request (an application-level fact, an audit record) puts them in it, so that it joins the server's reports of the same request by key. They are per process and per connection respectively (see ConnectionID and AuthorizationRequest.RequestSeq), for correlation, not for metric labels. They cost nothing when unused. Since v1.25.0.
 
 An error returned by a handler method is sent to the client as the matching Modbus exception (ServerDeviceFailure when there is none), with one exception: ErrNoResponse makes the server send nothing at all. The server calls the error's methods (Is, Unwrap) to choose the exception; one that does not return normally is logged the same way and answered with ServerDeviceFailure.
 
@@ -3287,6 +3369,10 @@ type WriteFileRecordsRequest struct {
 	FunctionCode FunctionCode
 	// Records are the sub-requests, in request order.
 	Records []FileRecord
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 ```
 

@@ -374,6 +374,7 @@ func TestServerDispatch_FC23Success(t *testing.T) {
 		ReadQty:      2,
 		WriteAddr:    0x0020,
 		WriteValues:  []uint16{7, 8, 9},
+		RequestSeq:   1, // the first request handleTransport read
 	}
 	if !reflect.DeepEqual(got, wantReq) {
 		t.Fatalf("handler saw %+v, want %+v", got, wantReq)

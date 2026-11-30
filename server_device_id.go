@@ -28,6 +28,10 @@ type DeviceIdentificationRequest struct {
 	// ObjectID is the first object to return for stream access (0x01-0x03) or
 	// the requested object for individual access (0x04).
 	ObjectID DeviceIDObjectID
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // DeviceIdentificationResponse is returned by
@@ -97,6 +101,8 @@ func (ms *Server) handleReadDeviceIdentification(ctx context.Context, req *adu.R
 	resp, err := h.HandleDeviceIdentification(ctx, &DeviceIdentificationRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 		MEIType:      MEIReadDeviceIdentification,

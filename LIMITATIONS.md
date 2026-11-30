@@ -90,6 +90,14 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   on the wire, and starts over on every connection. The MBAP transaction ID
   beside it is the client's and may repeat. Neither is meant as a metric
   label.
+- **A context's cause is its first.** Since v1.25.0 the cause of a handler's
+  context says why it was cancelled (`ErrServerStopped`,
+  `ErrConnectionClosed`, `ErrConnectionEnded`), and keeps the first event: a
+  handler whose client left and whose server then stopped still sees
+  `ErrConnectionEnded`. `DecisionEnded` reports the later stop. The cause does
+  not say which of a client's leaving, a reset or a timeout ended the
+  connection beyond the error it wraps; `ConnectionCloseMetrics` reports the
+  reason.
 - **Decisions only of the authorizer.** `AuthorizationDecisionMetrics` reports
   the decisions of `ServerConfig.Authorizer`; a request the server answers
   itself (malformed, unserved function code) is never decided and is reported

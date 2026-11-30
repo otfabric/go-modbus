@@ -231,6 +231,18 @@ its own. Neither is a metric label.
 |---|---|
 | A decision, joined to its PDU record | `AuthorizationDecisionEvent.Request.{ConnectionID,RequestSeq}` = `ServerPDUExchange.{ConnectionID,RequestSeq}` |
 | A violation, joined to its PDU record | `ProtocolViolation.{ConnectionID,RequestSeq}` = `ServerPDUExchange.{ConnectionID,RequestSeq}` |
+| A fact of the application's own (a handler's), joined to the server's reports of the request (since v1.25.0) | the request struct's `ConnectionID` and `RequestSeq` (`HoldingRegistersRequest` and every other) = `ServerPDUExchange.{ConnectionID,RequestSeq}` = `AuthorizationDecisionEvent.Request.{ConnectionID,RequestSeq}` |
+
+Since v1.25.0 a handler method receives the same pair in its request struct,
+so that a layer built on the server (an information model, an audit log)
+keys what it reports by the request it concerns, and invents no identifier of
+its own. Filling them costs no allocation: the request path with nothing
+configured allocates what it did in v1.24.0
+(`TestServeRequest_AllocationBudgetUnset`). Why a handler's context ended is
+its cause (`context.Cause`: `ErrServerStopped`, `ErrConnectionClosed`,
+`ErrConnectionEnded`, [API.md § 3.3](API.md#33-requesthandler-interface)); the
+close itself, with its reason, is what `ConnectionCloseMetrics` and
+`ServerConnectionMetrics` report.
 
 **Cost.** The interfaces are found once, by type assertion, in `New` and
 `NewServer`. The `ConnectionID` is allocated whether or not they are

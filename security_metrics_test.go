@@ -510,8 +510,8 @@ func TestAcceptErrorMetrics(t *testing.T) {
 		acceptErr := errors.New("accept tcp: too many open files")
 		ln := &scriptedListener{script: []error{acceptErr, acceptErr}}
 		run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-		run.ctx, run.cancel = context.WithCancel(context.Background())
-		defer run.cancel()
+		run.ctx, run.cancel = context.WithCancelCause(context.Background())
+		defer run.cancel(nil)
 		run.wg.Add(1)
 		ms.acceptTCPClients(run, nil)
 		m.mu.Lock()
@@ -533,7 +533,7 @@ func TestAcceptErrorMetrics_StopFromHook(t *testing.T) {
 	ms.acceptMetrics = acceptStopper{ms: ms}
 	ms.started = true
 	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	ms.run = run
 	run.wg.Add(1)
 	done := make(chan struct{})

@@ -383,10 +383,16 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	defer share.done()
 	defer ms.leave(run)
 
-	connCtx, connCancel := context.WithCancel(run.ctx)
-	defer connCancel()
+	connCtx, connCancel := context.WithCancelCause(run.ctx)
+	// A connection that ends without an earlier cause (a failed handshake,
+	// one refused by ConnectionAuthorizer) ends with ErrConnectionEnded.
+	defer connCancel(ErrConnectionEnded)
 	ms.lock.Lock()
 	sc.cancel = connCancel
+	if sc.closed.Load() {
+		// Closed by Server.CloseConnection before its context existed.
+		connCancel(ErrConnectionClosed)
+	}
 	ms.lock.Unlock()
 	st := connState{id: id, localAddr: addrString(sock.LocalAddr()), run: run, share: share, sc: sc}
 
@@ -522,7 +528,7 @@ const answeredCloseDrain = 100 * time.Millisecond
 // connection, so it must not run the application's code again after the
 // callback that called Shutdown, apart from the outcome of the request that
 // callback belongs to.
-func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelFunc, t *inttrans.TCP, clientAddr, clientRole string) {
+func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelCauseFunc, t *inttrans.TCP, clientAddr, clientRole string) {
 	type inbound struct {
 		req      *adu.Request
 		txnID    uint16
@@ -696,7 +702,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 					mu.Unlock()
 				}
 				cause.set(reason, rerr)
-				connCancel()
+				connCancel(handlerCause(reason, rerr))
 				return
 			}
 			var readAt time.Time
@@ -728,7 +734,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	defer func() {
 		if !stopped {
 			cause.set(CloseCallbackExited, ErrCallbackExited)
-			connCancel()
+			connCancel(handlerCause(CloseCallbackExited, ErrCallbackExited))
 			close(quit)
 			_ = t.Close()
 			<-readerDone
@@ -747,7 +753,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		if run.ctx.Err() != nil {
 			// Stopped: a request read before the server stopped is not
 			// dispatched after, as its answer could not be written.
-			cause.set(CloseServerStopped, context.Cause(run.ctx))
+			cause.set(CloseServerStopped, run.ctx.Err())
 			break
 		}
 		if st.sc != nil && st.sc.closed.Load() {
@@ -782,8 +788,9 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		if res != nil {
 			if writeErr := t.WriteFrame(in.txnID, res); writeErr != nil {
 				ms.logger.Warningf("failed to write response, closing link (client address: '%s'): %v", clientAddr, writeErr)
-				cause.set(writeCloseReason(run.ctx, st.sc, writeErr))
-				connCancel()
+				reason, err := writeCloseReason(run.ctx, st.sc, writeErr)
+				cause.set(reason, err)
+				connCancel(handlerCause(reason, err))
 				break
 			}
 		}
@@ -800,6 +807,9 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		mu.Unlock()
 	}
 
+	// The context ends with the reason the loop ended for (a request the
+	// server closes the connection after, say), unless it ended before.
+	connCancel(handlerCause(cause.get()))
 	// Closing the socket ends the reader if it is still reading; quit ends it if
 	// it is waiting to hand over a request.
 	stopped = true
@@ -1309,6 +1319,8 @@ func (ms *Server) handleExceptionStatus(ctx context.Context, req *adu.Request, t
 	status, err := h.HandleExceptionStatus(ctx, &ExceptionStatusRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -1336,6 +1348,8 @@ func (ms *Server) handleCommEventCounter(ctx context.Context, req *adu.Request, 
 	cr, err := h.HandleCommEventCounter(ctx, &CommEventCounterRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -1369,6 +1383,8 @@ func (ms *Server) handleCommEventLog(ctx context.Context, req *adu.Request, txnI
 	cl, err := h.HandleCommEventLog(ctx, &CommEventLogRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
