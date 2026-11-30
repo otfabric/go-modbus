@@ -1486,12 +1486,52 @@ func (h *handler) HandleHoldingRegisters(ctx context.Context, req *modbus.Holdin
 }
 ```
 
-The `ctx` passed to a handler is cancelled when the server stops and when the
+The `ctx` passed to a handler is cancelled when the server stops, when the
+application closes the connection (`Server.CloseConnection`) and when the
 client disconnects, including while the handler is running: the server keeps
 reading the connection during a handler call. (A client that only shuts down
 its sending side cannot be told apart from one that left, and has the same
 effect.) Requests a client pipelined before disconnecting are still dispatched,
 in order.
+
+**Why the context ended** (since v1.25.0). `context.Cause(ctx)` names the event
+that cancelled the context first; `ctx.Err()` stays `context.Canceled`. The
+same holds for the context of `ServerConfig.Authorizer` and
+`ServerConfig.ConnectionAuthorizer`, which is the connection's.
+
+| Event | `context.Cause(ctx)` | `modbus.DecisionEnded(ctx)` |
+|---|---|---|
+| `Stop` or `Shutdown` | `ErrServerStopped` | `ErrServerStopped` |
+| `Server.CloseConnection` | `ErrConnectionClosed` | `ErrConnectionClosed` |
+| The client disconnected, a read or write failed or timed out, a malformed request or `ErrProtocolError` closed the connection, a callback called `runtime.Goexit` | matches `ErrConnectionEnded`, and wraps the error that ended the connection where there is one (`io.EOF` for a client that closed, `ErrCallbackExited`) | nil, until the server stops or the connection is closed |
+
+The first two are the events that end a decision of the server's own decision
+points (`ErrDecisionEnded`); a client that leaves does not end one. The cause
+keeps the first event: when the client left and the server then stopped, it is
+still `ErrConnectionEnded`. `DecisionEnded(ctx)` reports the server's state when
+it is called, from the context the server passed (or one derived from it), and
+does not allocate; it is nil for any other context. A handler that decides
+something itself, whether to store a write say, asks it after its decision and
+refuses when it is not nil, as the server's own decision points do:
+
+```go
+ok, err := h.approve(ctx, req) // may block
+if err == nil && modbus.DecisionEnded(ctx) != nil {
+    return nil, modbus.ErrServerDeviceFailure // decided too late: the server stopped or closed the connection
+}
+```
+
+**Request identity** (since v1.25.0). Every request struct carries
+`ConnectionID` and `RequestSeq`: the connection the request arrived on and its
+position among the requests read from it, the same identifiers the server's
+reports give the request (`AuthorizationRequest`, `AuthorizationDecisionEvent`,
+`ServerPDUExchange`, `ProtocolViolation`; `ConnectionID` also in
+`ServerConnectionEvent`). A handler that records something of its own about a
+request, an application-level fact or an audit record, puts them in it, so that
+it joins the server's reports of the same request by key. Only the pair
+identifies a request in the process; neither is a metric label (see
+[Connection identity](#connection-identity-and-lifecycle-since-v1220)). They
+cost nothing when unused.
 
 **Slices.** The slices in a request (`Args`, `WriteValues`, `Data`, `Requests`,
 `Records`) are the handler's to keep or change. A slice, or a response struct, a
@@ -1591,6 +1631,8 @@ type CoilsRequest struct {
     Quantity     uint16       // number of consecutive coils
     IsWrite      bool         // true for FC05/FC15 (writes)
     Args         []bool       // coil values for write requests (nil for reads)
+    ConnectionID ConnectionID // the connection the request arrived on (since v1.25.0)
+    RequestSeq   uint64       // its position among the requests read from it (since v1.25.0)
 }
 
 type DiscreteInputsRequest struct {
@@ -1600,6 +1642,8 @@ type DiscreteInputsRequest struct {
     FunctionCode FunctionCode // FC02
     Addr         uint16
     Quantity     uint16
+    ConnectionID ConnectionID // the connection the request arrived on (since v1.25.0)
+    RequestSeq   uint64       // its position among the requests read from it (since v1.25.0)
 }
 
 type HoldingRegistersRequest struct {
@@ -1611,6 +1655,8 @@ type HoldingRegistersRequest struct {
     Quantity     uint16
     IsWrite      bool         // true for FC06/FC16 (writes)
     Args         []uint16     // register values for write requests (nil for reads)
+    ConnectionID ConnectionID // the connection the request arrived on (since v1.25.0)
+    RequestSeq   uint64       // its position among the requests read from it (since v1.25.0)
 }
 
 type InputRegistersRequest struct {
@@ -1620,6 +1666,8 @@ type InputRegistersRequest struct {
     FunctionCode FunctionCode // FC04
     Addr         uint16
     Quantity     uint16
+    ConnectionID ConnectionID // the connection the request arrived on (since v1.25.0)
+    RequestSeq   uint64       // its position among the requests read from it (since v1.25.0)
 }
 ```
 
@@ -1645,6 +1693,10 @@ range gets the exception the specification prescribes and the connection is kept
 request whose function code has the exception bit set (`0x80`..`0xFF`) is not answered
 and the connection is kept (see
 [INTEROPERABILITY.md](INTEROPERABILITY.md#how-the-server-treats-a-request)).
+
+Every request type of this section also carries `ConnectionID` and
+`RequestSeq` (since v1.25.0; not repeated in the listings below), and every
+handler's context the cause described in [§ 3.3](#33-requesthandler-interface).
 
 #### Serial-line function codes (FC07, FC0B, FC0C)
 
@@ -1965,7 +2017,7 @@ be safe for concurrent use and return quickly. It may call `Stop` or
 | Kind | supplemental: after the server's own checks, it can only refuse |
 | Goroutine | the connection's; other connections are served meanwhile |
 | Held while it runs | the connection's `MaxClients` slot and per-host count; up to 16 further requests of the connection read ahead, not served |
-| Context | the connection's: cancelled when the client disconnects, the server stops, or `CloseConnection` closes it. No deadline; nothing stops an authorizer that ignores it |
+| Context | the connection's: cancelled when the client disconnects, the server stops, or `CloseConnection` closes it; `context.Cause` says which (`ErrConnectionEnded`, `ErrServerStopped`, `ErrConnectionClosed`, § 3.3, since v1.25.0). No deadline; nothing stops an authorizer that ignores it |
 | Events that end a decision | `Stop`, `Shutdown`, `CloseConnection`: an allow after them refuses (`ErrDecisionEnded`). A client that disconnects does not end it: the requests it sent are still decided and served |
 | Input | `AuthorizationRequest` describes the request; changing it changes nothing. It has the addresses and quantities written, not the values |
 | Grants | one request |
@@ -2005,7 +2057,7 @@ type ConnectionAuthorizerFunc func(ctx context.Context, info TLSHandshakeInfo) e
 |---|---|
 | TLS handshake, chain verified against `TLSClientCAs` | a failure ends here (`TLSHandshakeMetrics`, `Err` set); the authorizer is not asked |
 | `TLSHandshakeMetrics.OnTLSHandshake` | the completed handshake |
-| `AuthorizeConnection(ctx, info)` | `info` as `OnTLSHandshake` got it (`Err` nil, `Verified`, `PeerCertificates`, `VerifiedChains`, `Role`, `RoleErr`, addresses, `ConnectionID`), parsed afresh for this call; `ctx` is the connection's |
+| `AuthorizeConnection(ctx, info)` | `info` as `OnTLSHandshake` got it (`Err` nil, `Verified`, `PeerCertificates`, `VerifiedChains`, `Role`, `RoleErr`, addresses, `ConnectionID`), parsed afresh for this call; `ctx` is the connection's, its cause `ErrServerStopped` or `ErrConnectionClosed` once cancelled (§ 3.3, since v1.25.0) |
 | `nil` | the connection is served: `OnConnectionOpened`, `ServerConnectionOpened`, requests |
 | an error | the connection is closed without reading a request; `OnConnectionRejected` and `ServerConnectionRejected` with `RejectNotAuthorized`, `ServerConnectionEvent.Err` matching `ErrNotAuthorized` and wrapping the error; logged at warning level. Never opened or closed |
 | a panic | as an error (fail closed), logged at error level with its stack; `Err` matches `ErrNotAuthorized` |

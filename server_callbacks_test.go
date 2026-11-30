@@ -363,7 +363,7 @@ func acceptLoop(t *testing.T, ln net.Listener, logger Logger) (stop func(), done
 		t.Fatalf("NewServer: %v", err)
 	}
 	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	run.wg.Add(1)
 	ended := make(chan struct{})
 	go func() {
@@ -371,7 +371,7 @@ func acceptLoop(t *testing.T, ln net.Listener, logger Logger) (stop func(), done
 		close(ended)
 	}()
 	// As Shutdown: the stop context first, then the listener.
-	return func() { run.cancel(); _ = ln.Close() }, ended
+	return func() { run.cancel(ErrServerStopped); _ = ln.Close() }, ended
 }
 
 // The accept loop waits after an Accept that failed: 5 ms, then twice as long

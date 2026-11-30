@@ -35,6 +35,8 @@ func (ms *Server) handleReadRegisters(ctx context.Context, req *adu.Request, txn
 		regs, err = ms.handler.HandleHoldingRegisters(ctx, &HoldingRegistersRequest{
 			ClientAddr:   clientAddr,
 			ClientRole:   clientRole,
+			ConnectionID: connFrom(ctx).id,
+			RequestSeq:   req.Seq,
 			UnitID:       req.UnitID,
 			FunctionCode: fc,
 			Addr:         addr,
@@ -45,6 +47,8 @@ func (ms *Server) handleReadRegisters(ctx context.Context, req *adu.Request, txn
 		regs, err = ms.handler.HandleInputRegisters(ctx, &InputRegistersRequest{
 			ClientAddr:   clientAddr,
 			ClientRole:   clientRole,
+			ConnectionID: connFrom(ctx).id,
+			RequestSeq:   req.Seq,
 			UnitID:       req.UnitID,
 			FunctionCode: fc,
 			Addr:         addr,
@@ -85,6 +89,8 @@ func (ms *Server) handleWriteSingleRegister(ctx context.Context, req *adu.Reques
 	_, err := ms.handler.HandleHoldingRegisters(ctx, &HoldingRegistersRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCWriteSingleRegister,
 		Addr:         addr,
@@ -127,6 +133,8 @@ func (ms *Server) handleMaskWriteRegister(ctx context.Context, req *adu.Request,
 	err := mwh.HandleMaskWrite(ctx, &MaskWriteRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCMaskWriteRegister,
 		Addr:         addr,
@@ -199,6 +207,8 @@ func (ms *Server) handleReadWriteMultipleRegisters(ctx context.Context, req *adu
 	regs, err := rwh.HandleReadWriteRegisters(ctx, &ReadWriteRegistersRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCReadWriteMultipleRegs,
 		ReadAddr:     readAddr,
@@ -263,6 +273,8 @@ func (ms *Server) handleWriteMultipleRegisters(ctx context.Context, req *adu.Req
 	_, err := ms.handler.HandleHoldingRegisters(ctx, &HoldingRegistersRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCWriteMultipleRegisters,
 		Addr:         addr,

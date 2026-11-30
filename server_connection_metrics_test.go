@@ -142,8 +142,8 @@ func TestServerAccept_ConnectionDuringStopIsNotReported(t *testing.T) {
 	// Shutdown has run between Accept and the admission.
 	ln := &scriptedListener{script: []error{nil}}
 	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
-	defer run.cancel()
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
+	defer run.cancel(nil)
 	run.wg.Add(1)
 	ms.acceptTCPClients(run, nil)
 	run.wg.Wait()

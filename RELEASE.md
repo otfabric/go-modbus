@@ -1,5 +1,35 @@
 # go-modbus Releases
 
+## v1.25.0
+
+**Date:** 2026-11-30
+**Previous release:** v1.24.1
+
+Gives a request handler what the server's own reports and decision points already have: the request's `ConnectionID` and `RequestSeq`, so that a fact a layer above records about a request (go-sunspec's `ServerEvent`, an audit record) joins the server's reports of it by key; and the reason its context was cancelled, so that a handler can end a decision of its own on the server's stop or `CloseConnection` only, as `ServerConfig.Authorizer` does. Both follow from the policy 1.7 review of go-sunspec (otfabric/engineering `audit/reviews/policy-1.7/go-sunspec.md`, OBS-R02 and SEC-R02). Nothing changes on the wire, and nothing changes for an application that does not use them.
+
+### Added
+
+- `ConnectionID` and `RequestSeq` on every request struct a handler method receives: `CoilsRequest`, `DiscreteInputsRequest`, `HoldingRegistersRequest`, `InputRegistersRequest`, `MaskWriteRequest`, `ReadWriteRegistersRequest`, `ExceptionStatusRequest`, `CommEventCounterRequest`, `CommEventLogRequest`, `DiagnosticsRequest`, `ReportServerIDRequest`, `ReadFileRecordsRequest`, `WriteFileRecordsRequest`, `FIFOQueueRequest`, `DeviceIdentificationRequest`. They are the values of the same request's `AuthorizationRequest`, `AuthorizationDecisionEvent.Request`, `ServerPDUExchange` and `ProtocolViolation`. The structs stay comparable where they were.
+- A cause on the context of handler methods, `ServerConfig.Authorizer` and `ServerConfig.ConnectionAuthorizer` (`context.Cause`): `ErrServerStopped` (new) when `Shutdown` or `Stop` cancelled it, `ErrConnectionClosed` when `Server.CloseConnection` did, and an error matching `ErrConnectionEnded` (new) for any other end of the connection (the client left, a read or write failed or timed out, a malformed request or `ErrProtocolError` closed it, a callback called `runtime.Goexit`), wrapping the error that ended it where there is one (`io.EOF`, `ErrCallbackExited`). The cause is the first event.
+- `DecisionEnded(ctx) error`: `ErrServerStopped` or `ErrConnectionClosed` once the server stopped or the connection was closed, nil otherwise, also after the client left. It reports the state when called, so a handler that decides something itself refuses a decision that returns after a stop, also when its client had left before (a cause keeps the first event). It does not allocate.
+
+### Fixed
+
+- A connection closed by `CloseConnection` before its goroutine had made its context now starts with that context cancelled (cause `ErrConnectionClosed`), as `CloseConnection` documents ("the connection's context is cancelled ... at once"). Up to v1.24.1 the context of such a connection was not cancelled; its socket was closed and nothing of it was served, so no handler saw the difference.
+
+`ctx.Err()` is `context.Canceled` in every case, as before. The close reasons and their errors reported to `ConnectionCloseMetrics` and `ServerConnectionMetrics` are unchanged. Without the new fields read, the request path allocates what it did in v1.24.1 (`TestServeRequest_AllocationBudgetUnset`: FC03 5, FC06 6, FC16 6 with go1.27.4).
+
+### Tests
+
+- Every request struct carries the connection's ID and the request's sequence number, all fifteen through the dispatch path; over `tcp` and `tcp+tls` the pair a handler sees equals the one of the `Authorizer`'s decision and of the PDU exchange of the same request.
+- The cause and `DecisionEnded` over `tcp` and `tcp+tls`: a stop, a `CloseConnection`, a client that left, and a client that left before the server stopped (cause `ErrConnectionEnded`, `DecisionEnded` `ErrServerStopped`); the authorizers' context on a stop and on a `CloseConnection`; a connection the `ConnectionAuthorizer` refused; the server closing after `ErrProtocolError` and after a handler's `runtime.Goexit`; a response that cannot be written after the handler closed its own connection; a connection closed before its context existed. Go-modbus has no RTU or ASCII server: handlers run on `tcp` and `tcp+tls` only.
+
+### Documentation
+
+- API.md § 3.3 (why the context ended, request identity), § 3.4 to 3.7; ERRORS.md (`ErrServerStopped`, `ErrConnectionEnded`); OBSERVABILITY.md (a handler's facts joined by key); SECURITY.md (a decision in a handler); LIMITATIONS.md (a cause is the first event); docs/FEATURE-STATUS.md at v1.25.0.
+
+---
+
 ## v1.24.1
 
 **Date:** 2026-11-30

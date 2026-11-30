@@ -1,6 +1,6 @@
 # Support and feature matrix
 
-What go-modbus supports, how each feature is tested, and against what. Status: v1.24.0. Function-by-function detail, server behaviour on invalid requests and per-stack results are in [INTEROPERABILITY.md](../INTEROPERABILITY.md); what is out of scope is in [LIMITATIONS.md](../LIMITATIONS.md).
+What go-modbus supports, how each feature is tested, and against what. Status: v1.25.0. Function-by-function detail, server behaviour on invalid requests and per-stack results are in [INTEROPERABILITY.md](../INTEROPERABILITY.md); what is out of scope is in [LIMITATIONS.md](../LIMITATIONS.md).
 
 None of this is a conformance claim: nothing is certified, and no Modbus Organization conformance test has been attempted.
 
@@ -8,7 +8,7 @@ None of this is a conformance claim: nothing is certified, and no Modbus Organiz
 
 | go-modbus | Go | modbus-interop | Supported |
 |---|---|---|---|
-| **v1.24.0** | 1.26 or later (CI: 1.26 and 1.27) | v0.4.2 | **yes** |
+| **v1.25.0** | 1.26 or later (CI: 1.26 and 1.27) | v0.4.2 | **yes** |
 
 Security fixes: see [SECURITY.md](../SECURITY.md).
 
@@ -47,5 +47,6 @@ Security fixes: see [SECURITY.md](../SECURITY.md).
 | Closing one served connection (`Server.CloseConnection`) | n/a | ✅ | ✅ unit | n/a |
 | Additions to the TLS configuration (`ConfigureTLS`), within what MBAPS requires | ✅ `tcp+tls` only | ✅ `tcp+tls` only | ✅ unit, e2e (TLS) | n/a |
 | Security observability: PDU taps, protocol violations, TLS handshakes, refused connections ([OBSERVABILITY.md](../OBSERVABILITY.md)) | ✅ | ✅ | ✅ unit, e2e | n/a |
+| A handler's request identity and why its context ended (`ConnectionID`, `RequestSeq` in every request struct, `context.Cause`, `DecisionEnded`; since v1.25.0) | n/a | ✅ | ✅ unit, e2e (`tcp`, `tcp+tls`) | n/a |
 | Connection identity and lifecycle (`ConnectionID`, `ConnectionMetrics`, `ServerConnectionMetrics`) | ✅ | ✅ | ✅ unit, e2e | n/a |
 | Which optional metrics extensions are in use (`Server.MetricsExtensions`, `ClientInfo.MetricsExtensions`) | ✅ | ✅ | ✅ unit | n/a |

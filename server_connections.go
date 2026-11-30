@@ -5,6 +5,7 @@ package modbus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
 )
@@ -13,6 +14,71 @@ import (
 // ServerConnectionMetrics report with CloseByApplication, for a connection the
 // application closed with Server.CloseConnection. Since v1.24.0.
 var ErrConnectionClosed = errors.New("modbus: connection closed by the application")
+
+// ErrServerStopped is the cause (context.Cause) of the context the server
+// hands a RequestHandler method and its decision points
+// (ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer) once it is
+// cancelled because the server stopped (Shutdown, Stop). See RequestHandler,
+// "Why the context ended". Since v1.25.0.
+var ErrServerStopped = errors.New("modbus: server stopped")
+
+// ErrConnectionEnded is matched by the cause (context.Cause) of the context
+// the server hands a RequestHandler method and its decision points once it is
+// cancelled because the connection ended for a reason other than the
+// server's stop (ErrServerStopped) or Server.CloseConnection
+// (ErrConnectionClosed): the client disconnected or shut down its sending
+// side, a read from it or a write to it failed or timed out, the server
+// closed it after a malformed request or ErrProtocolError, or a callback
+// called runtime.Goexit. The cause also wraps the error that ended the
+// connection where there is one, as ConnectionCloseMetrics reports it (io.EOF
+// for a client that closed it, ErrCallbackExited, ...). See RequestHandler,
+// "Why the context ended". Since v1.25.0.
+var ErrConnectionEnded = errors.New("modbus: connection ended")
+
+// handlerCause returns the cause the context of a connection is cancelled
+// with when it ends with reason and err, as ConnectionCloseMetrics reports
+// them. The cause of a stop or a CloseConnection is set before the socket is
+// closed (Shutdown cancels the run, CloseConnection the connection), so
+// those reasons only repeat it.
+func handlerCause(reason CloseReason, err error) error {
+	if reason == CloseServerStopped {
+		return ErrServerStopped
+	}
+	if reason == CloseByApplication {
+		return ErrConnectionClosed
+	}
+	if err == nil || errors.Is(err, ErrConnectionEnded) {
+		return ErrConnectionEnded
+	}
+	return fmt.Errorf("%w: %w", ErrConnectionEnded, err)
+}
+
+// DecisionEnded reports whether the events that end a decision of the
+// server have happened for the request or the connection whose context is
+// ctx, as the server's own decision points see them (see ErrDecisionEnded):
+// ErrServerStopped once the server stopped (Shutdown, Stop), else
+// ErrConnectionClosed once the application closed the connection
+// (Server.CloseConnection), else nil. A client that disconnected does not end
+// a decision, and nil is returned for it.
+//
+// ctx is the context the server passed to a RequestHandler method or a
+// decision point, or one derived from it; for any other context it returns
+// nil. Unlike context.Cause(ctx), which keeps the first reason ctx was
+// cancelled for, it reports the server's state when it is called: a handler
+// that decides something itself (whether to store a write, say) calls it
+// after its decision, and refuses when it is not nil, so that a decision
+// that returns after the server stopped grants nothing, also when its client
+// had left before. It does not allocate. Since v1.25.0.
+func DecisionEnded(ctx context.Context) error {
+	st := connFrom(ctx)
+	switch {
+	case st.run != nil && st.run.ctx.Err() != nil:
+		return ErrServerStopped
+	case st.sc != nil && st.sc.closed.Load():
+		return ErrConnectionClosed
+	}
+	return nil
+}
 
 // serverConn is the entry of one connection in Server.conns, from the moment
 // the accept loop counts it in tcpClients until its goroutine ends. Its fields
@@ -23,7 +89,7 @@ type serverConn struct {
 	conn net.Conn
 	// cancel cancels the connection's context; nil until its goroutine has
 	// started.
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	// closed is set by CloseConnection.
 	closed atomic.Bool
 }
@@ -53,7 +119,7 @@ func (ms *Server) CloseConnection(id ConnectionID) bool {
 	ms.lock.Lock()
 	sc := ms.conns[id]
 	var conn net.Conn
-	var cancel context.CancelFunc
+	var cancel context.CancelCauseFunc
 	if sc != nil {
 		sc.closed.Store(true)
 		conn, cancel = sc.conn, sc.cancel
@@ -63,7 +129,7 @@ func (ms *Server) CloseConnection(id ConnectionID) bool {
 		return false
 	}
 	if cancel != nil {
-		cancel()
+		cancel(ErrConnectionClosed)
 	}
 	_ = conn.Close()
 	return true

@@ -63,7 +63,8 @@ var ErrNotAuthorized = errors.New("modbus: request not authorized")
 // served as usual. The server sets no deadline: ctx is cancelled when the
 // client disconnects, when the server stops (Shutdown, Stop) and when the
 // application closes the connection (Server.CloseConnection), and nothing
-// stops an authorizer that ignores it.
+// stops an authorizer that ignores it. Its cause says which (see
+// RequestHandler, "Why the context ended").
 //
 // A decision ends with the server's stop and with CloseConnection: an
 // authorizer that returns nil after either has refused, the request is not
@@ -279,7 +280,8 @@ type AuthorizationDecisionEvent struct {
 // handshake (Err nil, Verified true, the role and RoleErr included), parsed
 // afresh for this call: it is the receiver's. ctx is the connection's
 // context, cancelled when the server stops and when the application closes
-// the connection (Server.CloseConnection). The server sets no deadline, and
+// the connection (Server.CloseConnection), with ErrServerStopped or
+// ErrConnectionClosed as its cause. The server sets no deadline, and
 // does not notice a client that leaves meanwhile: nothing is read from the
 // connection before the decision.
 //

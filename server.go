@@ -153,6 +153,10 @@ type CoilsRequest struct {
 	Quantity     uint16
 	IsWrite      bool
 	Args         []bool
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // DiscreteInputsRequest is passed to HandleDiscreteInputs for read requests (FC02).
@@ -164,6 +168,10 @@ type DiscreteInputsRequest struct {
 	FunctionCode FunctionCode
 	Addr         uint16
 	Quantity     uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // HoldingRegistersRequest is passed to HandleHoldingRegisters for both read (FC03)
@@ -182,6 +190,10 @@ type HoldingRegistersRequest struct {
 	Quantity     uint16
 	IsWrite      bool
 	Args         []uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // InputRegistersRequest is passed to HandleInputRegisters for read requests (FC04).
@@ -193,6 +205,10 @@ type InputRegistersRequest struct {
 	FunctionCode FunctionCode
 	Addr         uint16
 	Quantity     uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // ErrNoResponse is returned by a handler method to leave the request unanswered:
@@ -220,6 +236,30 @@ var ErrNoResponse = errors.New("modbus: no response")
 // ends the connection's goroutine: the request is not answered, its outcome
 // is reported to ServerMetrics.OnError with ErrCallbackExited, and the
 // connection is closed (CloseCallbackExited); the server goes on.
+//
+// Why the context ended. context.Cause of a cancelled handler context (and of
+// the context ServerConfig.Authorizer and ServerConfig.ConnectionAuthorizer
+// receive, which is the same) says which event cancelled it first:
+// ErrServerStopped for Shutdown or Stop, ErrConnectionClosed for
+// Server.CloseConnection, and an error matching ErrConnectionEnded for any
+// other end of the connection, the client's disconnect among them. ctx.Err()
+// is context.Canceled in each case, as before v1.25.0. The first two are the
+// events that end a decision of the server's own decision points (see
+// ErrDecisionEnded); a client that leaves does not end one. A cause keeps the
+// first event: one whose client left and whose server then stopped keeps
+// ErrConnectionEnded. A handler that decides something itself, and must not
+// grant once the server stopped, asks DecisionEnded after its decision,
+// which reports the server's state when it is called. Since v1.25.0.
+//
+// Request identity. Every request struct carries ConnectionID and RequestSeq,
+// the identifiers the server's own reports give the request:
+// AuthorizationRequest, AuthorizationDecisionEvent, ServerPDUExchange,
+// ProtocolViolation. A handler that reports something of its own about a
+// request (an application-level fact, an audit record) puts them in it, so
+// that it joins the server's reports of the same request by key. They are
+// per process and per connection respectively (see ConnectionID and
+// AuthorizationRequest.RequestSeq), for correlation, not for metric labels.
+// They cost nothing when unused. Since v1.25.0.
 //
 // An error returned by a handler method is sent to the client as the matching
 // Modbus exception (ServerDeviceFailure when there is none), with one exception:
@@ -283,6 +323,10 @@ type MaskWriteRequest struct {
 	Addr         uint16
 	AndMask      uint16
 	OrMask       uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // MaskWriteHandler is an optional interface for serving FC22 (Mask Write Register).
@@ -303,6 +347,10 @@ type ReadWriteRegistersRequest struct {
 	ReadQty      uint16
 	WriteAddr    uint16
 	WriteValues  []uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // ReadWriteHandler is an optional interface for serving FC23 (Read/Write Multiple
@@ -319,6 +367,10 @@ type ExceptionStatusRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // ExceptionStatusHandler is an optional interface for serving FC07 (Read Exception
@@ -334,6 +386,10 @@ type CommEventCounterRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // CommEventCounterHandler is an optional interface for serving FC0B (Get Comm Event
@@ -349,6 +405,10 @@ type CommEventLogRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // CommEventLogHandler is an optional interface for serving FC0C (Get Comm Event
@@ -395,7 +455,7 @@ type Server struct {
 	run         *serverRun
 	wg          *sync.WaitGroup
 	tcpListener net.Listener
-	stopCancel  context.CancelFunc
+	stopCancel  context.CancelCauseFunc
 	stopCtx     context.Context
 }
 
@@ -405,8 +465,9 @@ type Server struct {
 // one, and goroutines of the previous cycle that are still winding down (after
 // a Shutdown whose context expired) cannot mix with the new cycle.
 type serverRun struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
+	ctx context.Context
+	// cancel cancels ctx with ErrServerStopped as its cause (Shutdown).
+	cancel   context.CancelCauseFunc
 	listener net.Listener
 	// wg counts the accept loop and the client goroutines of this cycle.
 	wg *sync.WaitGroup
@@ -573,14 +634,14 @@ func (ms *Server) Start() (err error) {
 	}
 
 	run := &serverRun{wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	ms.stopCtx, ms.stopCancel = run.ctx, run.cancel
 
 	switch ms.transportType {
 	case modbusTCP, modbusTCPOverTLS:
 		run.listener, err = net.Listen("tcp", ms.conf.URL)
 		if err != nil {
-			run.cancel()
+			run.cancel(ErrServerStopped)
 			return
 		}
 		ms.tcpListener = run.listener
@@ -589,7 +650,7 @@ func (ms *Server) Start() (err error) {
 		go ms.acceptTCPClients(run, nil)
 
 	default:
-		run.cancel()
+		run.cancel(ErrServerStopped)
 		err = ErrConfigurationError
 		return
 	}
@@ -635,7 +696,7 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	}
 	ms.started = false
 	run := ms.run
-	run.cancel()
+	run.cancel(ErrServerStopped)
 
 	listenErr := run.listener.Close()
 	for _, sock := range ms.tcpClients {

@@ -30,6 +30,10 @@ type DiagnosticsRequest struct {
 	SubFunction DiagnosticSubFunction
 	// Data is the request data after the sub-function, possibly empty.
 	Data []byte
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // DiagnosticsHandler is an optional interface for serving FC08 (Diagnostics).
@@ -57,6 +61,10 @@ type ReportServerIDRequest struct {
 	ClientRole   string
 	UnitID       uint8
 	FunctionCode FunctionCode
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // ReportServerIDHandler is an optional interface for serving FC17 (Report
@@ -84,6 +92,10 @@ type ReadFileRecordsRequest struct {
 	FunctionCode FunctionCode
 	// Requests are the sub-requests, in request order.
 	Requests []FileRecordRequest
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // ReadFileRecordHandler is an optional interface for serving FC20 (Read File
@@ -105,6 +117,10 @@ type WriteFileRecordsRequest struct {
 	FunctionCode FunctionCode
 	// Records are the sub-requests, in request order.
 	Records []FileRecord
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // WriteFileRecordHandler is an optional interface for serving FC21 (Write
@@ -122,6 +138,10 @@ type FIFOQueueRequest struct {
 	FunctionCode FunctionCode
 	// Addr is the FIFO pointer address.
 	Addr uint16
+	// ConnectionID and RequestSeq identify the request as the server's own
+	// reports do (see RequestHandler, "Request identity"). Since v1.25.0.
+	ConnectionID ConnectionID
+	RequestSeq   uint64
 }
 
 // FIFOQueueHandler is an optional interface for serving FC24 (Read FIFO
@@ -167,6 +187,8 @@ func (ms *Server) handleDiagnostics(ctx context.Context, req *adu.Request, txnID
 	data, err := h.HandleDiagnostics(ctx, &DiagnosticsRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 		SubFunction:  DiagnosticSubFunction(bytesToUint16(BigEndian, sub)),
@@ -207,6 +229,8 @@ func (ms *Server) handleReportServerID(ctx context.Context, req *adu.Request, tx
 	data, err := h.HandleReportServerID(ctx, &ReportServerIDRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -275,6 +299,8 @@ func (ms *Server) handleReadFileRecords(ctx context.Context, req *adu.Request, t
 	records, err := h.HandleReadFileRecords(ctx, &ReadFileRecordsRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 		Requests:     subs,
@@ -346,6 +372,8 @@ func (ms *Server) handleWriteFileRecords(ctx context.Context, req *adu.Request, 
 	if err := h.HandleWriteFileRecords(ctx, &WriteFileRecordsRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 		Records:      recs,
@@ -374,6 +402,8 @@ func (ms *Server) handleReadFIFOQueue(ctx context.Context, req *adu.Request, txn
 	values, err := h.HandleReadFIFOQueue(ctx, &FIFOQueueRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 		Addr:         bytesToUint16(BigEndian, req.Payload),

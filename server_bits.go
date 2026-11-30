@@ -35,6 +35,8 @@ func (ms *Server) handleReadBools(ctx context.Context, req *adu.Request, txnID u
 		coils, err = ms.handler.HandleCoils(ctx, &CoilsRequest{
 			ClientAddr:   clientAddr,
 			ClientRole:   clientRole,
+			ConnectionID: connFrom(ctx).id,
+			RequestSeq:   req.Seq,
 			UnitID:       req.UnitID,
 			FunctionCode: fc,
 			Addr:         addr,
@@ -45,6 +47,8 @@ func (ms *Server) handleReadBools(ctx context.Context, req *adu.Request, txnID u
 		coils, err = ms.handler.HandleDiscreteInputs(ctx, &DiscreteInputsRequest{
 			ClientAddr:   clientAddr,
 			ClientRole:   clientRole,
+			ConnectionID: connFrom(ctx).id,
+			RequestSeq:   req.Seq,
 			UnitID:       req.UnitID,
 			FunctionCode: fc,
 			Addr:         addr,
@@ -88,6 +92,8 @@ func (ms *Server) handleWriteSingleCoil(ctx context.Context, req *adu.Request, t
 	_, err := ms.handler.HandleCoils(ctx, &CoilsRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCWriteSingleCoil,
 		Addr:         addr,
@@ -153,6 +159,8 @@ func (ms *Server) handleWriteMultipleCoils(ctx context.Context, req *adu.Request
 	_, err := ms.handler.HandleCoils(ctx, &CoilsRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FCWriteMultipleCoils,
 		Addr:         addr,
