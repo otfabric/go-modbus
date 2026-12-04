@@ -523,7 +523,7 @@ func (h *ctxHandler) HandleHoldingRegisters(ctx context.Context, req *HoldingReg
 
 // A connection that CloseConnection closed before its goroutine made its
 // context starts with that context cancelled, with ErrConnectionClosed: the
-// TLS handshake of a tcp+tls connection runs with it (since v1.25.2), so it
+// TLS handshake of a tcp+tls connection runs with it (since v1.26.0), so it
 // does not begin, no TLS callback runs, the handshake is reported failed with
 // that cause, and the ConnectionAuthorizer is not asked.
 func TestHandlerContextCause_ClosedBeforeContext(t *testing.T) {

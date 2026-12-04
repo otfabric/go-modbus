@@ -59,7 +59,7 @@ func clientClosesReported(r *connRecorder) int {
 	return n
 }
 
-// C4, L10: the Close of a Dialer connection calls Client.Close. Up to v1.25.1
+// C4, L10: the Close of a Dialer connection calls Client.Close. Up to v1.25.0
 // neither Close returned. Both now return at the bound, the client is closed,
 // and it opens again.
 func TestClientL10_DialerConnCloseCallsClose(t *testing.T) {
