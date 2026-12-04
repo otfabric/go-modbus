@@ -194,6 +194,54 @@ connection it brings. `Close` cancels its context and does not wait for it; a
 connection it brings after `Close` is closed and reported closed.
 `ClientInfo.AbandonedDial` is true while it runs with no request waiting.
 
+### When the server calls your code (since v1.29.0)
+
+Each connection has a goroutine of its own, which serves its requests one at
+a time, in the order they were read, and a goroutine that reads them ahead,
+up to 16. Every callback for a connection runs on that connection's goroutine,
+except the `Logger` entries of the reader. The events of the accept loop are
+delivered by a goroutine of their own. The server holds none of its locks
+while your code runs. A callback that blocks therefore holds its own
+connection, or the delivery of the accept loop's events, and nothing else.
+These are the existing execution model, written down; v1.29.0 changes only
+what a `Shutdown` that gives up leaves behind.
+
+| Your code | Goroutine | Calls overlap? | Context |
+|---|---|---|---|
+| `ServerConfig.AllowClient` | the connection's, before anything is read, holding its `MaxClients` slot | across connections; at most `MaxPendingPerHost` per source | none: it gets the remote address |
+| TLS: the callbacks `ConfigureTLS` installs, the key of `TLSServerCert` | the connection's, during the handshake | across connections | `tls.ClientHelloInfo.Context()`: the connection's, bounded by `TLSHandshakeTimeout` |
+| `ServerConfig.ConnectionAuthorizer`, `TLSHandshakeMetrics` | the connection's, after the handshake | across connections | the connection's |
+| `ConnectionLifecycleMetrics`, `ConnectionCloseMetrics`, `ServerConnectionMetrics` for a served connection | the connection's, at its start and end | across connections | none |
+| `RequestHandler`, `ServerMetrics`, `ServerConfig.Authorizer`, `AuthorizationDecisionMetrics`, `ServerPDUTap`, `ProtocolViolationMetrics` | the connection's, one request at a time | across connections; never for two requests of one connection | the connection's: cancelled by `Stop`, `Shutdown`, `CloseConnection` and when the client leaves, with the cause in `context.Cause` ([API.md § 3.3](API.md#33-requesthandler-interface)). The library sets no deadline |
+| the `Logger`, for a connection | the connection's, or its reader | with that connection's other callbacks | none |
+| `ConnectionMetrics.OnConnectionRejected`, `AcceptErrorMetrics`, `ServerConnectionMetrics` for a refusal, the `Logger` for the accept loop | the goroutine that delivers the accept loop's events, one at a time, in order | no | none |
+
+**Calls into the server.** Any callback may call any method of the server:
+`Addr`, `MetricsExtensions`, `AbandonedCallbacks`, `CloseConnection` of any
+connection (its own included), and `Stop` or `Shutdown`. A `Stop` or
+`Shutdown` from a callback does not wait for the goroutine it was called on
+([API.md § 3.2](API.md#32-lifecycle), row L10 in [TESTING.md](TESTING.md)).
+
+**When capacity is exhausted.** A connection whose callback blocks keeps its
+`MaxClients` slot. When every slot is taken, a new connection is refused at
+once (`RejectMaxClients`, or `RejectPerHostLimit` for a source at its
+share). The refusal is reported on the accept loop's delivery goroutine. A
+connection's reader stops reading once 16 requests wait, which leaves the
+client to TCP flow control. At most 64 accept-loop events wait for delivery.
+The others are neither logged nor reported, and their number is logged once
+delivery catches up.
+
+**What `Shutdown` waits for and what it abandons.** `Shutdown(ctx)` waits for
+every goroutine of the server until `ctx` ends. The callbacks still running
+then are abandoned: they keep running on their own goroutines, with their
+contexts cancelled, and nothing of the library waits beside them
+([Callbacks a Shutdown gave up on](#callbacks-a-shutdown-gave-up-on-since-v1290)).
+
+**Abandoned execution across restarts.** `AbandonedCallbacks` counts the
+abandoned callbacks until they return, also after `Start`. A connection whose
+callback was abandoned keeps its `MaxClients` slot until the callback returns,
+so a restarted server starts with the slots that remain, not with fresh ones.
+
 ### Security-relevant facts (since v1.21.0)
 
 The library reports what it observes; it does not decide what is an attack.
