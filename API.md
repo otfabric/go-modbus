@@ -334,7 +334,7 @@ returns an error matching `os.ErrDeadlineExceeded`; the close goes on, and the
 closes it ends are reported to `ClientConnectionMetrics` from that goroutine once it
 has. A `Close` called while another one is closing (also one that the `Close` of a
 `Dialer` connection makes) returns nil when that close ends, or at the same deadline.
-The client can be opened again at once. Up to v1.25.1 `Close` waited for the
+The client can be opened again at once. Up to v1.25.0 `Close` waited for the
 connections without a bound, and a `Close` made from the `Close` of a `Dialer`
 connection never returned (see [docs/upgrading.md](docs/upgrading.md)).
 
@@ -1236,7 +1236,13 @@ type ServerConfig struct {
     // tcp+tls a connection whose TLS handshake has not completed counts too,
     // but when every slot is taken a new connection replaces the oldest one
     // still handshaking (preferring a host with more of them); a connection
-    // that completed its handshake is never closed to make room.
+    // that completed its handshake is never closed to make room. The
+    // replaced connection is closed and its handshake's context
+    // (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
+    // signer of TLSServerCert still runs for it, it stays counted, apart
+    // from the slots: at most MaxClients such connections at once, beyond
+    // which a new connection is refused (RejectMaxClients) instead of
+    // replacing one (since v1.26.0).
     MaxClients uint
 
     // AllowClient, when set, is asked about every tcp and tcp+tls connection
@@ -1365,7 +1371,7 @@ and the optional extensions of `Metrics` are found there, once
 accepting, cancels per-connection contexts, closes sockets, and blocks until the
 accept loop and all handler goroutines exit or `ctx` expires (returning
 `ctx.Err()`). `Stop()` is equivalent to `Shutdown(context.Background())` — it
-blocks indefinitely. Since v1.25.1 the client sockets are closed outside the
+blocks indefinitely. Since v1.26.0 the client sockets are closed outside the
 server's lock and concurrently: a `tcp+tls` connection sends `close_notify`
 first, which a peer that does not read holds for up to the 5 s write deadline
 of `crypto/tls`, and several such peers cost one such wait, not one each. When
@@ -1403,8 +1409,8 @@ running. Nothing else waits for them: after a `Shutdown` that returned
 stops the server as from any other goroutine (stops accepting, cancels every
 connection's context, closes the listener and the client sockets), then waits for
 every goroutine of the server except the ones of the connection it was called on
-(the accept loop's own, for a `ConnectionMetrics` method or a log entry of the
-accept loop). Up to v1.15.3 a `Stop` called there never returned.
+(the accept loop's own, for a `ConnectionMetrics` method; for a log entry of
+the accept loop, the goroutine that writes such entries, since v1.26.0). Up to v1.15.3 a `Stop` called there never returned.
 
 | Called from a callback | Outcome |
 |---|---|
@@ -2283,9 +2289,17 @@ type Logger interface {
 ```
 
 The methods are called synchronously: on a client from the goroutine of the
-method that logs, on a server from the server's own goroutines (the accept loop,
-and per connection the goroutine that serves it and the one that reads its
-requests). A method that does not return normally is stopped there: its entry is
+method that logs, on a server from the server's own goroutines (per connection
+the goroutine that serves it and the one that reads its requests). Since
+v1.26.0 the entries of the accept loop (a refused or replaced connection, a
+failed `Accept`) are written by a goroutine of the server instead, in order, so
+that admitting connections never waits for the Logger: while it is busy at most
+64 of them wait, the others are dropped, and their number is logged at warning
+level once it takes entries again. `Stop` and `Shutdown` wait for that goroutine
+as for the server's others, so the entries handed over before them are written
+first; called from the Logger on it, they do not wait for it, and the entries
+still waiting are not written. Up to v1.25.0 the accept loop called the Logger
+itself, and a call that waited held every new connection. A method that does not return normally is stopped there: its entry is
 lost, the library goes on, and the failure is written once, at error level with
 the stack, through the same Logger's `Errorf` (on the formatted path, whatever
 the Logger implements); if that does not return normally either, it is dropped.
@@ -2502,7 +2516,7 @@ type ConnectionMetrics interface {
 type RejectReason uint8
 
 const (
-    RejectMaxClients          RejectReason = iota + 1 // closed as soon as accepted: every MaxClients slot taken
+    RejectMaxClients          RejectReason = iota + 1 // closed as soon as accepted: every MaxClients slot taken, none replaceable
     RejectTLSHandshakeEvicted                         // tcp+tls: handshake not completed, closed to make room
     RejectNotAllowed                                  // closed as soon as accepted: ServerConfig.AllowClient refused it
     RejectPerHostLimit                                // closed as soon as accepted: its host had MaxClientsPerHost connections (v1.21.0)
@@ -2714,7 +2728,12 @@ On a server, `OnTLSHandshake` is called once for every admitted `tcp+tls`
 connection (not refused through `AllowClient`, `MaxClients` or
 `MaxClientsPerHost`) when its handshake ends: completed, failed, timed out
 after `TLSHandshakeTimeout`, or cut short by eviction or by the server
-stopping. It runs before `OnConnectionOpened`. On a client it is called for
+stopping. Eviction, the timeout, the server stopping and `CloseConnection`
+close the socket and cancel the handshake's context, which `GetCertificate`
+receives as `ClientHelloInfo.Context()`; a callback that does not return
+still holds its handshake until it does (since v1.26.0; up to v1.25.0 the
+handshake ran with `context.Background()`, and a connection replaced while a
+callback ran was no longer counted). It runs before `OnConnectionOpened`. On a client it is called for
 every handshake of a dial (`Open`, a re-dial, a pool connection), before the
 connection is used; it must not make requests on the same client.
 `PeerCertificates` are parsed afresh for each call from copies of their DER

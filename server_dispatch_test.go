@@ -617,7 +617,7 @@ func TestServerStartTLS_DeadlineErrorOnClosedSocket(t *testing.T) {
 	c1, c2 := net.Pipe()
 	_ = c1.Close()
 	_ = c2.Close()
-	tlsSock, role, _, err := ms.startTLS(c1)
+	tlsSock, role, _, err := ms.startTLS(context.Background(), c1)
 	if !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("want io.ErrClosedPipe, got %v", err)
 	}

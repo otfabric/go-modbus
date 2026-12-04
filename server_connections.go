@@ -92,6 +92,11 @@ type serverConn struct {
 	cancel context.CancelCauseFunc
 	// closed is set by CloseConnection.
 	closed atomic.Bool
+	// evicted is set when the connection was closed during its TLS handshake
+	// to make room for a newer one; it is then counted in
+	// Server.evictedHandshakes until its goroutine ends. Guarded by
+	// Server.lock.
+	evicted bool
 }
 
 // CloseConnection closes the connection id, which the server is serving or

@@ -435,7 +435,7 @@ There is no graceful drain: every connection is closed immediately, including th
 
 Close acts on what Open has established. Called while an Open (or an OpenContext) is still dialling it closes nothing and returns nil; that Open then succeeds and the client is open (see Open).
 
-The client is closed as soon as Close is called; the connections are then closed on a goroutine of the library, since closing a connection of Config.Dialer runs the application's code. Close waits for that at most Config.Timeout: when the connections are still closing then, it returns an error matching os.ErrDeadlineExceeded, the close goes on, and the closes it ends are reported to ClientConnectionMetrics when it does. A Close called while another one is closing the connections returns once that one's connections are closed, or at the same deadline, with nil; so does a Close that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.1 Close waited for the connections without a bound, and a Close made from the Close of a Dialer connection never returned.
+The client is closed as soon as Close is called; the connections are then closed on a goroutine of the library, since closing a connection of Config.Dialer runs the application's code. Close waits for that at most Config.Timeout: when the connections are still closing then, it returns an error matching os.ErrDeadlineExceeded, the close goes on, and the closes it ends are reported to ClientConnectionMetrics when it does. A Close called while another one is closing the connections returns once that one's connections are closed, or at the same deadline, with nil; so does a Close that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.0 Close waited for the connections without a bound, and a Close made from the Close of a Dialer connection never returned.
 
 #### func (Client) DiagnosticBusCharacterOverrunCount
 
@@ -2039,7 +2039,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by Config and ServerConfig. Implement this interface to integrate any structured or levelled logging library (e.g. zap, zerolog, slog, logrus).
 
-The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (the accept loop and two per connection). A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
+The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (two per connection). The entries of a server's accept loop (refused connections, failed accepts) are written by a goroutine of the server instead, in order, so that admitting connections never waits for the Logger: while it is busy at most 64 of them wait and the others are dropped, and their number is logged once it takes entries again. Stop and Shutdown wait for that goroutine as for the server's others. A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
 
 #### func NewSlogLogger
 
@@ -2406,8 +2406,9 @@ RejectReason says why the server closed a connection it reports to ConnectionMet
 const (
 	// RejectMaxClients is a connection the server closed as soon as it was
 	// accepted, because every ServerConfig.MaxClients slot was taken: by
-	// connections that completed their TLS handshake on tcp+tls, by any
-	// connection on tcp.
+	// connections that completed their TLS handshake on tcp+tls, or that
+	// could not be replaced (see ServerConfig.MaxClients), by any connection
+	// on tcp.
 	RejectMaxClients RejectReason = iota + 1
 	// RejectTLSHandshakeEvicted is a tcp+tls connection whose TLS handshake had
 	// not completed, closed to make room for a newer connection (see
@@ -2820,6 +2821,14 @@ type Server struct {
 	// listen opens the listener of Start; nil is net.Listen. Tests replace it
 	// with an in-memory listener.
 
+	// evictedHandshakes counts the connections closed to make room for a
+	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
+	// their handshake may still be running the application's code. Guarded
+	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
+
+	// acceptLogDropped counts the log entries of the accept loop dropped
+	// while the Logger was busy (see acceptLog).
+
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
@@ -2913,7 +2922,12 @@ type ServerConfig struct {
 	// to 10. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
-	// that completed its handshake is never closed to make room.
+	// that completed its handshake is never closed to make room. The
+	// connection replaced is closed and the context of its handshake
+	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
+	// signer of TLSServerCert still runs for it, it stays counted, apart from
+	// the slots: at most MaxClients such connections at once, beyond which a
+	// new connection is refused (RejectMaxClients) instead of replacing one.
 	MaxClients uint
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
 	// as soon as it is accepted, with the client's address: false closes it

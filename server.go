@@ -54,7 +54,12 @@ type ServerConfig struct {
 	// to 10. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
-	// that completed its handshake is never closed to make room.
+	// that completed its handshake is never closed to make room. The
+	// connection replaced is closed and the context of its handshake
+	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
+	// signer of TLSServerCert still runs for it, it stays counted, apart from
+	// the slots: at most MaxClients such connections at once, beyond which a
+	// new connection is refused (RejectMaxClients) instead of replacing one.
 	MaxClients uint
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
 	// as soon as it is accepted, with the client's address: false closes it
@@ -463,6 +468,16 @@ type Server struct {
 	// with an in-memory listener.
 	listen func(network, address string) (net.Listener, error)
 
+	// evictedHandshakes counts the connections closed to make room for a
+	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
+	// their handshake may still be running the application's code. Guarded
+	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
+	evictedHandshakes uint
+
+	// acceptLogDropped counts the log entries of the accept loop dropped
+	// while the Logger was busy (see acceptLog).
+	acceptLogDropped atomic.Uint64
+
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
@@ -486,6 +501,8 @@ type serverRun struct {
 	// its reader) to the share of wg it belongs to. Shutdown looks its caller
 	// up here, so that it does not wait for itself. Guarded by Server.lock.
 	goroutines map[uint64]*runShare
+	// log takes the log entries of the accept loop to the Logger.
+	log acceptLog
 }
 
 // runShare is one count of serverRun.wg: the accept loop, or one connection

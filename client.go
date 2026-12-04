@@ -1024,7 +1024,7 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 // ends are reported to ClientConnectionMetrics when it does. A Close called
 // while another one is closing the connections returns once that one's
 // connections are closed, or at the same deadline, with nil; so does a Close
-// that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.1
+// that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.0
 // Close waited for the connections without a bound, and a Close made from
 // the Close of a Dialer connection never returned.
 func (mc *Client) Close() error {
