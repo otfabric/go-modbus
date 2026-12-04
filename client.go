@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
@@ -276,10 +278,39 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 // clientState holds the mutable fields of Client, guarded by lock.
 type clientState struct {
 	engine *session.Engine
-	// closing is closed once the Close in progress has closed its engine; nil
-	// while no Close is closing one.
-	closing                   chan struct{}
+	// closing is the Close in progress, nil while no Close is closing an
+	// engine.
+	closing                   *clientClosing
 	lastResponseTransactionID uint16
+}
+
+// clientClosing is the close of an engine's connections, which runs on a
+// goroutine of its own: closing a connection of Config.Dialer runs the
+// application's code. done is closed when it has ended. deadline is the end
+// of its bound: no Close waits for it past that.
+type clientClosing struct {
+	done     chan struct{}
+	deadline time.Time
+}
+
+// The states of a Close that waits for its clientClosing.
+const (
+	closeWaiting int32 = iota
+	closeEnded
+	closeAbandoned
+)
+
+// wait waits for c to end, at most until its deadline, and reports whether
+// it ended.
+func (c *clientClosing) wait() bool {
+	timer := time.NewTimer(time.Until(c.deadline))
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Modbus client object.
@@ -308,6 +339,9 @@ type Client struct {
 	// tlsConf is the TLS configuration of a tcp+tls client, built by New (see
 	// Config.ConfigureTLS) and never modified.
 	tlsConf *tls.Config
+	// abandonedCloses counts the Close calls that returned while the
+	// connections they closed were still closing (see Close).
+	abandonedCloses atomic.Uint64
 }
 
 // New creates, configures and returns a modbus client object.
@@ -982,37 +1016,66 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 // OpenContext) is still dialling it closes nothing and returns nil; that Open
 // then succeeds and the client is open (see Open).
 //
-// A Close called while another one is closing the connections returns once
-// that one has.
+// The client is closed as soon as Close is called; the connections are then
+// closed on a goroutine of the library, since closing a connection of
+// Config.Dialer runs the application's code. Close waits for that at most
+// Config.Timeout: when the connections are still closing then, it returns an
+// error matching os.ErrDeadlineExceeded, the close goes on, and the closes it
+// ends are reported to ClientConnectionMetrics when it does. A Close called
+// while another one is closing the connections returns once that one's
+// connections are closed, or at the same deadline, with nil; so does a Close
+// that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.1
+// Close waited for the connections without a bound, and a Close made from
+// the Close of a Dialer connection never returned.
 func (mc *Client) Close() error {
 	mc.lock.Lock()
 	eng := mc.state.engine
 	mc.state.engine = nil
 	if eng == nil {
-		wait := mc.state.closing
+		closing := mc.state.closing
 		mc.lock.Unlock()
-		if wait != nil {
-			<-wait
+		if closing != nil {
+			closing.wait()
 		}
 		return nil
 	}
-	done := make(chan struct{})
-	mc.state.closing = done
+	closing := &clientClosing{done: make(chan struct{}), deadline: time.Now().Add(mc.conf.Timeout)}
+	mc.state.closing = closing
 	mc.lock.Unlock()
 
-	// The connections are closed without the lock: closing one runs the
-	// application's code when it comes from Config.Dialer.
-	report, err := eng.CloseDeferred()
+	// state: closeWaiting until either the goroutine ends (closeEnded: this
+	// Close reports the closes) or this Close stops waiting (closeAbandoned:
+	// the goroutine reports them), whichever comes first.
+	var report func()
+	var err error
+	var state atomic.Int32
+	go func() {
+		defer func() {
+			mc.lock.Lock()
+			if mc.state.closing == closing {
+				mc.state.closing = nil
+			}
+			mc.lock.Unlock()
+			ended := state.CompareAndSwap(closeWaiting, closeEnded)
+			close(closing.done)
+			if !ended && report != nil {
+				// This Close has returned: the closes are reported here.
+				report()
+			}
+		}()
+		report, err = eng.CloseDeferred()
+	}()
 
-	mc.lock.Lock()
-	if mc.state.closing == done {
-		mc.state.closing = nil
+	if !closing.wait() && state.CompareAndSwap(closeWaiting, closeAbandoned) {
+		mc.abandonedCloses.Add(1)
+		return fmt.Errorf("modbus: the connections were still closing after %v: %w", mc.conf.Timeout, os.ErrDeadlineExceeded)
 	}
-	mc.lock.Unlock()
-	close(done)
+	<-closing.done
 	// The closes are reported once this Close has finished, so that
 	// ClientConnectionMetrics may call Close (which then returns at once).
-	report()
+	if report != nil {
+		report()
+	}
 	return err
 }
 
