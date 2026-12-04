@@ -908,6 +908,11 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 			case queue <- inbound{req: req, txnID: txnID, received: readAt, lengthErr: lengthErr}:
 			case <-quit:
 				return
+			case <-connCtx.Done():
+				// The server stopped, or the connection was closed: the loop
+				// dispatches nothing more, and may be in a callback that ignores
+				// it. The reader ends without waiting for it.
+				return
 			}
 			if lengthErr != nil {
 				// The stream is out of step: nothing after this request is

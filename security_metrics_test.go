@@ -509,7 +509,7 @@ func TestAcceptErrorMetrics(t *testing.T) {
 		}
 		acceptErr := errors.New("accept tcp: too many open files")
 		ln := &scriptedListener{script: []error{acceptErr, acceptErr}}
-		run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
+		run := &serverRun{listener: ln, wg: &runGroup{}}
 		run.ctx, run.cancel = context.WithCancelCause(context.Background())
 		defer run.cancel(nil)
 		run.wg.Add(1)
@@ -537,7 +537,7 @@ func TestAcceptErrorMetrics_StopFromHook(t *testing.T) {
 		ln := &scriptedListener{repeat: errors.New("accept failed"), limit: 1000}
 		ms.acceptMetrics = acceptStopper{ms: ms}
 		ms.started = true
-		run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
+		run := &serverRun{listener: ln, wg: &runGroup{}}
 		run.ctx, run.cancel = context.WithCancelCause(context.Background())
 		ms.run = run
 		run.wg.Add(1)

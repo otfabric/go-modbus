@@ -2902,6 +2902,10 @@ type Server struct {
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
 
+	// abandonedCallbacks counts the shares of stopped cycles whose callbacks
+	// still ran when a Shutdown gave up on them, until they end (see
+	// AbandonedCallbacks).
+
 }
 ```
 
@@ -2915,6 +2919,14 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 ```
 
 NewServer returns a new modbus server for conf and reqHandler, or a \*ConfigurationError for a configuration it cannot use. It copies conf: a field changed after NewServer returns has no effect on the server. The optional extensions of conf.Metrics are found here, once (see Server.MetricsExtensions).
+
+#### func (Server) AbandonedCallbacks
+
+```go
+func (ms *Server) AbandonedCallbacks() int
+```
+
+AbandonedCallbacks returns how many of the application's callbacks are still running that a Shutdown stopped waiting for because its context ended: those of a connection (its RequestHandler, ServerMetrics, Authorizer, AllowClient, a Logger entry, …) count one per connection, and the delivery of the accept loop's events (ConnectionMetrics, AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is taken off when it returns, also after the server was started again. No goroutine of the library runs beside them: each runs on its connection's goroutine, or on the goroutine that delivered the event. Since v1.29.0.
 
 #### func (Server) Addr
 
@@ -2951,6 +2963,8 @@ func (ms *Server) Shutdown(ctx context.Context) error
 ```
 
 Shutdown gracefully shuts down the server. It stops accepting new connections, cancels all per-connection contexts, closes client sockets, and waits for the accept loop and the in-flight handler goroutines to exit. A request a client sent ahead and the server had read but not yet dispatched is not dispatched after the stop, and a decision that returns after it refuses (see ErrDecisionEnded). If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use Stop() as a convenience wrapper that waits indefinitely.
+
+A Shutdown that returned because ctx ended leaves only the application's callbacks that ignored the stop, each on its own goroutine (a connection's, or the one that delivers the accept loop's events): no goroutine of the library waits for them, and the connection's reader ends even when the request queue is full. They are counted in AbandonedCallbacks until they return. Since v1.29.0; up to v1.28.0 a goroutine waited for them on Shutdown's behalf, and a reader with a full queue waited for its callback.
 
 The client sockets are closed without the server's lock and concurrently: the close of a tcp+tls connection first sends close\_notify, which a peer that does not read holds for up to the 5 s write deadline crypto/tls sets, and n such peers cost one such wait, not n. When ctx ends first, Shutdown closes the sockets under the TLS connections whose close\_notify has not been sent, and returns ctx.Err(); the peer then sees the connection end without close\_notify.
 

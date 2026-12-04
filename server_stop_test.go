@@ -23,14 +23,15 @@ import (
 // loop); a Stop on any other goroutine still waits for them all.
 
 // shutdownWaits reports whether the Shutdown called on goroutine caller is
-// waiting for the server's goroutines: the goroutine it starts for that is
-// blocked in WaitGroup.Wait. It reads the stacks of all goroutines, as
-// testenv-style checks do, so that a test knows Shutdown is waiting instead of
-// guessing it from a Shutdown that has not returned yet.
+// waiting for the server's goroutines: that goroutine is blocked in the
+// select of Shutdown (since v1.29.0 no goroutine waits on its behalf). It
+// reads the stacks of all goroutines, as testenv-style checks do, so that a
+// test knows Shutdown is waiting instead of guessing it from a Shutdown that
+// has not returned yet.
 func shutdownWaits(caller uint64) bool {
-	created := fmt.Sprintf("created by github.com/otfabric/go-modbus.(*Server).Shutdown in goroutine %d\n", caller)
+	header := fmt.Sprintf("goroutine %d [select", caller)
 	for g := range strings.SplitSeq(chaosAllStacks(), "\n\n") {
-		if strings.Contains(g, "sync.(*WaitGroup).Wait(") && strings.Contains(g, created) {
+		if strings.HasPrefix(g, header) && strings.Contains(g, "go-modbus.(*Server).Shutdown(") {
 			return true
 		}
 	}

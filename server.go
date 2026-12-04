@@ -519,7 +519,7 @@ type Server struct {
 	// run is what the last Start created. The fields below it are copies of its
 	// members, written by Start under lock and kept after the server has stopped.
 	run         *serverRun
-	wg          *sync.WaitGroup
+	wg          *runGroup
 	tcpListener net.Listener
 	stopCancel  context.CancelCauseFunc
 	stopCtx     context.Context
@@ -555,6 +555,11 @@ type Server struct {
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
 	abandonedCloses atomic.Uint64
+
+	// abandonedCallbacks counts the shares of stopped cycles whose callbacks
+	// still ran when a Shutdown gave up on them, until they end (see
+	// AbandonedCallbacks).
+	abandonedCallbacks atomic.Int64
 }
 
 // serverRun groups what belongs to one Start..Stop cycle. Every goroutine of a
@@ -569,7 +574,7 @@ type serverRun struct {
 	listener net.Listener
 	// wg counts the accept loop, the client goroutines and the goroutine
 	// that delivers the events of the accept loop (log) of this cycle.
-	wg *sync.WaitGroup
+	wg *runGroup
 	// goroutines maps the id of every goroutine of this cycle that runs the
 	// application's code (each connection's goroutine and its reader, the
 	// goroutine of log) to the share of wg it belongs to. The accept loop
@@ -586,7 +591,7 @@ type serverRun struct {
 // runShare is one count of serverRun.wg: one connection (its goroutine and
 // the goroutine that reads its requests), or the goroutine of serverRun.log.
 type runShare struct {
-	wg   *sync.WaitGroup
+	wg   *runGroup
 	once sync.Once
 	// released is set when a Shutdown called on one of the share's goroutines
 	// gave the count back, so that it would not wait for itself. The share's
@@ -596,7 +601,7 @@ type runShare struct {
 }
 
 // done gives the share's count back to wg, once.
-func (s *runShare) done() { s.once.Do(s.wg.Done) }
+func (s *runShare) done() { s.once.Do(s.wg.doneShare) }
 
 // release is done for a Shutdown called on one of the share's goroutines.
 func (s *runShare) release() {
@@ -609,6 +614,7 @@ func (s *runShare) release() {
 func (ms *Server) join(run *serverRun, share *runShare) *runShare {
 	if share == nil {
 		share = &runShare{wg: run.wg}
+		run.wg.addShare()
 	}
 	id := goid.ID()
 	ms.lock.Lock()
@@ -648,7 +654,7 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		conf:    *conf,
 		handler: reqHandler,
 		metrics: conf.Metrics,
-		wg:      &sync.WaitGroup{},
+		wg:      &runGroup{},
 	}
 	ms.tlsMetrics, _ = conf.Metrics.(TLSHandshakeMetrics)
 	ms.acceptMetrics, _ = conf.Metrics.(AcceptErrorMetrics)
@@ -738,7 +744,7 @@ func (ms *Server) Start() (err error) {
 		return
 	}
 
-	run := &serverRun{wg: &sync.WaitGroup{}}
+	run := &serverRun{wg: &runGroup{}}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	ms.stopCtx, ms.stopCancel = run.ctx, run.cancel
 
@@ -780,6 +786,14 @@ func (ms *Server) Start() (err error) {
 // after it refuses (see ErrDecisionEnded).
 // If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use
 // Stop() as a convenience wrapper that waits indefinitely.
+//
+// A Shutdown that returned because ctx ended leaves only the application's
+// callbacks that ignored the stop, each on its own goroutine (a connection's,
+// or the one that delivers the accept loop's events): no goroutine of the
+// library waits for them, and the connection's reader ends even when the
+// request queue is full. They are counted in AbandonedCallbacks until they
+// return. Since v1.29.0; up to v1.28.0 a goroutine waited for them on
+// Shutdown's behalf, and a reader with a full queue waited for its callback.
 //
 // The client sockets are closed without the server's lock and concurrently:
 // the close of a tcp+tls connection first sends close_notify, which a peer
@@ -831,33 +845,51 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 		// do not wait for it.
 		own.release()
 		if err := ctx.Err(); err != nil {
-			run.abandoned.Store(true)
-			ms.abandonCloses(closing)
+			ms.abandon(run, closing)
 			return err
 		}
 	}
 
-	done := make(chan struct{})
-	go func() {
-		run.wg.Wait()
-		close(done)
-	}()
-
 	select {
 	case <-closing.done:
 	case <-ctx.Done():
-		run.abandoned.Store(true)
-		ms.abandonCloses(closing)
+		ms.abandon(run, closing)
 		return ctx.Err()
 	}
+	// No goroutine waits for the cycle on Shutdown's behalf: when ctx ends
+	// first, what is left of the cycle is the application's code that ignored
+	// the stop, each on its own goroutine, and nothing of the library beside
+	// it (C11).
 	select {
-	case <-done:
+	case <-run.wg.Zero():
 		return listenErr
 	case <-ctx.Done():
-		run.abandoned.Store(true)
-		ms.abandonCloses(closing)
+		ms.abandon(run, closing)
 		return ctx.Err()
 	}
+}
+
+// abandon is what a Shutdown does when its context ended before the cycle
+// did: nothing more is delivered for run, the closes still running are
+// abandoned, and the callbacks still running are counted in
+// abandonedCallbacks until they return.
+func (ms *Server) abandon(run *serverRun, closing *clientsClosing) {
+	run.abandoned.Store(true)
+	run.wg.abandon(&ms.abandonedCallbacks)
+	ms.abandonCloses(closing)
+}
+
+// AbandonedCallbacks returns how many of the application's callbacks are
+// still running that a Shutdown stopped waiting for because its context
+// ended: those of a connection (its RequestHandler, ServerMetrics,
+// Authorizer, AllowClient, a Logger entry, …) count one per connection, and
+// the delivery of the accept loop's events (ConnectionMetrics,
+// AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is
+// taken off when it returns, also after the server was started again. No
+// goroutine of the library runs beside them: each runs on its connection's
+// goroutine, or on the goroutine that delivered the event. Since v1.29.0.
+func (ms *Server) AbandonedCallbacks() int {
+	return int(ms.abandonedCallbacks.Load())
 }
 
 // clientsClosing is the close of the client sockets Shutdown found.
