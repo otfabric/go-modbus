@@ -397,7 +397,11 @@ func TestServerGoexit_ConnectionAuthorizer(t *testing.T) {
 	if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil {
 		t.Fatalf("read %d bytes, %v; want the connection closed", n, err)
 	}
-	e2eEventually(t, "the refusal reported", func() bool { return len(m.rejectedSnap()) == 1 })
+	// ConnectionMetrics is told first, then ServerConnectionMetrics, on the
+	// connection's goroutine: wait for both.
+	e2eEventually(t, "the refusal reported", func() bool {
+		return len(m.rejectedSnap()) == 1 && len(m.connSnap()) == 1
+	})
 	if got := m.rejectedSnap(); got[0] != RejectNotAuthorized {
 		t.Errorf("rejected %v, want RejectNotAuthorized", got)
 	}

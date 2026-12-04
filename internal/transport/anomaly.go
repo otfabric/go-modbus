@@ -2,7 +2,11 @@
 
 package transport
 
-import "github.com/otfabric/go-modbus/internal/adu"
+import (
+	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/logging"
+)
 
 // AnomalyKind names something a client transport tolerated while it waited
 // for the response to a request: it did not fail the request.
@@ -33,8 +37,26 @@ type Anomaly struct {
 }
 
 // AnomalyFunc receives the anomalies a client transport tolerated during the
-// exchange of req. It runs on the goroutine executing the request.
+// exchange of req. It runs on the goroutine executing the request; with a
+// deferred.Recorder in the request's context it runs once the request has
+// released its connection (see recordTo).
 type AnomalyFunc func(req *adu.Request, a Anomaly)
+
+// recordTo returns the logger and the AnomalyFunc a client transport uses for
+// one request: l and f themselves without a Recorder, and otherwise ones that
+// record every call in r, so that the application's Logger and
+// ResponseAnomalyMetrics run once the request has released its connection
+// (see package deferred).
+func recordTo(r *deferred.Recorder, l logging.Logger, f AnomalyFunc) (logging.Logger, AnomalyFunc) {
+	if r == nil {
+		return l, f
+	}
+	if f != nil {
+		inner := f
+		f = func(req *adu.Request, a Anomaly) { r.Do(func() { inner(req, a) }) }
+	}
+	return deferred.Logger(r, l), f
+}
 
 // reportDiscarded reports n discarded bytes before req to f, when f is set and
 // n is positive.

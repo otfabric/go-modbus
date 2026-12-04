@@ -1,5 +1,78 @@
 # go-modbus Releases
 
+## v1.29.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.28.0
+
+Minor release for otfabric/engineering policy 1.10 (CONC-R01, CONC-R02), finding MB-3 of the go-modbus review. The client no longer runs the application's code while a request holds its connection, except the connection's own methods. Nothing changes on the wire. Three identifiers are added (`ErrReentrantRequest`, `ClientInfo.EventsDropped`, `ClientInfo.AbandonedDial`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md). The server is unchanged.
+
+- **Closed:** MB-3. A request of a single-connection client holds the connection's turn while it dials and exchanges, and a request of a pool holds its slot; every other request of the client waits for them. Up to v1.28.0 the client's observers, its `Logger`, its `RetryPolicy` (with the retry delay) and the re-dial of the single connection (`Config.Dialer`, the TLS handshake and its callbacks) ran while the turn or slot was held: one that blocked held every request of the client until their contexts ended, and a request made from one waited for the connection its caller held.
+- **Open:** MB-4, MB-7. The repository's policy pin is not moved by this release.
+
+### Added
+
+- `ErrReentrantRequest`: the error of a request made on a client from the client's own transport code while the client waits for that code: from `Config.Dialer` with the context it was given (or one derived from it), from `GetClientCertificate` with its `CertificateRequestInfo.Context()`, on the goroutine of a re-dial, or from a method of a `Dialer` connection on the request's goroutine. It is returned at once; nothing is sent.
+- `ClientInfo.EventsDropped`: the events requests neither logged nor reported because one request made more than 256 of them while it held its connection (see "Changed"). Each such loss is also logged at warning level.
+- `ClientInfo.AbandonedDial`: a re-dial of the single connection runs that no request waits for any more.
+
+### Changed
+
+- `AttemptMetrics.OnAttempt` and `OnRetryDial`, `ResponseAnomalyMetrics.OnResponseAnomaly`, `ClientConnectionMetrics.OnClientConnection`, `TLSHandshakeMetrics.OnTLSHandshake` for a dial during a request, and the `Logger` entries a request makes while it holds its connection are kept by the request, in order, and delivered on its goroutine once it has let the connection go, before the method returns. A request keeps at most 256 between two deliveries (it makes a few dozen per attempt at most: the skipped frames of an attempt are capped at 10); the others are dropped and counted. An observer that blocks delays its own request only; one that makes a request on the same client gets it served.
+- `ClientConnectionMetrics` events are delivered one at a time, in the order they happened across the client, so that the end of a connection is never reported before its dial: while one goroutine delivers them, the events that others cause meanwhile are delivered by it, after its own.
+- `RetryPolicy.ShouldRetry` and the delay it returns run without the turn: the single connection is held for one attempt at a time.
+- The re-dial of the single connection runs on a goroutine of its own. The request that needs it waits for it within its context and `Config.DialTimeout` (on the serial lines, within its context), then fails with `ErrRequestTimedOut` (matching `os.ErrDeadlineExceeded`) if the dial has not ended. A dial that no request waits for goes on as the client's one re-dial: at most one runs per client, also across `Close` and a new `Open`, and the requests that need a connection meanwhile wait for it within their own bounds and use the connection it brings. `Close` cancels the dial's context (cause `ErrClientNotOpen`) and does not wait for it; a connection it brings after `Close` is closed and reported closed. The reports of a dial the request stopped waiting for are delivered on the dial's goroutine once it has returned.
+- A `Dialer` connection the client drops after a failure is closed once the request has released the turn. A method of a `Dialer` connection that does not return normally is logged once the request has released its connection.
+- A client with no observers, no `Logger` and no `RetryPolicy` makes no allocation more per request than v1.28.0 (25 over loopback TCP with or without a `Dialer`, 27 for a pool).
+
+### Breaking
+
+Behaviour changes in a minor, as the fix of a demonstrated defect (ADR-0021 of otfabric/engineering): an observer or a dial that blocks held every request of the client. There is no option that restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- The observers, the `Logger` and the `RetryPolicy` of a client run after the attempt they report, without the connection held: on a single-connection client another request can run between two attempts of a retried request, and between an attempt and its `OnAttempt`. Up to v1.28.0 a retried request kept the connection across its attempts and delays.
+- The reports of a re-dial that its request stopped waiting for (`OnRetryDial`, `ClientConnectionMetrics`, `TLSHandshakeMetrics`, the `Logger`), and `ClientConnectionMetrics` events that another goroutine is delivering meanwhile, can arrive after the request that caused them has returned. Code that reads them right after a request must wait for them.
+- A request that waits for a re-dial returns at `Config.DialTimeout` even if the `Dialer` does not honour its context; up to v1.28.0 it waited for the `Dialer` to return. `Close` no longer waits for a re-dial in progress.
+- A request made from the client's own `Dialer` (with its context, or on its goroutine), from a method of its connection, or from `GetClientCertificate` with its context, fails at once with `ErrReentrantRequest`; up to v1.28.0 it waited until its context ended.
+
+**Consumer assessment.** Every otfabric repository whose `go.mod` requires go-modbus was read at its default branch on 2026-12-04: go-sunspec (v1.28.0), sunspec-explorer (v1.28.0), sunspecctl (v1.28.0), go-modbus-identity and its `cmd/modbusid` (v1.25.0), go-modbus-trace (v1.25.0, tests only), modbus-gateway (v1.25.0), modbus-interop `own/go-modbus` (v1.25.0), modbus-simulator (v1.25.0), modbusctl (v1.25.0) and sunspec-interop `own/go-sunspec` (v1.25.0); mbtracectl and modbus-trace-explorer use it only through go-modbus-trace, and go-modbus-capture not at all. None sets a `RetryPolicy`, `ConfigureTLS` or `MaxConns` outside tests, none implements `AttemptMetrics`, `ResponseAnomalyMetrics`, `ClientConnectionMetrics` or `TLSHandshakeMetrics`, and none makes a request from a callback. sunspec-explorer sets a `ClientMetrics` with only the base methods, which run as before. modbusctl sets a `Logger` with `--debug`, whose client entries are now written once the request has released its connection, and a `Dialer` for `--proxy` and `--source-addr` that honours its context, does not call the client and returns plain connections: nothing it can observe changes. The re-dial tests of go-sunspec, modbus-simulator and sunspec-explorer dial locally at once; their leak checks wait 5 to 10 s, longer than any dial timeout they set. No consumer needs a change; none is moved to v1.29.0 by this release.
+
+**Migration examples.**
+
+```go
+// An observer that made requests through a goroutine of its own to avoid
+// the deadlock can call the client directly:
+func (m *metrics) OnRetryDial(attempt int, d time.Duration, err error) {
+	if err != nil {
+		_, _ = m.client.ReadHoldingRegisters(m.ctx, 1, 0, 1) // served since v1.29.0
+	}
+}
+
+// A test that read the reports of a re-dial right after the request that
+// gave up on it waits for them:
+for client.Info().AbandonedDial {
+	time.Sleep(time.Millisecond)
+}
+
+// A sequence that must not be interleaved with other requests on a shared
+// client (it relied on a retried request keeping the connection) takes a
+// lock of the application's:
+seq.Lock()
+_, err := client.WriteRegister(ctx, unit, addr, v)
+seq.Unlock()
+
+// A Dialer that called the client it dials for: use another client.
+probe, _ := modbus.New(modbus.Config{URL: url})
+```
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections (`client_isolation_test.go`, rows C1, C2, C3, C5, C6, C8, C10, C11 and C12 of the engineering concurrency matrix): with `OnAttempt`, `OnResponseAnomaly`, the `Logger`, `OnRetryDial`, `ClientConnectionMetrics` or `ShouldRetry` blocked, another request on the same single connection is served at once, and the blocked one completes with its outcome once the callback returns (C1); a request waiting for its retry delay does not hold the connection (C1); a re-dial whose `Dialer` does not return is waited for until `DialTimeout`, not longer, and later requests join it rather than dial again (C1, C6); `Close` during such a re-dial returns at once, the request waiting for it returns `ErrClientNotOpen`, the client opened again waits for that dial rather than start a second one, and the dial's late connection is closed and reported closed, never used (C11, C7); a request from `OnAttempt` is served (C2); a request from the `Dialer` (with its context, or on its goroutine) or from a connection's `Write` fails at once (C2); an observer that makes a request of another function code and calls `Info` and `LastObservedTransactionID`: every call returns (C3); with both slots of a pool held by requests whose observers make requests, the nested requests are served (C5). At v1.28.0 every one of these tests fails: the other request waits for the turn until its context ends, the Dialer's request waits for the turn its caller holds, the observers of a full pool wait for the slots their requests hold. The order of a request's reports (C8), an observer that calls `runtime.Goexit` (C10) and the allocations of a request without callbacks (C12) pass at v1.28.0 too and guard the change.
+- `client_reentrant_test.go` covers `ErrReentrantRequest` from the `Dialer` of a single connection and of a pool, `ClientInfo.AbandonedDial` and `ClientInfo.EventsDropped`; `internal/session/isolation_test.go` covers the engine (the turn released by a transport that calls `runtime.Goexit`, `DialBound`, `Close` during a re-dial, a failed re-dial another request joined, the order of the connection events); `internal/deferred` and `internal/transport/record_test.go` cover the recording.
+- Adjusted to the behaviour change: `TestClientDialerConn_OtherMethodsThatDoNotReturnNormally` reads the failure log after the request; `TestStressCloseDuringRetryBackoff` waits for the abandoned re-dial to end before counting dials; four session tests (`TestConnEvents_PoolExhaustion`, `TestConnEvents_DialAfterClose`, `TestConnEvents_CancelledDial`, `TestEngine_CloseInterrupts`) count the dials made rather than the dial events while requests are in flight, or wait for the reports of a re-dial the request stopped waiting for.
+- `TestServerGoexit_ConnectionAuthorizer` read `ServerConnectionMetrics` as soon as `ConnectionMetrics.OnConnectionRejected` had been called, while the server reports the two one after the other on the connection's goroutine: with a 50 ms delay in the test's `OnServerConnection` it fails every time. It now waits for both.
+
+---
+
 ## v1.28.0
 
 **Date:** 2026-12-04

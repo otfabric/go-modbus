@@ -7,20 +7,32 @@
 // them in Shutdown. A Shutdown called from such a callback would wait for
 // itself; with the identifier Shutdown can tell that it runs on a goroutine
 // it would wait for. It is read once when such a goroutine starts and once
-// per Shutdown, never on a request's path.
+// per Shutdown.
+//
+// The client uses it the same way for the code it runs while a request holds
+// its connection (see internal/session.Gate): a request that code makes on
+// the same client would wait for itself. ID does not allocate.
 package goid
 
 import (
 	"bytes"
 	"runtime"
 	"strconv"
+	"sync"
 )
+
+// bufs holds the buffers ID reads the stack header into: a buffer passed to
+// runtime.Stack is moved to the heap, and ID is also called on the path of a
+// client request (see internal/session.Gate).
+var bufs = sync.Pool{New: func() any { return new([64]byte) }}
 
 // ID returns the identifier of the calling goroutine, 0 if the runtime does
 // not report it.
 func ID() uint64 {
-	var buf [64]byte
-	return parse(buf[:runtime.Stack(buf[:], false)])
+	buf := bufs.Get().(*[64]byte)
+	id := parse(buf[:runtime.Stack(buf[:], false)])
+	bufs.Put(buf)
+	return id
 }
 
 // parse reads the identifier from the first line of a goroutine's stack:

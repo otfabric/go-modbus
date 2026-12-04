@@ -49,10 +49,16 @@ type ClientMetrics interface {
 // AttemptMetrics is an optional extension of ClientMetrics that provides per-attempt
 // visibility into retries and reconnects. If the value assigned to Config.Metrics
 // also implements AttemptMetrics, the library calls its methods for every individual
-// attempt and dial within a retried request. Implementations must be non-blocking,
-// and must not make requests on the same client: on a single connection the
-// methods run while the request holds that connection. As for ClientMetrics, a
-// method that does not return normally is logged, and the request goes on.
+// attempt and dial within a retried request. As for ClientMetrics, a method
+// that does not return normally is logged, and the request goes on.
+//
+// The methods run on the goroutine executing the request, after the attempt
+// or the dial they report, once the request has let its connection go (the
+// turn of the single connection, or its pool slot): one that blocks delays its
+// own request only, and may make requests on the same client. OnRetryDial of
+// a re-dial the request stopped waiting for runs on the dial's goroutine once
+// the dial has returned. Since v1.29.0; up to v1.28.0 they ran while the
+// request held its connection, and had to be non-blocking.
 type AttemptMetrics interface {
 	// OnAttempt is called after each individual transport attempt (including the first).
 	// attempt is the zero-based attempt index (0 = first try). err is the error

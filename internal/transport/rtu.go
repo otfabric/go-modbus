@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
 	"github.com/otfabric/go-modbus/internal/logging"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
@@ -170,8 +171,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// record makes the logger and OnAnomaly of rt record their calls in r for
+// the request that holds it, and returns what restores them (see recordTo).
+func (rt *RTU) record(r *deferred.Recorder) (restore func()) {
+	l, f := rt.Logger, rt.OnAnomaly
+	rt.Logger, rt.OnAnomaly = recordTo(r, l, f)
+	return func() { rt.Logger, rt.OnAnomaly = l, f }
+}
+
 // ExecuteRequest sends req and returns the response.
 func (rt *RTU) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Response, error) {
+	if r := deferred.From(ctx); r != nil {
+		defer rt.record(r)()
+	}
 	switch {
 	case rt.drain:
 		n := rt.drainBeforeRequest(ctx)

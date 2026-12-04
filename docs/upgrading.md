@@ -2,6 +2,19 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.29.0: the client runs no callback while a request holds its connection
+
+What changed: the client's observers (`AttemptMetrics`, `ResponseAnomalyMetrics`, `ClientConnectionMetrics`, `TLSHandshakeMetrics`), its `Logger` and its `RetryPolicy` no longer run while a request holds its connection (the single connection's turn, or its pool slot). What a request reports meanwhile is kept, in order, and delivered on its goroutine once it has let the connection go, before it returns; at most 256 events between two deliveries, the rest dropped and counted in `ClientInfo.EventsDropped`. A retried request holds the single connection for one attempt at a time. The re-dial of the single connection runs on a goroutine of its own: the request waits for it within its context and `DialTimeout`, one that stops waiting leaves it running as the client's one re-dial (`ClientInfo.AbandonedDial`), and `Close` cancels it without waiting for it. A request made from the client's own `Dialer`, its connection or `GetClientCertificate` fails at once with `ErrReentrantRequest`.
+
+What to do:
+
+- Observers that handed requests to a goroutine of their own to avoid a deadlock: they may call the client directly.
+- Code or tests that read `OnRetryDial`, `ClientConnectionMetrics` or `TLSHandshakeMetrics` reports right after a request: the reports of a re-dial the request stopped waiting for, and connection events another goroutine is delivering, can arrive after it returned. Wait for them (for example until `Info().AbandonedDial` is false).
+- Sequences of requests on a shared single-connection client that relied on a retried request keeping the connection across its attempts: serialise them with a lock of your own.
+- A `Dialer` that does not honour its context: the request now fails at `DialTimeout` with `ErrRequestTimedOut` while the dial goes on; make the `Dialer` honour `ctx` so that `Close` ends it.
+- A `Dialer` or a connection method that makes requests on the client it dials for: use another client; such a request now fails with `ErrReentrantRequest` instead of waiting until its context ended.
+- There is no option that restores the v1.28.0 behaviour.
+
 ## v1.28.0: each source gets a share of admission
 
 What changed: a source (an IPv4 address, an IPv4-mapped IPv6 address counting as it, or an IPv6 /64) runs at most its share of admissions at once: `AllowClient` and, on `tcp+tls`, the TLS handshake. The share is `ServerConfig.MaxPendingPerHost`, by default max(1, MaxClients/8): 1 with the default `MaxClients` of 10. The source's further connections wait for their turn in their slot. While a slot is free every connection is admitted. When every slot is taken, a connection from a source at its share is refused (`RejectPerHostLimit`), and one from a source below its share replaces a waiting connection of the source most above its share (`RejectAdmissionEvicted` on `tcp`, `RejectTLSHandshakeEvicted` on `tcp+tls`). An explicit `MaxClientsPerHost` now counts IPv6 clients by /64.

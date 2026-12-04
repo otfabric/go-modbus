@@ -12,6 +12,11 @@ import (
 // It is accepted by Config and implemented by NoRetry and
 // the ExponentialBackoff helpers.
 //
+// ShouldRetry runs on the goroutine executing the request, after each failed
+// attempt, without the request holding its connection (since v1.29.0; up to
+// v1.28.0 the single connection's turn was held): the delay it returns is
+// waited for without it too, and it may make requests on the same client.
+//
 // Built-in policies classify by error only (not function code). Retries apply
 // equally to reads and writes; after a request may have been written to the
 // wire, a retry can deliver a write at least once. Prefer NoRetry for

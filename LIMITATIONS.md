@@ -168,6 +168,20 @@ by default) bounds all the connections of one source.
   boundaries (one `Read` per datagram, one datagram per `Write`); a stream
   connection, such as most proxies give, will not frame Modbus/UDP correctly.
 - `modbus-cli` has no option for a dialer or a proxy.
+- The methods of a `Dialer` connection (`Read`, `Write`, `SetDeadline`, …) run
+  while the request holds the connection: they are the connection. One that
+  ignores its deadline holds the single connection's turn, or its pool slot,
+  until it returns; the other requests wait for it within their own context,
+  and `Close` within `Config.Timeout`. Give such a connection deadlines that
+  hold.
+- A request the client cannot recognise as made from its own transport code
+  (a context not derived from the `Dialer`'s, on another goroutine the
+  callback waits for) is not refused with `ErrReentrantRequest`: it waits
+  within its own context, and for a re-dial at most `DialTimeout`.
+- A re-dial that does not return stays the client's one re-dial until it
+  does (`ClientInfo.AbandonedDial`): the requests that need a connection
+  meanwhile fail at `DialTimeout`, or at their context's end. A `Dialer` that
+  honours its context does not stay: `Close` cancels it.
 
 ## Known deviations
 

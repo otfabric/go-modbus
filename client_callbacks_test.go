@@ -331,7 +331,9 @@ func TestClientDialerConn_MethodThatDoesNotReturnNormally(t *testing.T) {
 
 // The methods of a dialled connection that the client's transports do not call
 // today are guarded too, for whatever wraps the connection (crypto/tls does):
-// LocalAddr returns nil, the deadlines fail with the error of the call.
+// LocalAddr returns nil, the deadlines fail with the error of the call. They
+// run while a request holds its connection, so the failure is logged once the
+// request has let it go (logTransportFailures), not in the call.
 func TestClientDialerConn_OtherMethodsThatDoNotReturnNormally(t *testing.T) {
 	log := &e2eLogger{}
 	c, err := New(Config{URL: "tcp://192.0.2.1:502", Logger: log})
@@ -354,6 +356,7 @@ func TestClientDialerConn_OtherMethodsThatDoNotReturnNormally(t *testing.T) {
 		if a != nil {
 			t.Errorf("LocalAddr = %v, want nil", a)
 		}
+		c.logTransportFailures()
 		wantLogged(t, log, want(method))
 		if a := conn.LocalAddr(); a == nil {
 			t.Error("LocalAddr once it returns normally: nil")
@@ -370,6 +373,7 @@ func TestClientDialerConn_OtherMethodsThatDoNotReturnNormally(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), want(method)) {
 				t.Errorf("%s: %v, want the error of the call", method, err)
 			}
+			c.logTransportFailures()
 			wantLogged(t, log, want(method))
 			if err := call(time.Now()); err != nil {
 				t.Errorf("%s once it returns normally: %v", method, err)

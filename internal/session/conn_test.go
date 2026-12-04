@@ -356,8 +356,13 @@ func TestConnEvents_PoolExhaustion(t *testing.T) {
 		results <- res
 	})
 	time.Sleep(20 * time.Millisecond)
-	if d, _, _ := countKinds(rec.snapshot()); d != 2 {
-		t.Fatalf("%d dials while exhausted, want 2", d)
+	// The dials are reported once their requests have let their slots go
+	// (since v1.29.0): count the dials made.
+	mu.Lock()
+	dialled := len(made)
+	mu.Unlock()
+	if dialled != 2 {
+		t.Fatalf("%d dials while exhausted, want 2", dialled)
 	}
 	close(made[0].release)
 	res := <-results
@@ -424,6 +429,12 @@ func TestConnEvents_CancelledDial(t *testing.T) {
 			t.Fatal("cancelled dial succeeded")
 		}
 		_ = e.Close()
+		// A re-dial of the single connection reports on its own goroutine
+		// when the request has returned meanwhile (since v1.29.0).
+		waitFor(t, func() bool {
+			evs := rec.snapshot()
+			return len(evs) > 0 && evs[len(evs)-1].Kind == ConnDialed
+		})
 		evs := rec.snapshot()
 		checkLifecycles(t, evs, true)
 		last := evs[len(evs)-1]
@@ -515,6 +526,13 @@ func TestConnEvents_DialAfterClose(t *testing.T) {
 		if err := <-done; !errors.Is(err, protocol.ErrClientNotOpen) {
 			t.Errorf("pooled=%v: request = %v, want ErrClientNotOpen", pooled, err)
 		}
+		// The re-dial of the single connection runs on a goroutine of its
+		// own, which the request stopped waiting for at Close (since
+		// v1.29.0): it closes and reports the late connection when it returns.
+		waitFor(t, func() bool {
+			evs := rec.snapshot()
+			return len(evs) > 0 && evs[len(evs)-1].Kind == ConnClosed
+		})
 		evs := rec.snapshot()
 		checkLifecycles(t, evs, true)
 		last := evs[len(evs)-1]
@@ -549,7 +567,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 	boom := errors.New("boom")
 	p, err := newPool(context.Background(), 1, 1, func(context.Context) (aduTransport, error) {
 		return &fakeTransport{execErr: boom}, nil
-	}, rec.observe)
+	}, newObserver(rec.observe, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +587,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 // ErrClientNotOpen, and the connection has no end.
 func TestConnEvents_NilTransport(t *testing.T) {
 	rec := &connRecorder{}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, rec.observe)
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, newObserver(rec.observe, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +606,7 @@ func TestConnEvents_NilTransport(t *testing.T) {
 func TestConnEvents_PoolCloseAllTwice(t *testing.T) {
 	rec := &connRecorder{}
 	ft := &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, rec.observe)
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, newObserver(rec.observe, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,7 +742,7 @@ func TestConnEvents_PoolClosedWhileWaiting(t *testing.T) {
 		rec := &connRecorder{}
 		p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) {
 			return &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}, nil
-		}, rec.observe)
+		}, newObserver(rec.observe, nil))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -205,6 +205,22 @@ type Config struct {
 // is not used again. The errors a Dialer or its connections return are not
 // guarded: errors.Is and errors.As call their methods on the goroutine that
 // called the client.
+//
+// Where it runs (since v1.29.0): for Open, on Open's goroutine; for a
+// connection of a pool, on the goroutine of the request that needs it, which
+// holds its pool slot meanwhile; for a re-dial of the single connection, on a
+// goroutine of its own, without the connection's turn. The request that needs
+// the re-dial waits for it within its context and Config.DialTimeout; one
+// that stopped waiting leaves it running as the client's one re-dial, which
+// later requests wait for, within their own bounds, rather than start another
+// (see ClientInfo.AbandonedDial). Close cancels ctx and does not wait for it;
+// a connection it returns after Close is closed. The methods of the
+// connection run on the goroutine of the request using it, while it holds
+// the connection. A request made on the same client from any of these with
+// ctx (or a context derived from it), or on the same goroutine, fails at once
+// with ErrReentrantRequest. Up to v1.28.0 a re-dial ran on the request's
+// goroutine while it held the turn, and such a request waited for its
+// context to end.
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // TransportConfig groups transport-related settings. Use with NewConfig
@@ -342,6 +358,16 @@ type Client struct {
 	// abandonedCloses counts the Close calls that returned while the
 	// connections they closed were still closing (see Close).
 	abandonedCloses atomic.Uint64
+	// gate is shared by the session engines of every Open (see
+	// session.Gate): the one re-dial of the single connection, and the
+	// goroutines that run the client's transport code for a request.
+	gate *session.Gate
+	// eventsDropped counts the observations requests dropped (see
+	// deferred.Limit and ClientInfo.EventsDropped).
+	eventsDropped atomic.Uint64
+	// transportFailures holds the failures of the methods of Config.Dialer
+	// connections until they can be logged (see callTransport).
+	transportFailures failureLog
 }
 
 // New creates, configures and returns a modbus client object.
@@ -352,6 +378,7 @@ func New(conf Config) (mc *Client, err error) {
 	mc = &Client{
 		conf: conf,
 		tap:  conf.PDUTap,
+		gate: session.NewGate(),
 	}
 
 	splitURL = strings.SplitN(mc.conf.URL, "://", 2)
@@ -629,7 +656,14 @@ func (mc *Client) open(ctx context.Context) error {
 
 		ResyncSuspect: mc.resyncSuspect(),
 		Connections:   mc.connectionObserver(),
+
+		Defer:        mc.defersObservations(),
+		OnDropped:    mc.observationsDropped,
+		DialBound:    mc.dialBound(),
+		Gate:         mc.gate,
+		AppTransport: mc.conf.Dialer != nil,
 	})
+	defer mc.logTransportFailures()
 
 	if err := eng.Open(ctx); err != nil {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
@@ -865,8 +899,8 @@ func (mc *Client) dialTLS(ctx context.Context) (*tls.Conn, error) {
 	// The handshake signs with the private key of TLSClientCert, which may be
 	// the application's own crypto.Signer.
 	start := time.Now()
-	err = mc.call("TLS handshake", func() error { return sock.HandshakeContext(ctx) })
-	mc.reportTLSHandshake(connIDFrom(ctx), sock, time.Since(start), err)
+	err = mc.callIn(ctx, "TLS handshake", func() error { return sock.HandshakeContext(ctx) })
+	mc.reportTLSHandshake(ctx, connIDFrom(ctx), sock, time.Since(start), err)
 	if err != nil {
 		_ = sock.Close()
 		return nil, &dialError{op: "tls handshake", network: "tcp", addr: mc.endpoint, err: err}
@@ -1058,9 +1092,12 @@ func (mc *Client) Close() error {
 			mc.lock.Unlock()
 			ended := state.CompareAndSwap(closeWaiting, closeEnded)
 			close(closing.done)
-			if !ended && report != nil {
+			if !ended {
 				// This Close has returned: the closes are reported here.
-				report()
+				if report != nil {
+					report()
+				}
+				mc.logTransportFailures()
 			}
 		}()
 		report, err = eng.CloseDeferred()
@@ -1076,6 +1113,7 @@ func (mc *Client) Close() error {
 	if report != nil {
 		report()
 	}
+	mc.logTransportFailures()
 	return err
 }
 
@@ -1120,6 +1158,19 @@ type ClientInfo struct {
 	// Config.Metrics implements, as New found them (see
 	// ClientMetricsExtensions). Since v1.24.0.
 	MetricsExtensions ClientMetricsExtensions
+	// EventsDropped counts, since New, the events requests did not log or
+	// report because one request made more than 256 of them while it held its
+	// connection: the events of a request are delivered once it has let its
+	// connection go (see Config.Metrics), and kept until then up to that
+	// bound. Each such loss is also logged at warning level. Since v1.29.0.
+	EventsDropped uint64
+	// AbandonedDial is true while a re-dial of the single connection runs
+	// that no request waits for any more: the request that started it stopped
+	// waiting at its context or at Config.DialTimeout, and Config.Dialer or
+	// the TLS handshake has not returned. While it runs, a request that needs
+	// a connection waits for it, within its own bounds, instead of starting
+	// another (see Config.Dialer). Since v1.29.0.
+	AbandonedDial bool
 }
 
 // Info returns a snapshot of the client's current diagnostic state.
@@ -1135,6 +1186,9 @@ func (mc *Client) Info() ClientInfo {
 		MaxConns:    mc.conf.MaxConns,
 
 		MetricsExtensions: mc.metricsExtensions(),
+
+		EventsDropped: mc.eventsDropped.Load(),
+		AbandonedDial: mc.gate.Abandoned(),
 	}
 }
 

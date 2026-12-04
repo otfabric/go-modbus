@@ -15,7 +15,11 @@ import (
 //
 // The methods are called synchronously: on a client from the goroutine of the
 // method that logs, on a server from the server's own goroutines (two per
-// connection). The entries of a server's accept loop (refused connections,
+// connection). A client request that logs while it holds its connection (the
+// turn of the single connection, or its pool slot) keeps the entries and
+// writes them, in order, once it has let the connection go, before it
+// returns (since v1.29.0; see ClientInfo.EventsDropped for the bound); those
+// of a re-dial it stopped waiting for are written on the dial's goroutine. The entries of a server's accept loop (refused connections,
 // failed accepts) are written by a goroutine of the server instead, in order
 // and each before the metrics report of the same event, so that admitting
 // connections never waits for the application: while it is busy at most 64

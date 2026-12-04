@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
 	"github.com/otfabric/go-modbus/internal/logging"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
@@ -86,8 +87,19 @@ func (tt *TCP) Close() error {
 	return tt.Socket.Close()
 }
 
+// record makes the logger and OnAnomaly of tt record their calls in r for
+// the request that holds it, and returns what restores them (see recordTo).
+func (tt *TCP) record(r *deferred.Recorder) (restore func()) {
+	l, f := tt.Logger, tt.OnAnomaly
+	tt.Logger, tt.OnAnomaly = recordTo(r, l, f)
+	return func() { tt.Logger, tt.OnAnomaly = l, f }
+}
+
 // ExecuteRequest sends req and returns the response.
 func (tt *TCP) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Response, error) {
+	if r := deferred.From(ctx); r != nil {
+		defer tt.record(r)()
+	}
 	deadline := requestDeadline(ctx, tt.Timeout)
 	if err := tt.Socket.SetDeadline(deadline); err != nil {
 		return nil, err

@@ -6,10 +6,13 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/callback"
+	"github.com/otfabric/go-modbus/internal/deferred"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -27,8 +30,16 @@ import (
 //     Config.TLSClientCert, a crypto.Signer that may be the application's.
 //
 // Config.Logger is guarded by internal/logging. The library holds none of the
-// client's locks while it makes these calls, so a failure is logged where it
-// happens.
+// client's locks while it makes these calls.
+//
+// While a request holds its connection (the session engine's turn, or a slot
+// of the pool) the observers and the Logger do not run: what they would be
+// told is recorded in the request's deferred.Recorder and delivered once the
+// request has let the connection go (see session.Config.Defer). That includes
+// the log entry of a callback that does not return normally: callIn records it
+// in the Recorder of its context, and callTransport, for the methods of a
+// Dialer connection, which have no context, keeps it in transportFailures
+// until the request that made the call, or Open or Close, logs it.
 
 // call runs fn, application code that name names. When fn returns, call
 // returns fn's error. When fn does not return normally, call logs that at
@@ -38,9 +49,116 @@ import (
 func (mc *Client) call(name string, fn func() error) error {
 	fail, err := callback.Run(name, fn)
 	if fail != nil {
-		mc.logger.Errorf("%s did not return normally: %v\n%s", fail.Name, fail.Value, fail.Stack)
+		mc.logFailure(fail)
 	}
 	return err
+}
+
+func (mc *Client) logFailure(fail *callback.Failure) {
+	mc.logger.Errorf("%s did not return normally: %v\n%s", fail.Name, fail.Value, fail.Stack)
+}
+
+// callIn is call for code that runs while a request holds its connection, with
+// that request's context: the failure is logged through the Recorder of ctx
+// (see package deferred), once the request has let the connection go.
+func (mc *Client) callIn(ctx context.Context, name string, fn func() error) error {
+	fail, err := callback.Run(name, fn)
+	if fail != nil {
+		deferred.Do(ctx, func() { mc.logFailure(fail) })
+	}
+	return err
+}
+
+// callTransport is call for the methods of a Config.Dialer connection, which
+// run while a request holds that connection and have no context: the failure
+// is kept in transportFailures, and logged by logTransportFailures.
+func (mc *Client) callTransport(name string, fn func() error) error {
+	fail, err := callback.Run(name, fn)
+	if fail != nil {
+		mc.transportFailures.add(fail)
+	}
+	return err
+}
+
+// failureLogDepth is the number of failures failureLog keeps.
+const failureLogDepth = 16
+
+// failureLog holds failures of a Dialer connection's methods until they can
+// be logged; beyond failureLogDepth they are counted.
+type failureLog struct {
+	mu      sync.Mutex
+	fails   []*callback.Failure
+	dropped int
+	// pending is set while fails or dropped is not empty.
+	pending atomic.Bool
+}
+
+func (l *failureLog) add(f *callback.Failure) {
+	l.mu.Lock()
+	if len(l.fails) < failureLogDepth {
+		l.fails = append(l.fails, f)
+	} else {
+		l.dropped++
+	}
+	l.pending.Store(true)
+	l.mu.Unlock()
+}
+
+// logTransportFailures logs the failures transportFailures holds. It is called
+// by a request once Execute has returned, and by Open and Close, with none of
+// the client's locks and no connection held.
+func (mc *Client) logTransportFailures() {
+	l := &mc.transportFailures
+	if !l.pending.Load() {
+		return
+	}
+	l.mu.Lock()
+	fails, dropped := l.fails, l.dropped
+	l.fails, l.dropped = nil, 0
+	l.pending.Store(false)
+	l.mu.Unlock()
+	for _, f := range fails {
+		mc.logFailure(f)
+	}
+	if dropped > 0 {
+		mc.logger.Errorf("%d more calls of Dialer connections did not return normally", dropped)
+	}
+}
+
+// defersObservations reports whether the session engine must record a
+// request's observations and deliver them once the request has let its
+// connection go (session.Config.Defer): whenever the Logger or one of the
+// observers it would call meanwhile is the application's.
+func (mc *Client) defersObservations() bool {
+	if mc.conf.Logger != nil || mc.tlsMetrics != nil || mc.anomalyMetrics != nil {
+		return true
+	}
+	switch mc.conf.Metrics.(type) {
+	case AttemptMetrics, ClientConnectionMetrics:
+		return true
+	}
+	return false
+}
+
+// observationsDropped counts n observations a request dropped (see
+// deferred.Limit) and logs it.
+func (mc *Client) observationsDropped(n int) {
+	mc.eventsDropped.Add(uint64(n))
+	mc.logger.Warningf("%d events of a request were neither logged nor reported: "+
+		"it made more than %d before it let its connection go", n, deferred.Limit)
+}
+
+// dialBound is how long a request waits for a re-dial of the single
+// connection (session.Config.DialBound): the dial timeout of the network
+// transports. A serial port is opened by the library alone: no bound but the
+// request's context.
+func (mc *Client) dialBound() time.Duration {
+	switch mc.transportType {
+	case modbusRTU, modbusASCII:
+		return 0
+	default:
+		return mc.dialTimeout()
+	}
 }
 
 // guardedMetrics is Config.Metrics with every method called through call: a
@@ -118,7 +236,7 @@ func (mc *Client) retryPolicy() RetryPolicy {
 // in an appConn. A dialer that does not return normally fails the dial.
 func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net.Conn, error) {
 	var conn net.Conn
-	err := mc.call("Config.Dialer", func() error {
+	err := mc.callIn(ctx, "Config.Dialer", func() error {
 		c, err := dial(ctx, network, mc.endpoint)
 		conn = c
 		return err
@@ -139,7 +257,7 @@ type appConn struct {
 }
 
 func (c *appConn) Read(b []byte) (n int, err error) {
-	err = c.mc.call("net.Conn.Read (Config.Dialer)", func() error {
+	err = c.mc.callTransport("net.Conn.Read (Config.Dialer)", func() error {
 		m, err := c.conn.Read(b)
 		n = m
 		return err
@@ -148,7 +266,7 @@ func (c *appConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *appConn) Write(b []byte) (n int, err error) {
-	err = c.mc.call("net.Conn.Write (Config.Dialer)", func() error {
+	err = c.mc.callTransport("net.Conn.Write (Config.Dialer)", func() error {
 		m, err := c.conn.Write(b)
 		n = m
 		return err
@@ -157,42 +275,45 @@ func (c *appConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *appConn) Close() error {
-	return c.mc.call("net.Conn.Close (Config.Dialer)", c.conn.Close)
+	return c.mc.callTransport("net.Conn.Close (Config.Dialer)", c.conn.Close)
 }
 
 func (c *appConn) LocalAddr() (a net.Addr) {
-	_ = c.mc.call("net.Conn.LocalAddr (Config.Dialer)", func() error { a = c.conn.LocalAddr(); return nil })
+	_ = c.mc.callTransport("net.Conn.LocalAddr (Config.Dialer)", func() error { a = c.conn.LocalAddr(); return nil })
 	return a
 }
 
 func (c *appConn) RemoteAddr() (a net.Addr) {
-	_ = c.mc.call("net.Conn.RemoteAddr (Config.Dialer)", func() error { a = c.conn.RemoteAddr(); return nil })
+	_ = c.mc.callTransport("net.Conn.RemoteAddr (Config.Dialer)", func() error { a = c.conn.RemoteAddr(); return nil })
 	return a
 }
 
 func (c *appConn) SetDeadline(t time.Time) error {
-	return c.mc.call("net.Conn.SetDeadline (Config.Dialer)", func() error { return c.conn.SetDeadline(t) })
+	return c.mc.callTransport("net.Conn.SetDeadline (Config.Dialer)", func() error { return c.conn.SetDeadline(t) })
 }
 
 func (c *appConn) SetReadDeadline(t time.Time) error {
-	return c.mc.call("net.Conn.SetReadDeadline (Config.Dialer)", func() error { return c.conn.SetReadDeadline(t) })
+	return c.mc.callTransport("net.Conn.SetReadDeadline (Config.Dialer)", func() error { return c.conn.SetReadDeadline(t) })
 }
 
 func (c *appConn) SetWriteDeadline(t time.Time) error {
-	return c.mc.call("net.Conn.SetWriteDeadline (Config.Dialer)", func() error { return c.conn.SetWriteDeadline(t) })
+	return c.mc.callTransport("net.Conn.SetWriteDeadline (Config.Dialer)", func() error { return c.conn.SetWriteDeadline(t) })
 }
 
 // reportTLSHandshake calls TLSHandshakeMetrics.OnTLSHandshake, when
 // Config.Metrics implements it, through call, for the handshake on sock that
-// took d and ended with err.
-func (mc *Client) reportTLSHandshake(id ConnectionID, sock *tls.Conn, d time.Duration, err error) {
+// took d and ended with err, through the Recorder of ctx (see package
+// deferred).
+func (mc *Client) reportTLSHandshake(ctx context.Context, id ConnectionID, sock *tls.Conn, d time.Duration, err error) {
 	tm := mc.tlsMetrics
 	if tm == nil {
 		return
 	}
 	info := newTLSHandshakeInfo(sock, d, err)
 	info.ConnectionID = id
-	_ = mc.call("TLSHandshakeMetrics.OnTLSHandshake", func() error { tm.OnTLSHandshake(info); return nil })
+	deferred.Do(ctx, func() {
+		_ = mc.call("TLSHandshakeMetrics.OnTLSHandshake", func() error { tm.OnTLSHandshake(info); return nil })
+	})
 }
 
 // anomalyFunc returns the function a transport reports what it tolerated to

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
 	"github.com/otfabric/go-modbus/internal/logging"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
@@ -74,8 +75,19 @@ func (at *ASCII) Resync() {
 	at.drain = true
 }
 
+// record makes the logger and OnAnomaly of at record their calls in r for
+// the request that holds it, and returns what restores them (see recordTo).
+func (at *ASCII) record(r *deferred.Recorder) (restore func()) {
+	l, f := at.Logger, at.OnAnomaly
+	at.Logger, at.OnAnomaly = recordTo(r, l, f)
+	return func() { at.Logger, at.OnAnomaly = l, f }
+}
+
 // ExecuteRequest sends req and returns the response.
 func (at *ASCII) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Response, error) {
+	if r := deferred.From(ctx); r != nil {
+		defer at.record(r)()
+	}
 	switch {
 	case at.drain:
 		n := drainLink(ctx, at.Link, asciiDrainWindow, asciiDrainWindow, at.Timeout)
