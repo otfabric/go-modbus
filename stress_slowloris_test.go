@@ -238,6 +238,7 @@ func TestStressSlowLorisTLSHandshake(t *testing.T) {
 	srv := chaosStartServer(t, "tcp+tls", chaosNewDevice(1), func(c *ServerConfig) {
 		c.TLSHandshakeTimeout = handshakeTimeout
 		c.MaxClients = maxClients
+		c.MaxPendingPerHost = UnlimitedPendingPerHost // one source
 	})
 	defer srv.stop()
 

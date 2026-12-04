@@ -42,6 +42,7 @@ Security fixes: see [SECURITY.md](../SECURITY.md).
 | Value codecs (`codec`) | ✅ | n/a | ✅ | none |
 | SunSpec marker and model headers (`sunspec`) | ◐ no points; use go-sunspec | n/a | ✅ e2e | none |
 | Opt-in server hardening (`MaxClientsPerHost`, `FirstRequestTimeout`, `FrameTimeout`) | n/a | ✅ | ✅ unit | none |
+| Share of a source in admission (`MaxPendingPerHost`, on by default since v1.28.0) | n/a | ✅ `tcp`, `tcp+tls` | ✅ unit (synctest) | none |
 | Request authorization (`ServerConfig.Authorizer`, `AuthorizationDecisionMetrics`) | n/a | ✅ | ✅ unit | none |
 | Connection authorization for mutual TLS (`ServerConfig.ConnectionAuthorizer`) | n/a | ✅ `tcp+tls` only | ✅ unit | none |
 | Closing one served connection (`Server.CloseConnection`) | n/a | ✅ | ✅ unit | n/a |

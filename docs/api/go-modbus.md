@@ -92,6 +92,12 @@ const (
 )
 ```
 
+```go
+const UnlimitedPendingPerHost = ^uint(0)
+```
+
+UnlimitedPendingPerHost, as ServerConfig.MaxPendingPerHost, gives no source a share: every connection starts its admission at once, and a connection is not replaced for its source's share, as up to v1.27.0. Since v1.28.0.
+
 ## Variables
 
 ```go
@@ -1493,13 +1499,14 @@ type ConnectionMetrics interface {
 ConnectionMetrics is an optional extension of ServerMetrics. If the value assigned to ServerConfig.Metrics also implements ConnectionMetrics, the server calls OnConnectionRejected for every connection it closes to keep within ServerConfig.MaxClients:
 
   - a connection it accepted when every slot was taken, which it closes at once (RejectMaxClients);
-  - on tcp+tls, a connection whose TLS handshake had not completed, which it closed to make room for a newer one (RejectTLSHandshakeEvicted).
+  - on tcp+tls, a connection whose TLS handshake had not completed, which it closed to make room for a newer one (RejectTLSHandshakeEvicted);
+  - on tcp, a connection waiting for its turn to be asked about by ServerConfig.AllowClient, which it closed to make room for a newer one (RejectAdmissionEvicted, since v1.28.0).
 
 It is also called for a connection ServerConfig.AllowClient refused (RejectNotAllowed), closed before anything was read from it, for one beyond ServerConfig.MaxClientsPerHost (RejectPerHostLimit), closed as soon as it was accepted, and for a tcp+tls connection ServerConfig.ConnectionAuthorizer refused after its handshake (RejectNotAuthorized).
 
 Connections accepted while the server is stopping, and connections that close for any other reason, are not reported.
 
-addr is the remote address of the connection (host:port). The method is called after the connection was closed, with no lock held. RejectNotAllowed and RejectNotAuthorized are reported on the connection's goroutine. The refusals of the accept loop (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted) are reported in order by a goroutine of the server, never by the accept loop, which does not wait for them: while the method is slow at most 64 such events wait and the others are dropped and counted (see Logger), and after a Shutdown that returned because its context ended the events still waiting are dropped. It should return quickly. Like the ServerMetrics methods, a method that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
+addr is the remote address of the connection (host:port). The method is called after the connection was closed, with no lock held. RejectNotAllowed and RejectNotAuthorized are reported on the connection's goroutine. The refusals of the accept loop (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted, RejectAdmissionEvicted) are reported in order by a goroutine of the server, never by the accept loop, which does not wait for them: while the method is slow at most 64 such events wait and the others are dropped and counted (see Logger), and after a Shutdown that returned because its context ended the events still waiting are dropped. It should return quickly. Like the ServerMetrics methods, a method that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
 ### type ConnectionOrigin
 
@@ -2412,20 +2419,29 @@ const (
 	RejectMaxClients RejectReason = iota + 1
 	// RejectTLSHandshakeEvicted is a tcp+tls connection whose TLS handshake had
 	// not completed, closed to make room for a newer connection (see
-	// ServerConfig.MaxClients).
+	// ServerConfig.MaxClients and ServerConfig.MaxPendingPerHost).
 	RejectTLSHandshakeEvicted
 	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
 	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
 	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
-	// soon as it was accepted, because its host already had
-	// ServerConfig.MaxClientsPerHost connections.
+	// soon as it was accepted, because its source (an IPv4 address or an
+	// IPv6 /64) already held ServerConfig.MaxClientsPerHost connections or,
+	// with every slot taken, its share of connections in admission
+	// (ServerConfig.MaxPendingPerHost, since v1.28.0).
 	RejectPerHostLimit
 	// RejectNotAuthorized is a tcp+tls connection whose TLS handshake
 	// completed, closed before it was served because
 	// ServerConfig.ConnectionAuthorizer refused it (or did not return
 	// normally). ServerConnectionEvent.Err says why. Since v1.23.0.
 	RejectNotAuthorized
+	// RejectAdmissionEvicted is a tcp connection that was waiting for its
+	// turn to be asked about by ServerConfig.AllowClient, closed to make
+	// room for a connection from a source below its share (see
+	// ServerConfig.MaxPendingPerHost). Nothing was read from it, and
+	// AllowClient was not asked. On tcp+tls such a connection is reported as
+	// RejectTLSHandshakeEvicted. Since v1.28.0.
+	RejectAdmissionEvicted
 )
 ```
 
@@ -2435,7 +2451,7 @@ const (
 func (r RejectReason) String() string
 ```
 
-String returns the name of the reason ("max clients", "tls handshake evicted", "not allowed", "per-host limit", "not authorized"), or "RejectReason(n)" for a value without one.
+String returns the name of the reason ("max clients", "tls handshake evicted", "not allowed", "per-host limit", "not authorized", "admission evicted"), or "RejectReason(n)" for a value without one.
 
 ### type ReportServerIDHandler
 
@@ -2826,6 +2842,14 @@ type Server struct {
 	// their handshake may still be running the application's code. Guarded
 	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
 
+	// The admission of connections by source, for MaxPendingPerHost (see
+	// admit). admittingBySource counts the connections of tcpClients in
+	// admission (serverConn.admitting), runningBySource those of them that
+	// started it (serverConn.running), and evictedBySource the connections
+	// of evictedHandshakes. waitingBySource holds, oldest first, the
+	// connections in admission that wait for their turn. admitSeq numbers
+	// the connections admitted (serverConn.seq). Guarded by lock.
+
 	// acceptLogDropped counts the events of the accept loop (refused
 	// connections, failed accepts) dropped while the application was busy
 	// or after the run stopped (see acceptLog).
@@ -2929,7 +2953,10 @@ type ServerConfig struct {
 	// signer of TLSServerCert or AllowClient still runs for it, it stays
 	// counted, apart from
 	// the slots: at most MaxClients such connections at once, beyond which a
-	// new connection is refused (RejectMaxClients) instead of replacing one.
+	// new connection is refused (RejectMaxClients) instead of replacing one
+	// this way. Since v1.28.0 a connection in admission is also replaced for
+	// its source's share, and a replaced one counts toward that share (see
+	// MaxPendingPerHost).
 	MaxClients uint
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
 	// the server admits, with the client's address: false closes it before
@@ -2940,9 +2967,10 @@ type ServerConfig struct {
 	// for a limit is not asked, and one AllowClient refuses holds its slot
 	// until AllowClient returns. While AllowClient blocks, the other
 	// connections are admitted and served; when the slots are all held by
-	// such connections, a new one is refused (RejectMaxClients), and on
-	// tcp+tls it may replace the oldest one AllowClient is still asked about,
-	// as one still handshaking. It is supplemental (it can only refuse) and
+	// such connections, a new one is refused (RejectMaxClients), or replaces
+	// one (see MaxPendingPerHost and, on tcp+tls, MaxClients). Since v1.28.0
+	// it is asked about at most the share of each source at once (see
+	// MaxPendingPerHost). It is supplemental (it can only refuse) and
 	// grants admission to what follows, the TLS handshake and
 	// ServerConfig.ConnectionAuthorizer on tcp+tls, not to any request. One
 	// that panics or calls runtime.Goexit refuses the connection. A
@@ -2951,15 +2979,51 @@ type ServerConfig struct {
 	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
 	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
-	// the server serves at once from one remote host (the IP address of the
-	// client, without its port), connections still in their TLS handshake or
-	// still asked about by AllowClient included. A connection beyond it is
-	// closed as soon as it is accepted,
-	// before anything is read from it: it takes no MaxClients slot, does not
+	// one source holds at once, served or still in admission. A source is an
+	// IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address)
+	// or, since v1.28.0, an IPv6 /64 prefix (up to v1.27.0, every IPv6
+	// address); the port is not part of it. A connection beyond it is closed as soon as it is accepted, before
+	// anything is read from it: it takes no MaxClients slot, does not
 	// replace a connection still handshaking, and ConnectionMetrics reports
 	// it as RejectPerHostLimit. Zero (the default) sets no limit. Clients
-	// behind one NAT or proxy share a host.
+	// behind one NAT or proxy, or in one IPv6 /64, share a source.
 	MaxClientsPerHost uint
+	// MaxPendingPerHost is the share of one source (see MaxClientsPerHost)
+	// in admission: the connections of a source whose admission runs at
+	// once, AllowClient and on tcp+tls the TLS handshake (GetCertificate,
+	// VerifyConnection, the signer of TLSServerCert), and the connections
+	// replaced while such a callback still runs for them, which count
+	// toward their source's share until it returns. A source's further
+	// connections in admission wait for their turn in their slot, without
+	// running the application's code (TLSHandshakeTimeout runs from their
+	// turn); a connection that completed its
+	// admission no longer counts, and a plain tcp connection without
+	// AllowClient never does.
+	//
+	// While a slot is free, a connection is admitted whatever its source
+	// holds, so a burst from one source on a server with room is admitted
+	// whole. When every slot is taken, a connection whose source holds fewer
+	// than its share in admission replaces a waiting connection of the
+	// source that holds the most above its share, the newest one (reported
+	// as RejectAdmissionEvicted on tcp, RejectTLSHandshakeEvicted on
+	// tcp+tls); one whose source holds its share is refused at accept
+	// (RejectPerHostLimit). A replaced connection never ran the
+	// application's code and ends at once. When no source holds more than
+	// its share, a tcp+tls connection replaces the oldest handshake as
+	// before (see MaxClients), and a tcp connection is refused
+	// (RejectMaxClients).
+	//
+	// So one source cannot keep a source below its share from being
+	// admitted, nor keep more than its share against contention: denying
+	// admission takes MaxClients/share sources at their share, at least
+	// eight by default (MaxClients when it is below 8). The admission code
+	// runs on at most MaxClients connections in their slots and MaxClients
+	// replaced ones, and a source runs it on at most its share of them,
+	// those replaced included.
+	//
+	// Zero (the default) is max(1, MaxClients/8). UnlimitedPendingPerHost
+	// gives no source a share, as up to v1.27.0. Since v1.28.0.
+	MaxPendingPerHost uint
 	// FirstRequestTimeout, when set, replaces Timeout as the idle timeout of
 	// a connection until its first complete request has been read: a client
 	// that connects and sends no request is closed after it, and
@@ -3072,8 +3136,9 @@ ServerConnectionEventKind is what happened to a server connection, as reported i
 ```go
 const (
 	// ServerConnectionRejected is a connection the server closed as soon as
-	// it was accepted, or (RejectTLSHandshakeEvicted) during its TLS
-	// handshake. RejectReason says why.
+	// it was accepted, during its TLS handshake (RejectTLSHandshakeEvicted),
+	// or while it waited for AllowClient (RejectAdmissionEvicted).
+	// RejectReason says why.
 	ServerConnectionRejected ServerConnectionEventKind = iota + 1
 	// ServerConnectionOpened is a connection the server starts serving.
 	ServerConnectionOpened
@@ -3107,7 +3172,7 @@ ServerConnectionMetrics is an optional extension of ServerMetrics: the detailed 
 
 A tcp+tls connection whose TLS handshake fails is neither opened nor closed here; TLSHandshakeMetrics reports it, with the same ConnectionID. Nor is one that ServerConfig.ConnectionAuthorizer refused: it is reported as Rejected, after its handshake. A Shutdown or Stop called from a callback of a connection (this one included) ends that connection's callbacks: nothing more is reported for it.
 
-OnServerConnection runs on the connection's goroutine, with no lock held, except for a connection refused as soon as it was accepted (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted): that Rejected is delivered by the goroutine of the server that reports the refusals of its accept loop, in order, after OnConnectionRejected (see ConnectionMetrics). It should return quickly. One that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
+OnServerConnection runs on the connection's goroutine, with no lock held, except for a connection refused as soon as it was accepted (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted, RejectAdmissionEvicted): that Rejected is delivered by the goroutine of the server that reports the refusals of its accept loop, in order, after OnConnectionRejected (see ConnectionMetrics). It should return quickly. One that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
 ### type ServerMetrics
 

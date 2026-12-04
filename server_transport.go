@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -75,6 +76,15 @@ func (ms *Server) acceptTCPClients(run *serverRun) {
 
 // admit gives sock, a connection the accept loop of run accepted, its slot
 // and its goroutine, or closes it and reports the refusal.
+//
+// While a slot is free a connection is admitted, whatever its source holds.
+// When every slot is taken, a connection that would start an admission
+// (AllowClient, the TLS handshake) and whose source holds fewer than its
+// share (MaxPendingPerHost) replaces a connection of the source that holds
+// the most above its share: the newest of those still waiting for their
+// turn, which never ran the application's code (see evictOverShareLocked).
+// When no source holds more than its share, a tcp+tls connection replaces
+// the oldest handshake, as before v1.28.0 (see evictPendingTLSLocked).
 func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	id := ConnectionID(connid.Next())
 	accepted, perHost, stopping := false, false, false
@@ -82,18 +92,35 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	var evicted net.Conn
 	var evictedID ConnectionID
 	var evictedCancel context.CancelCauseFunc
+	evictedReason := RejectTLSHandshakeEvicted
 	ms.lock.Lock()
 	// ms.run != run once the server has been stopped (and maybe started again).
 	if ms.started && ms.run == run {
-		host := remoteHost(sock)
-		if ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost {
+		host := sourceOf(sock)
+		// A plain tcp connection without AllowClient is admitted here.
+		admitting := ms.transportType == modbusTCPOverTLS || ms.conf.AllowClient != nil
+		limit := ms.pendingLimit()
+		full := uint(len(ms.tcpClients)) >= ms.conf.MaxClients
+		switch {
+		case ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost:
 			// Refused before MaxClients is looked at: it evicts nobody.
 			perHost = true
-		} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS &&
-			ms.evictedHandshakes < ms.conf.MaxClients {
-			// A connection closed to make room stays counted until its
-			// goroutine ends: at the bound, a new connection is refused.
-			evicted, evictedID, evictedCancel = ms.evictPendingTLSLocked(host)
+		case !full || !admitting:
+		case limit > 0 && ms.pendingClientsLocked(host) >= limit:
+			// Its source holds its share: it replaces nobody.
+			perHost = true
+		default:
+			if limit > 0 {
+				evicted, evictedID, evictedCancel = ms.evictOverShareLocked()
+				if evicted != nil && ms.transportType == modbusTCP {
+					evictedReason = RejectAdmissionEvicted
+				}
+			}
+			if evicted == nil && ms.transportType == modbusTCPOverTLS && ms.evictedHandshakes < ms.conf.MaxClients {
+				// A connection closed to make room stays counted until its
+				// goroutine ends: at the bound, a new connection is refused.
+				evicted, evictedID, evictedCancel = ms.evictPendingTLSLocked(host)
+			}
 		}
 		if !perHost && uint(len(ms.tcpClients)) < ms.conf.MaxClients {
 			ms.tcpClients = append(ms.tcpClients, sock)
@@ -104,7 +131,11 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 				}
 				ms.pendingIDs[sock] = id
 			}
-			sc = &serverConn{conn: sock}
+			ms.admitSeq++
+			sc = &serverConn{conn: sock, id: id, source: host, seq: ms.admitSeq}
+			if admitting {
+				ms.beginAdmissionLocked(sc, limit)
+			}
 			if ms.conns == nil {
 				ms.conns = make(map[ConnectionID]*serverConn)
 			}
@@ -123,15 +154,16 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 		go ms.handleTCPClient(run, sock, id, sc)
 	}
 	if evicted != nil {
-		// Its handshake, or its ServerConfig.AllowClient, fails and its
-		// goroutine ends.
+		// Its admission fails and its goroutine ends.
 		if evictedCancel != nil {
-			// Ends the handshake's context, which its callbacks see.
+			// Ends the handshake's context, which its callbacks see, and
+			// the wait for its turn.
 			evictedCancel(errHandshakeEvicted)
 		}
+		_ = evicted.SetDeadline(time.Now())
 		_ = evicted.Close()
-		ms.acceptRefused(run, evicted, evictedID, RejectTLSHandshakeEvicted,
-			"max. number of concurrent connections reached, closing %v (TLS handshake not completed) for %v",
+		ms.acceptRefused(run, evicted, evictedID, evictedReason,
+			"max. number of concurrent connections reached, closing %v (admission not completed) for %v",
 			addrString(evicted.RemoteAddr()), addrString(sock.RemoteAddr()))
 	}
 	if accepted {
@@ -152,9 +184,12 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	}
 }
 
-// remoteHost returns the host part of the remote address of conn, the whole
-// address if it has none.
-func remoteHost(conn net.Conn) string {
+// sourceOf returns the source of conn that ServerConfig.MaxClientsPerHost
+// counts by: an IPv4 address (an IPv4-mapped IPv6 address included), or the
+// /64 prefix of an IPv6 address, without its zone. A remote address that is
+// not an IP address is its own source, its port included when it has no
+// host part.
+func sourceOf(conn net.Conn) string {
 	addr := conn.RemoteAddr()
 	if addr == nil {
 		return ""
@@ -163,15 +198,164 @@ func remoteHost(conn net.Conn) string {
 	if err != nil {
 		return addr.String()
 	}
-	return host
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.WithZone("").Unmap()
+	if ip.Is4() {
+		return ip.String()
+	}
+	return netip.PrefixFrom(ip, 64).Masked().String()
+}
+
+// pendingLimit returns the share of one source (see
+// ServerConfig.MaxPendingPerHost), 0 for no limit.
+func (ms *Server) pendingLimit() uint {
+	switch n := ms.conf.MaxPendingPerHost; n {
+	case UnlimitedPendingPerHost:
+		return 0
+	case 0:
+		return max(1, ms.conf.MaxClients/defaultPendingShare)
+	default:
+		return n
+	}
+}
+
+// pendingClientsLocked returns the number of connections source holds in
+// admission: those of tcpClients in admission, and those closed to make room
+// for a newer one whose goroutine has not ended. ms.lock must be held.
+func (ms *Server) pendingClientsLocked(source string) uint {
+	return ms.admittingBySource[source] + ms.evictedBySource[source]
+}
+
+// beginAdmissionLocked records that sc, a connection just admitted, is in
+// admission. It starts at once while its source runs fewer than limit
+// admissions, those of its connections closed to make room included (all
+// when limit is 0); else it waits for its turn, which keeps the
+// application's code that one source runs at once (AllowClient, the TLS
+// handshake), also on goroutines that outlive their slot, within its share.
+// ms.lock must be held.
+func (ms *Server) beginAdmissionLocked(sc *serverConn, limit uint) {
+	sc.admitting = true
+	addCount(&ms.admittingBySource, sc.source)
+	if limit == 0 || ms.runningBySource[sc.source]+ms.evictedBySource[sc.source] < limit {
+		sc.running = true
+		addCount(&ms.runningBySource, sc.source)
+		return
+	}
+	sc.start = make(chan struct{})
+	if ms.waitingBySource == nil {
+		ms.waitingBySource = make(map[string][]*serverConn)
+	}
+	ms.waitingBySource[sc.source] = append(ms.waitingBySource[sc.source], sc)
+}
+
+// endAdmissionLocked ends the admission of sc, if it is in admission, and
+// starts the next connection of its source that waits for its turn. ms.lock
+// must be held.
+func (ms *Server) endAdmissionLocked(sc *serverConn) {
+	if !sc.admitting {
+		return
+	}
+	sc.admitting = false
+	dropCount(ms.admittingBySource, sc.source)
+	if sc.running {
+		sc.running = false
+		dropCount(ms.runningBySource, sc.source)
+	} else {
+		q := ms.waitingBySource[sc.source]
+		for i, w := range q {
+			if w == sc {
+				q = append(q[:i], q[i+1:]...)
+				break
+			}
+		}
+		if len(q) == 0 {
+			delete(ms.waitingBySource, sc.source)
+		} else {
+			ms.waitingBySource[sc.source] = q
+		}
+	}
+	ms.startWaitingLocked(sc.source)
+}
+
+// startWaitingLocked starts, oldest first, the connections of source that
+// wait for their turn, while their source runs fewer admissions than its
+// share. ms.lock must be held.
+func (ms *Server) startWaitingLocked(source string) {
+	limit := ms.pendingLimit()
+	q := ms.waitingBySource[source]
+	for len(q) > 0 && (limit == 0 || ms.runningBySource[source]+ms.evictedBySource[source] < limit) {
+		sc := q[0]
+		q = q[1:]
+		sc.running = true
+		addCount(&ms.runningBySource, source)
+		close(sc.start)
+	}
+	if len(q) == 0 {
+		delete(ms.waitingBySource, source)
+	} else {
+		ms.waitingBySource[source] = q
+	}
+}
+
+// evictOverShareLocked makes room for a new connection, from a source below
+// its share, when every MaxClients slot is taken: it removes from tcpClients
+// the newest connection still waiting for its turn of the source that holds
+// the most connections in admission above its share (the newest such
+// connection on a tie), and returns it with the function that cancels its
+// context (nil when its goroutine has not made it yet: the goroutine then
+// cancels it itself), for the caller to close. A source has connections
+// waiting exactly when it holds more than its share (see
+// beginAdmissionLocked and startWaitingLocked); they never ran the
+// application's code: the goroutine of the one removed ends as soon as its
+// context does, and it is not counted after that. It returns nil when no
+// source holds more than its share. ms.lock must be held.
+func (ms *Server) evictOverShareLocked() (net.Conn, ConnectionID, context.CancelCauseFunc) {
+	var victim *serverConn
+	var most uint
+	for source, q := range ms.waitingBySource {
+		n := ms.pendingClientsLocked(source)
+		newest := q[len(q)-1]
+		if victim == nil || n > most || (n == most && newest.seq > victim.seq) {
+			victim, most = newest, n
+		}
+	}
+	if victim == nil {
+		return nil, 0, nil
+	}
+	ms.dropPendingLocked(victim.conn)
+	ms.removeTCPClientLocked(victim.conn)
+	victim.evicted = true
+	ms.endAdmissionLocked(victim)
+	delete(ms.conns, victim.id)
+	return victim.conn, victim.id, victim.cancel
+}
+
+// addCount adds one to (*counts)[key], making the map when it is nil.
+func addCount(counts *map[string]uint, key string) {
+	if *counts == nil {
+		*counts = make(map[string]uint)
+	}
+	(*counts)[key]++
+}
+
+// dropCount takes one from counts[key], removing the key at zero.
+func dropCount(counts map[string]uint, key string) {
+	if n := counts[key]; n > 1 {
+		counts[key] = n - 1
+	} else {
+		delete(counts, key)
+	}
 }
 
 // hostClientsLocked returns the number of connections in tcpClients (those
-// still handshaking included) whose remote host is host. ms.lock must be held.
-func (ms *Server) hostClientsLocked(host string) uint {
+// still in admission included) whose source is source. ms.lock must be held.
+func (ms *Server) hostClientsLocked(source string) uint {
 	var n uint
 	for _, c := range ms.tcpClients {
-		if remoteHost(c) == host {
+		if sourceOf(c) == source {
 			n++
 		}
 	}
@@ -206,7 +390,12 @@ func (ms *Server) evictPendingTLSLocked(host string) (net.Conn, ConnectionID, co
 	if sc := ms.conns[id]; sc != nil {
 		sc.evicted = true
 		cancel = sc.cancel
+		// It started its admission (see admit): out of its slot, it stays
+		// counted, also against its source, until its goroutine ends.
+		sc.lingering = true
 		ms.evictedHandshakes++
+		addCount(&ms.evictedBySource, sc.source)
+		ms.endAdmissionLocked(sc)
 	}
 	delete(ms.conns, id)
 	return victim, id, cancel
@@ -225,7 +414,7 @@ func pickPendingVictim(pending []net.Conn, host string) int {
 	}
 	counts := make(map[string]int, len(pending))
 	for _, c := range pending {
-		counts[remoteHost(c)]++
+		counts[sourceOf(c)]++
 	}
 	most := 0
 	for _, n := range counts {
@@ -236,14 +425,14 @@ func pickPendingVictim(pending []net.Conn, host string) int {
 		// The host whose oldest pending connection is the oldest among the
 		// hosts with the most of them.
 		for _, c := range pending {
-			if h := remoteHost(c); counts[h] == most {
+			if h := sourceOf(c); counts[h] == most {
 				target = h
 				break
 			}
 		}
 	}
 	for i, c := range pending {
-		if remoteHost(c) == target {
+		if sourceOf(c) == target {
 			return i
 		}
 	}
@@ -271,6 +460,7 @@ func (ms *Server) handshakeDoneLocked(sock net.Conn, tlsSock *tls.Conn, sc *serv
 		return false
 	}
 	sc.conn = tlsSock
+	ms.endAdmissionLocked(sc)
 	for i := range ms.tcpClients {
 		if ms.tcpClients[i] == sock {
 			ms.tcpClients[i] = tlsSock
@@ -309,8 +499,10 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	// goroutine ends (see evictPendingTLSLocked).
 	defer func() {
 		ms.lock.Lock()
-		if sc.evicted {
+		if sc.lingering {
 			ms.evictedHandshakes--
+			dropCount(ms.evictedBySource, sc.source)
+			ms.startWaitingLocked(sc.source)
 		}
 		ms.lock.Unlock()
 	}()
@@ -343,6 +535,7 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	var rejected ServerConnectionEvent
 	defer func() {
 		ms.lock.Lock()
+		ms.endAdmissionLocked(sc)
 		ms.dropPendingLocked(sock)
 		ms.removeTCPClientLocked(sock)
 		if tlsSock != nil {
@@ -362,6 +555,32 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			ms.reportRejectedConn(share, rejected)
 		}
 	}()
+
+	if sc.start != nil {
+		// Its source runs its share of admissions: it waits for its turn,
+		// or until it is closed (to make room for a newer connection, by
+		// CloseConnection, or because the server stops).
+		select {
+		case <-sc.start:
+		case <-connCtx.Done():
+			ms.lock.Lock()
+			evicted := sc.evicted
+			ms.lock.Unlock()
+			if evicted {
+				// Reported as evicted; it ran, and runs, no application
+				// code.
+				return
+			}
+			if ms.conf.AllowClient != nil {
+				// As if AllowClient had been asked: whatever it answered,
+				// the connection is not served and not reported again.
+				return
+			}
+			// On tcp+tls the handshake, with its context ended, runs no
+			// callback and is reported failed, as for any connection
+			// closed before its handshake began.
+		}
+	}
 
 	if ms.conf.AllowClient != nil {
 		// Before anything is read, while the connection holds its slot.
@@ -385,6 +604,12 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			ms.reportRejected(share, sock, id, RejectNotAllowed)
 			return
 		}
+	}
+	if ms.transportType == modbusTCP {
+		// Admitted: AllowClient allowed it, or there is none.
+		ms.lock.Lock()
+		ms.endAdmissionLocked(sc)
+		ms.lock.Unlock()
 	}
 
 	switch ms.transportType {

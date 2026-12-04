@@ -1,5 +1,43 @@
 # go-modbus Releases
 
+## v1.28.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.27.0
+
+Minor release. Each source (an IPv4 address or an IPv6 /64) gets a share of the server's admission: at most max(1, MaxClients/8) of its connections run `AllowClient` or the TLS handshake at once, and when every slot is taken one source can no longer keep another below its share from being admitted. Nothing changes on the wire. Two identifiers are added (`ServerConfig.MaxPendingPerHost`, `UnlimitedPendingPerHost`) and one `RejectReason` value (`RejectAdmissionEvicted`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** GHSA-9552-vg26-g32x. With v1.27.0 a peer could no longer stop the accept loop, but one source could still hold every slot with connections in admission (an `AllowClient` that blocks for it; on `tcp+tls`, bare connections that never handshake) and keep the clients of other sources out. Such a source now runs its share of admissions; its other connections wait in their slots and are replaced by connections from sources below their share. Refusals and replacements are logged and reported off the accept loop, at most 64 waiting and the rest counted, as since v1.27.0.
+- **Closed:** GHSA-842x-6v6x-m38p. v1.26.0 bounded the goroutines of replaced handshakes whose callbacks or signer still run at `MaxClients`, but one source could fill that bound and stop the replacement of handshakes for every source. A replaced handshake now counts toward its source's share until its callback returns: one source holds at most its share of those places, and replacing a waiting connection, which ran no callback, does not take one.
+
+### Added
+
+- `ServerConfig.MaxPendingPerHost`: the share of one source in admission. Zero (the default) is max(1, MaxClients/8): 1 with the default `MaxClients` of 10, 2 with 16.
+- `UnlimitedPendingPerHost`: as `MaxPendingPerHost`, no source has a share, as up to v1.27.0.
+- `RejectAdmissionEvicted` (`"admission evicted"`): a `tcp` connection waiting for its turn with `AllowClient`, closed to make room for a connection from a source below its share. On `tcp+tls` such a connection is reported as `RejectTLSHandshakeEvicted`.
+
+### Changed
+
+- A source's connections beyond its share in admission wait for their turn in their slot, without running application code, before `AllowClient` and the TLS handshake; `TLSHandshakeTimeout` runs from their turn. A burst from one source on a server with free slots is admitted whole, its handshakes or `AllowClient` calls running a share at a time.
+- When every slot is taken, a connection from a source below its share replaces the newest waiting connection of the source that holds the most above its share. The newest is chosen because a waiting connection never ran the application's code, so replacing it ends at once and leaves no goroutine counted; the oldest of that source is next in turn. When no source is above its share, `tcp+tls` replaces the oldest handshake as before, and `tcp` refuses with `RejectMaxClients`.
+- A replaced connection now also has its socket deadline set to the present before it is closed and its context cancelled, so that an I/O call of its admission returns at once.
+
+### Breaking
+
+Behaviour changes in a minor, as a security fix with an option that restores the previous behaviour (`MaxPendingPerHost: modbus.UnlimitedPendingPerHost`). See [docs/upgrading.md](docs/upgrading.md).
+
+- With every slot taken, a connection whose source already holds its share in admission (its replaced handshakes whose callbacks still run included) is refused at accept (`RejectPerHostLimit`). Up to v1.27.0, on `tcp+tls`, it replaced the oldest handshake.
+- With every slot taken on a `tcp` server with `AllowClient`, a connection from a source below its share now replaces a waiting connection of a source above its share (`RejectAdmissionEvicted`), where up to v1.27.0 the newcomer was refused (`RejectMaxClients`). Code that switches over `RejectReason` sees a new value.
+- An explicit `MaxClientsPerHost` counts IPv6 clients by /64, not by address, and an IPv4-mapped IPv6 address as its IPv4 address: clients in one /64 share it.
+- A `tcp+tls` connection replaced while it waited for its turn never began its handshake: `TLSHandshakeMetrics.OnTLSHandshake` is not called for it, only `RejectTLSHandshakeEvicted` is reported.
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections with given remote addresses (`server_source_share_test.go`). One source floods a `tcp` server whose `AllowClient` blocks for it, while the `Logger` blocks on every warning: it runs 2 `AllowClient` calls with `MaxClients` 16, its connections beyond the slots are refused for its share, and five connections of another source are each admitted by replacing a waiting one and served. On `tcp+tls` with `MaxClients` 8, after eight sources stall in `GetCertificate` and eight more replace them, so that 8 replaced handshakes still run, a flooding source runs one `AllowClient` and another source's four connections, opened one after the other, are admitted and served. Eight sources at their share deny a ninth (`RejectMaxClients`) and their further connections are refused for their share; with an explicit `MaxPendingPerHost` of 4, four sources deny a fifth; sources that opened one connection above their share end at their share under contention; a source whose replaced handshake still runs `GetCertificate` is refused for its share; IPv6 addresses of one /64 and an IPv4-mapped address share a source, with the default share and an explicit `MaxClientsPerHost`. At v1.27.0 each of these tests fails. A burst from one source on a server with free slots is admitted whole (`tcp`, `tcp` with an `AllowClient` that takes a while, concurrent `tcp+tls` handshakes) and `UnlimitedPendingPerHost` restores the v1.27.0 behaviour; these pass at v1.27.0 too. `TestSourceOf` checks the source of IPv4, IPv4-mapped, IPv6 (with zone) and non-IP addresses.
+- The admission tests whose in-memory connections all come from one source, and three eviction tests on 127.0.0.1 (`TestServerConnectionMetrics_Rejected`, `TestServerConnectionMetrics_TLSHandshakeEvicted`, `TestStressSlowLorisTLSHandshake`), set `UnlimitedPendingPerHost`: they test the v1.27.0 mechanisms with one source.
+
+---
+
 ## v1.27.0
 
 **Date:** 2026-12-04

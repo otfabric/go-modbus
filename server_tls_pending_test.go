@@ -49,15 +49,35 @@ func TestPickPendingVictim(t *testing.T) {
 	}
 }
 
-func TestRemoteHost(t *testing.T) {
-	if got := remoteHost(&addrConn{remote: &net.TCPAddr{IP: net.ParseIP("::1"), Port: 1}}); got != "::1" {
-		t.Errorf("remoteHost: %q", got)
-	}
-	if got := remoteHost(&addrConn{remote: &net.UnixAddr{Name: "sock", Net: "unix"}}); got != "sock" {
-		t.Errorf("remoteHost without port: %q", got)
-	}
-	if got := remoteHost(&addrConn{}); got != "" {
-		t.Errorf("remoteHost without address: %q", got)
+// namedAddr is an address with a host name and a port, not an IP address.
+type namedAddr string
+
+func (a namedAddr) Network() string { return "tcp" }
+func (a namedAddr) String() string  { return string(a) }
+
+// The source a connection counts against: an IPv4 address, an IPv4-mapped
+// IPv6 address as its IPv4 address, an IPv6 address by its /64, without zone
+// or port.
+func TestSourceOf(t *testing.T) {
+	for _, tc := range []struct {
+		remote net.Addr
+		want   string
+	}{
+		{&net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 1}, "10.0.0.1"},
+		{&net.TCPAddr{IP: net.ParseIP("::ffff:10.0.0.1"), Port: 2}, "10.0.0.1"},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1}, "2001:db8::/64"},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::ffff:1:2"), Port: 1}, "2001:db8::/64"},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8:0:1::1"), Port: 1}, "2001:db8:0:1::/64"},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"}, "fe80::/64"},
+		{&net.TCPAddr{IP: net.ParseIP("::1"), Port: 1}, "::/64"},
+		{&net.UnixAddr{Name: "sock", Net: "unix"}, "sock"},
+		{namedAddr("gateway:502"), "gateway"},
+		{pipeListenerAddr{}, "pipe"},
+		{nil, ""},
+	} {
+		if got := sourceOf(&addrConn{remote: tc.remote}); got != tc.want {
+			t.Errorf("sourceOf(%v) = %q, want %q", tc.remote, got, tc.want)
+		}
 	}
 }
 

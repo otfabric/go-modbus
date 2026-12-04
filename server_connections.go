@@ -93,11 +93,29 @@ type serverConn struct {
 	cancel context.CancelCauseFunc
 	// closed is set by CloseConnection.
 	closed atomic.Bool
-	// evicted is set when the connection was closed during its TLS handshake
-	// to make room for a newer one; it is then counted in
-	// Server.evictedHandshakes until its goroutine ends. Guarded by
-	// Server.lock.
+	// evicted is set when the connection was closed during its admission
+	// (its TLS handshake, or before AllowClient returned) to make room for a
+	// newer one. Guarded by Server.lock.
 	evicted bool
+	// lingering is set when the connection was evicted after it started its
+	// admission: it is then counted in Server.evictedHandshakes and
+	// Server.evictedBySource until its goroutine ends. Guarded by
+	// Server.lock.
+	lingering bool
+	// id is the connection's ConnectionID; source is its source, which
+	// MaxClientsPerHost and MaxPendingPerHost count by (see sourceOf); seq
+	// orders the connections by admission.
+	id     ConnectionID
+	source string
+	seq    uint64
+	// admitting is set while the connection is in admission (see
+	// ServerConfig.MaxPendingPerHost), and running once it started it:
+	// AllowClient, the TLS handshake. A connection in admission that has not
+	// started waits in Server.waitingBySource until start is closed.
+	// Guarded by Server.lock.
+	admitting bool
+	running   bool
+	start     chan struct{}
 }
 
 // CloseConnection closes the connection id, which the server is serving or

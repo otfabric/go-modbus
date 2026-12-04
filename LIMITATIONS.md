@@ -50,16 +50,21 @@ roles no meaning. See [SECURITY.md](SECURITY.md).
 A `tcp+tls://` server counts a connection against `MaxClients` before its TLS
 handshake. When every slot is taken, a new connection replaces the oldest one
 still handshaking (from the host with the most of them), never one that
-completed its handshake. `MaxClientsPerHost` (opt-in, off by default) bounds
-the connections of one IP address; without it, peers that keep opening
-connections without handshaking can still delay clients from the same host.
-Either way, many hosts can still crowd out a client whose handshake is slow.
+completed its handshake. Since v1.28.0 one source (an IPv4 address or an IPv6
+/64) runs at most its share of admissions at once (`MaxPendingPerHost`, by
+default max(1, MaxClients/8)) and cannot keep a source below its share from
+being admitted; peers that keep opening connections without handshaking still
+delay clients from the same source, whose handshakes wait for their turn.
+Many sources (eight at their share by default) can still deny admission, and
+crowd out a client whose handshake is slow. `MaxClientsPerHost` (opt-in, off
+by default) bounds all the connections of one source.
 
 - **No connection-rate limit.** The server does not limit how fast connections
   are accepted, per host or overall; that belongs at the network edge.
 - **No defaults for the hardening settings.** `MaxClientsPerHost`,
   `FirstRequestTimeout`, `FrameTimeout`, `Authorizer` and
-  `ConnectionAuthorizer` are off unless set.
+  `ConnectionAuthorizer` are off unless set. The share of a source in
+  admission (`MaxPendingPerHost`) is on by default since v1.28.0.
 - **Connection authorization is tcp+tls only.** `ConnectionAuthorizer` needs a
   verified certificate; setting it on a `tcp://` server is a configuration
   error. It runs after the TLS handshake completed, so a refused client has
@@ -110,9 +115,11 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   at construction; a wrapper that does not forward them hides them without an
   error. `Server.MetricsExtensions` and `ClientInfo.MetricsExtensions` say
   what was found (since v1.24.0).
-- **Per-host means per IP address.** Clients behind one NAT or proxy share a
-  `MaxClientsPerHost` budget; an IPv6 client that rotates addresses within its
-  prefix counts as several hosts.
+- **Per-host means per source.** A source is an IPv4 address or an IPv6 /64
+  (since v1.28.0; before, every IPv6 address). Clients behind one NAT or
+  proxy, or in one /64, share a `MaxClientsPerHost` budget and an admission
+  share; a client with addresses in several /64 prefixes, or behind several
+  IPv4 addresses, counts as several sources.
 - **No detection.** The observation hooks report facts (handshakes,
   violations, refusals, closes, client-side skipped frames); they classify
   nothing as an attack, assign no severity and keep no history. go-modbus is

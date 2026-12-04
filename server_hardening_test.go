@@ -217,8 +217,8 @@ func TestServerMaxClientsPerHost_Churn(t *testing.T) {
 }
 
 func TestServerHostClientsLocked(t *testing.T) {
-	ms := &Server{tcpClients: pendingFrom("10.0.0.1", "10.0.0.2", "10.0.0.1", "::1")}
-	for host, want := range map[string]uint{"10.0.0.1": 2, "10.0.0.2": 1, "::1": 1, "10.0.0.3": 0} {
+	ms := &Server{tcpClients: pendingFrom("10.0.0.1", "10.0.0.2", "10.0.0.1", "::1", "::2")}
+	for host, want := range map[string]uint{"10.0.0.1": 2, "10.0.0.2": 1, "::/64": 2, "10.0.0.3": 0} {
 		if got := ms.hostClientsLocked(host); got != want {
 			t.Errorf("%s: %d, want %d", host, got, want)
 		}

@@ -118,10 +118,11 @@ func (f *gatedFilter) AllowClient(net.Addr) bool {
 }
 
 // startAdmissionServer starts a tcp server on a pipeListener; mut adjusts its
-// configuration.
+// configuration. Every connection comes from one source, "pipe", so the
+// source's share of connections in admission is unlimited unless mut sets it.
 func startAdmissionServer(t *testing.T, mut func(*ServerConfig)) (*Server, *pipeListener) {
 	t.Helper()
-	conf := &ServerConfig{URL: "tcp://pipe"}
+	conf := &ServerConfig{URL: "tcp://pipe", MaxPendingPerHost: UnlimitedPendingPerHost}
 	mut(conf)
 	ms, err := NewServer(conf, holdingOne())
 	if err != nil {

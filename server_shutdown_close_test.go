@@ -87,10 +87,12 @@ type pipeTLS struct {
 func startPipeTLSServer(t *testing.T, pki *e2ePKIData, now time.Time, mut func(*ServerConfig)) *pipeTLS {
 	t.Helper()
 	conf := &ServerConfig{
-		URL:           "tcp+tls://pipe",
-		MaxClients:    16,
-		TLSServerCert: &pki.serverCert,
-		TLSClientCAs:  pki.ca.pool,
+		URL:        "tcp+tls://pipe",
+		MaxClients: 16,
+		// Every connection comes from one source, "pipe".
+		MaxPendingPerHost: UnlimitedPendingPerHost,
+		TLSServerCert:     &pki.serverCert,
+		TLSClientCAs:      pki.ca.pool,
 		ConfigureTLS: TLSConfigurerFunc(func(c *tls.Config) error {
 			c.Time = func() time.Time { return now }
 			// A session ticket is written after the handshake, and a peer
