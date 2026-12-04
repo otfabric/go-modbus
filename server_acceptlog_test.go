@@ -119,7 +119,11 @@ func TestServerAcceptLog_EntriesBoundedAndCounted(t *testing.T) {
 		log := newGatedLogger()
 		ms, ln := startPipeTCPServer(t, 1, log)
 		ln.dial(t)
-		for range refused {
+		// The first refusal's entry reaches the Logger, which holds it,
+		// before the others are refused: they find the writer busy.
+		ln.dial(t)
+		synctest.Wait()
+		for range refused - 1 {
 			ln.dial(t)
 		}
 		synctest.Wait()
