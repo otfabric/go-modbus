@@ -14,8 +14,13 @@ import (
 // (e.g. zap, zerolog, slog, logrus).
 //
 // The methods are called synchronously: on a client from the goroutine of the
-// method that logs, on a server from the server's own goroutines (the accept
-// loop and two per connection). A method that does not return normally is
+// method that logs, on a server from the server's own goroutines (two per
+// connection). The entries of a server's accept loop (refused connections,
+// failed accepts) are written by a goroutine of the server instead, in order,
+// so that admitting connections never waits for the Logger: while it is busy
+// at most 64 of them wait and the others are dropped, and their number is
+// logged once it takes entries again. Stop and Shutdown wait for that
+// goroutine as for the server's others. A method that does not return normally is
 // stopped there: the library goes on as if it had returned, and reports it
 // once, at error level with the stack, through the same Logger's Errorf (on
 // the formatted path, whatever the Logger implements); if that call does not

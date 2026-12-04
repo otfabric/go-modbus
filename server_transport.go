@@ -125,7 +125,7 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 				return
 			}
 			backoff = nextAcceptBackoff(backoff)
-			ms.logger.Warningf("failed to accept client connection (next attempt in %v): %v", backoff, err)
+			ms.acceptWarningf(run, share, "failed to accept client connection (next attempt in %v): %v", backoff, err)
 			ms.reportAcceptError(err, backoff)
 			if share.released.Load() {
 				// A Shutdown called from OnAcceptError.
@@ -157,7 +157,7 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 			addr := sock.RemoteAddr().String()
 			_ = sock.Close()
 			*held = heldConn{}
-			ms.logger.Warningf("rejecting %v: not allowed", addr)
+			ms.acceptWarningf(run, share, "rejecting %v: not allowed", addr)
 			ms.reportRejected(share, sock, id, RejectNotAllowed)
 			if share.released.Load() {
 				return
@@ -216,7 +216,7 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 		if evicted != nil {
 			// Its handshake fails and its goroutine ends.
 			addr := evicted.RemoteAddr().String()
-			ms.logger.Warningf("max. number of concurrent connections reached, "+
+			ms.acceptWarningf(run, share, "max. number of concurrent connections reached, "+
 				"closing %v (TLS handshake not completed) for %v",
 				addr, sock.RemoteAddr())
 			if evictedCancel != nil {
@@ -231,10 +231,10 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 			reason := RejectMaxClients
 			if perHost {
 				reason = RejectPerHostLimit
-				ms.logger.Warningf("max. number of concurrent connections "+
+				ms.acceptWarningf(run, share, "max. number of concurrent connections "+
 					"per host reached, rejecting %v", addr)
 			} else {
-				ms.logger.Warningf("max. number of concurrent connections "+
+				ms.acceptWarningf(run, share, "max. number of concurrent connections "+
 					"reached, rejecting %v", addr)
 			}
 			_ = sock.Close()

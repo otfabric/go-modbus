@@ -474,6 +474,10 @@ type Server struct {
 	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
 	evictedHandshakes uint
 
+	// acceptLogDropped counts the log entries of the accept loop dropped
+	// while the Logger was busy (see acceptLog).
+	acceptLogDropped atomic.Uint64
+
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
@@ -497,6 +501,8 @@ type serverRun struct {
 	// its reader) to the share of wg it belongs to. Shutdown looks its caller
 	// up here, so that it does not wait for itself. Guarded by Server.lock.
 	goroutines map[uint64]*runShare
+	// log takes the log entries of the accept loop to the Logger.
+	log acceptLog
 }
 
 // runShare is one count of serverRun.wg: the accept loop, or one connection

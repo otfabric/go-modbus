@@ -1,5 +1,33 @@
 # go-modbus Releases
 
+## v1.27.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.26.0
+
+Writes the log entries of the server's accept loop from a goroutine of their own, bounded and counted, so that admitting connections never waits for the `Logger`. It addresses the logging part of finding MB-1 of the policy 1.8 review of go-modbus (otfabric/engineering `audit/reviews/policy-1.8/go-modbus.md`). MB-1 is mitigated, not closed: `ServerConfig.AllowClient`, `ConnectionMetrics.OnConnectionRejected`, `ServerConnectionMetrics` for a refused connection and `AcceptErrorMetrics.OnAcceptError` still run on the accept loop, as does the error entry written when one of them does not return normally. MB-3, MB-4 and MB-7 stay open; the repository's policy pin stays at 1.7. No exported identifier is added, removed or changed.
+
+### Fixed
+
+- The accept loop called the `Logger` for every connection it refused or replaced (`MaxClients`, `MaxClientsPerHost`, `AllowClient`, a TLS handshake replaced) and for every failed `Accept`. A `Logger` call that waited held every new connection meanwhile. These entries are now formatted on the accept loop and handed over without waiting; one goroutine of the server, started when there is an entry and ended when there is none, writes them in order.
+
+### Breaking
+
+A change of delivery and loss behaviour in a minor (otfabric/engineering `audit/policy-1.8-gap-assessment.md`, "Release treatment"). See [docs/upgrading.md](docs/upgrading.md).
+
+- The entries of the accept loop reach the `Logger` on a goroutine of the server, not on the accept loop, and after the connection was refused rather than before. While the `Logger` is busy, at most 64 of them wait; the others are dropped, and their number is logged at warning level ("N log entries of the accept loop were dropped while the logger was busy") after the entries that were kept. Up to v1.26.0 every entry was written, on the accept loop, before the next connection was accepted.
+- `Stop` and `Shutdown` wait for the goroutine that writes these entries as for the server's other goroutines, so the entries handed over before them are written before they return. A `Stop` or `Shutdown` called from the `Logger` for such an entry runs on that goroutine, not on the accept loop: it waits for the accept loop and does not wait for itself, and the entries still waiting are not written.
+
+### Tests
+
+- Under `testing/synctest`, with a `Logger` that waits until released (C1, C5): while it waits on the entry of a refused connection, a connection that finds a free slot is served; with 200 refusals while it waits, 64 entries are kept, 135 dropped and counted, and once it returns the kept entries are logged in order and then the count, and its goroutine ends; a `Logger` call that ends its goroutine (`runtime.Goexit`) loses only its own entry, and a new goroutine writes the others. At v1.26.0 these tests stop: the accept loop waits in the `Logger`.
+
+### Documentation
+
+- API.md (Logger, § 3.2), the `Logger` interface, TESTING.md (L11), docs/upgrading.md.
+
+---
+
 ## v1.26.0
 ## v1.25.2
 
