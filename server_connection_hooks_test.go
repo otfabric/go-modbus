@@ -42,9 +42,9 @@ func holdingOne() *fnHandler {
 	return &fnHandler{holding: func(*HoldingRegistersRequest) ([]uint16, error) { return []uint16{0x0102}, nil }}
 }
 
-// AllowClient refuses a connection as soon as it is accepted: it is closed
-// without an answer, reported as RejectNotAllowed with its address, and takes
-// no MaxClients slot; a connection it allows is served.
+// AllowClient refuses a connection before anything is read from it: it is
+// closed without an answer, reported as RejectNotAllowed with its address,
+// and gives its MaxClients slot back; a connection it allows is served.
 func TestServerAllowClient_RefusesBeforeReading(t *testing.T) {
 	m := &lifecycleMetrics{}
 	var refuse atomic.Bool
@@ -302,8 +302,9 @@ func TestServerConnectionLifecycle_CallbacksPanic(t *testing.T) {
 }
 
 // A Stop called from AllowClient stops the server and returns, whatever
-// AllowClient answers: the connection is closed unanswered, the accept loop
-// ends, and no callback runs after the Shutdown (no rejection, no log entry).
+// AllowClient answers: the connection is closed unanswered, the server
+// accepts no more, and no callback runs after the Shutdown (no rejection, no
+// log entry).
 func TestServerAllowClient_StopFromAllowClient(t *testing.T) {
 	for _, allow := range []bool{true, false} {
 		t.Run(fmt.Sprintf("allow=%v", allow), func(t *testing.T) {
@@ -360,8 +361,7 @@ func TestServerAllowClient_StopFromAllowClient(t *testing.T) {
 }
 
 // A Stop called from OnConnectionRejected for a connection AllowClient refused
-// returns, and the accept loop ends there: nothing is accepted or logged after
-// it.
+// returns: nothing is accepted or logged after it.
 func TestServerAllowClient_StopFromRejected(t *testing.T) {
 	stopped := make(chan error, 1)
 	m := &lifecycleMetrics{}

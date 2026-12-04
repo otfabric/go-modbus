@@ -2,6 +2,26 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.27.0: `AllowClient` runs on the connection's goroutine, after the connection is counted
+
+What changed: `ServerConfig.AllowClient` is asked on the goroutine of the connection, before anything is read from it, after the connection took its `MaxClients` slot and its `MaxClientsPerHost` count. A connection it refuses holds the slot until it returns. When the slots are all taken, a new connection is refused (`RejectMaxClients`, `RejectPerHostLimit`) without asking `AllowClient`. Calls for different connections can run at the same time. A connection closed while `AllowClient` is asked (the server stopped, replaced on `tcp+tls`) is not reported `RejectNotAllowed`, whatever it answers.
+
+What to do:
+
+- An `AllowClient` that keeps state (a counter, a cache): make it safe for concurrent calls.
+- `MaxClients` sized to the expected clients only: leave room for the connections `AllowClient` is still deciding on, in particular when it consults something remote. One that blocks now holds a slot each, not the accept loop.
+- Counting refusals by reason: a connection from a denied address that arrives while every slot is taken is now reported `RejectMaxClients`, not `RejectNotAllowed`.
+
+## v1.27.0: refusals and failed accepts are reported off the accept loop
+
+What changed: `ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a connection the accept loop refused (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`), and `AcceptErrorMetrics.OnAcceptError`, are called by the goroutine that writes the accept loop's log entries, after the log entry of the same event and in order, not on the accept loop. While the application is slow, at most 64 such events wait; the rest are neither logged nor reported, and their number is logged at warning level afterwards. After a `Shutdown` that returned because its context ended, the events still waiting are not delivered.
+
+What to do:
+
+- Code or tests that read a refusal's report right after the connection was refused: wait for it (it arrives before `Stop` returns).
+- Counters of refusals that must be exact under a flood: the count of dropped events is in the log line "N events of the accept loop (refused connections, failed accepts) were neither logged nor reported"; alerting that matched the v1.26.0 line ("log entries of the accept loop were dropped") must match this one.
+- A `Stop` or `Shutdown` called from one of these callbacks no longer runs on the accept loop: it waits for the accept loop to end and does not wait for itself, as before.
+
 ## v1.26.0: the accept loop's log entries are written off the accept loop
 
 What changed: a server writes the log entries of its accept loop (a refused or replaced connection, a failed `Accept`) on a goroutine of its own, after the connection was refused. While the `Logger` is busy, at most 64 such entries wait; the rest are dropped, and their number is logged at warning level afterwards.

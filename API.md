@@ -1238,28 +1238,32 @@ type ServerConfig struct {
     // still handshaking (preferring a host with more of them); a connection
     // that completed its handshake is never closed to make room. The
     // replaced connection is closed and its handshake's context
-    // (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
-    // signer of TLSServerCert still runs for it, it stays counted, apart
-    // from the slots: at most MaxClients such connections at once, beyond
+    // (tls.ClientHelloInfo.Context) cancelled; while a TLS callback, the
+    // signer of TLSServerCert or AllowClient (since v1.27.0) still runs for
+    // it, it stays counted, apart from the slots: at most MaxClients such connections at once, beyond
     // which a new connection is refused (RejectMaxClients) instead of
     // replacing one (since v1.26.0).
     MaxClients uint
 
     // AllowClient, when set, is asked about every tcp and tcp+tls connection
-    // as soon as it is accepted, with the client's address. false closes it
-    // before anything is read from it (reported as RejectNotAllowed) and it
-    // takes no MaxClients slot. It runs on the accept loop: every new
-    // connection waits for it, so return quickly. It can only refuse, and
-    // grants admission to the handshake and ConnectionAuthorizer, not to any
-    // request. A panic or runtime.Goexit refuses the connection and the
-    // server goes on accepting; a connection it allows after the server
-    // stopped is not served. A function serves as one through
-    // ClientFilterFunc.
+    // the server admits, with the client's address. false closes it before
+    // anything is read from it (reported as RejectNotAllowed). Since
+    // v1.27.0 it runs on the connection's own goroutine, after the
+    // connection took its MaxClients slot and MaxClientsPerHost count, which
+    // it holds until AllowClient returns: one that blocks holds that slot
+    // only, the others are admitted and served, and on tcp+tls a newer
+    // connection may replace it as one still handshaking. A connection
+    // refused for a limit is not asked. It can only refuse, and grants
+    // admission to the handshake and ConnectionAuthorizer, not to any
+    // request. A panic or runtime.Goexit refuses the connection; a
+    // connection closed while it is asked (the server stopped, replaced on
+    // tcp+tls) is not served or reported again, whatever it answers. A
+    // function serves as one through ClientFilterFunc.
     AllowClient ClientFilter
 
     // MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
     // served at once from one remote IP address (port ignored), connections
-    // still in their TLS handshake included. A connection beyond it is closed
+    // still in their TLS handshake or asked about by AllowClient included. A connection beyond it is closed
     // as soon as accepted (RejectPerHostLimit); it takes no MaxClients slot
     // and evicts nothing. Default: 0, no limit. Clients behind one NAT or
     // proxy share a host. Since v1.21.0.
@@ -1409,8 +1413,9 @@ running. Nothing else waits for them: after a `Shutdown` that returned
 stops the server as from any other goroutine (stops accepting, cancels every
 connection's context, closes the listener and the client sockets), then waits for
 every goroutine of the server except the ones of the connection it was called on
-(the accept loop's own, for a `ConnectionMetrics` method; for a log entry of
-the accept loop, the goroutine that writes such entries, since v1.26.0). Up to v1.15.3 a `Stop` called there never returned.
+(for a log entry of the accept loop, since v1.26.0, and for the report of a
+refusal of the accept loop or a failed `Accept`, since v1.27.0: the goroutine
+that delivers those events). Up to v1.15.3 a `Stop` called there never returned.
 
 | Called from a callback | Outcome |
 |---|---|
@@ -2293,12 +2298,15 @@ method that logs, on a server from the server's own goroutines (per connection
 the goroutine that serves it and the one that reads its requests). Since
 v1.26.0 the entries of the accept loop (a refused or replaced connection, a
 failed `Accept`) are written by a goroutine of the server instead, in order, so
-that admitting connections never waits for the Logger: while it is busy at most
-64 of them wait, the others are dropped, and their number is logged at warning
-level once it takes entries again. `Stop` and `Shutdown` wait for that goroutine
-as for the server's others, so the entries handed over before them are written
-first; called from the Logger on it, they do not wait for it, and the entries
-still waiting are not written. Up to v1.25.0 the accept loop called the Logger
+that admitting connections never waits for the Logger. Since v1.27.0 the same
+goroutine delivers the metrics reports of these events, each after its log
+entry: while the application is busy at most 64 events wait, the others are
+dropped, and their number is logged at warning level once it takes events
+again. `Stop` and `Shutdown` wait for that goroutine as for the server's
+others, so the events handed over before them are delivered first; called
+from a callback on it, they do not wait for it, and the events still waiting
+are not delivered, nor are they after a `Shutdown` that returned because its
+context ended. Up to v1.25.0 the accept loop called the Logger
 itself, and a call that waited held every new connection. A method that does not return normally is stopped there: its entry is
 lost, the library goes on, and the failure is written once, at error level with
 the stack, through the same Logger's `Errorf` (on the formatted path, whatever
@@ -2412,11 +2420,11 @@ on a buffered channel).
 | Interface | Runs on | A method that does not return normally |
 |---|---|---|
 | `ClientMetrics`, `AttemptMetrics` | the goroutine that called the client method | is stopped there and logged at error level with its stack, through `Config.Logger`. The request goes on as if the method had returned; its result is unchanged. Up to v1.15.3 it unwound into the caller |
-| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; the accept loop for `ConnectionMetrics` | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
+| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; for `ConnectionMetrics`, a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) is reported by the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
 | `TLSHandshakeMetrics`, `ProtocolViolationMetrics` (server) | the connection's goroutine | is stopped there and logged; the server goes on as if it had returned |
-| `AcceptErrorMetrics` | the accept loop | is stopped there and logged; the server goes on as if it had returned |
+| `AcceptErrorMetrics` | the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `TLSHandshakeMetrics` (client), `ResponseAnomalyMetrics` | the goroutine that dials, or that runs the request | is stopped there and logged through `Config.Logger`; the dial or the request goes on unchanged |
-| `ServerConnectionMetrics` | the accept loop (rejected) or the connection's goroutine | is stopped there and logged; the server goes on as if it had returned |
+| `ServerConnectionMetrics` | the connection's goroutine; for a refusal of the accept loop, the goroutine that delivers its events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `AuthorizationDecisionMetrics` | the connection's goroutine | is stopped there and logged; the request is served or refused as decided |
 | `ClientConnectionMetrics` | the goroutine of the `Open`, request or `Close` that caused the event; for a close that outlasted its `Close` (§ 2.2), the library's goroutine that ran it | is stopped there and logged through `Config.Logger`; the client goes on unchanged |
 
@@ -2518,7 +2526,7 @@ type RejectReason uint8
 const (
     RejectMaxClients          RejectReason = iota + 1 // closed as soon as accepted: every MaxClients slot taken, none replaceable
     RejectTLSHandshakeEvicted                         // tcp+tls: handshake not completed, closed to make room
-    RejectNotAllowed                                  // closed as soon as accepted: ServerConfig.AllowClient refused it
+    RejectNotAllowed                                  // closed before anything was read: ServerConfig.AllowClient refused it
     RejectPerHostLimit                                // closed as soon as accepted: its host had MaxClientsPerHost connections (v1.21.0)
     RejectNotAuthorized                               // tcp+tls: handshake completed, ServerConfig.ConnectionAuthorizer refused it (v1.23.0)
 )
@@ -2535,9 +2543,13 @@ connection `ServerConfig.ConnectionAuthorizer` refused after its handshake.
 `addr` is its remote `host:port`. Connections
 accepted while the server is stopping, and connections closed for any other
 reason, are not reported. The method runs after the connection was closed,
-with no lock held: on the accept loop, which it delays, except for
-`RejectNotAuthorized`, reported on the connection's goroutine. It must not
-block. `RejectReason` has a `String` method (`"max clients"`, `"tls handshake
+with no lock held. `RejectNotAllowed` and `RejectNotAuthorized` are reported on
+the connection's goroutine. Since v1.27.0 the refusals of the accept loop
+(`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) are
+reported in order by the goroutine that delivers the accept loop's events
+(see `Logger`), which the accept loop does not wait for: at most 64 wait while
+the method is slow, the others are dropped and counted. Up to v1.26.0 they ran
+on the accept loop and delayed it. It should return quickly. `RejectReason` has a `String` method (`"max clients"`, `"tls handshake
 evicted"`, `"not allowed"`, `"per-host limit"`, `"not authorized"`).
 
 ### `ConnectionLifecycleMetrics` (optional, server)
@@ -2754,8 +2766,10 @@ type AcceptErrorMetrics interface {
 ```
 
 Called for every failed `Accept` while the server is not stopping (no file
-descriptors left, for example), with the wait before the next attempt. It runs
-on the accept loop and delays it.
+descriptors left, for example), with the wait before the next attempt. Since
+v1.27.0 it is called by the goroutine that delivers the accept loop's events
+(see `Logger`), which the accept loop does not wait for; up to v1.26.0 it ran
+on the accept loop and delayed it.
 
 ### `ProtocolViolationMetrics` (optional, server)
 

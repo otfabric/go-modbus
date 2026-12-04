@@ -13,7 +13,8 @@ import (
 )
 
 // The log entries of the accept loop reach the Logger from a goroutine of
-// their own: rows C1 (a Logger that blocks) and C5 (more entries than the
+// their own (with the metrics reports of the same events, which
+// server_admission_test.go covers): rows C1 (a Logger that blocks) and C5 (more entries than the
 // lane holds) of the concurrency matrix of otfabric/engineering. The server
 // runs on in-memory connections inside a testing/synctest bubble (see
 // server_shutdown_close_test.go), which fails the test if a goroutine is left
@@ -146,7 +147,7 @@ func TestServerAcceptLog_EntriesBoundedAndCounted(t *testing.T) {
 				t.Fatalf("line %d = %q, want a refusal", i, line)
 			}
 		}
-		want := fmt.Sprintf("%d log entries of the accept loop were dropped", dropped)
+		want := fmt.Sprintf("%d events of the accept loop (refused connections, failed accepts) were neither logged nor reported", dropped)
 		if last := lines[len(lines)-1]; !strings.Contains(last, want) {
 			t.Errorf("last line = %q, want %q", last, want)
 		}

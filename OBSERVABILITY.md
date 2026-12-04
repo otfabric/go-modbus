@@ -103,12 +103,19 @@ connection the server closes to keep within `ServerConfig.MaxClients`: one it
 accepted when every slot was taken (`RejectMaxClients`), and on `tcp+tls` one
 whose TLS handshake had not completed, closed to make room for a newer one
 (`RejectTLSHandshakeEvicted`). It is also called for a connection
-`ServerConfig.AllowClient` refused (`RejectNotAllowed`): that one is closed as
-soon as it is accepted, before anything is read from it, and takes no
-`MaxClients` slot. `addr` is the remote `host:port`. A connection accepted while
-the server is stopping is closed without being reported. The method runs on the
-accept loop, after the connection is closed, and delays the next `Accept` while
-it runs. These connections are also logged at warning level, as before.
+`ServerConfig.AllowClient` refused (`RejectNotAllowed`): that one is closed
+before anything is read from it, and holds its `MaxClients` slot only while
+`AllowClient` runs (since v1.27.0; before, it took none). `addr` is the remote
+`host:port`. A connection accepted while the server is stopping is closed
+without being reported. The method runs after the connection is closed:
+`RejectNotAllowed` on the connection's goroutine; the refusals of the accept
+loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`), in
+order, on the goroutine that delivers the accept loop's events, after their
+log entry. The accept loop does not wait for it: while it is slow at most 64
+events wait, the others are dropped, and their number is logged at warning
+level (since v1.27.0; up to v1.26.0 it ran on the accept loop and delayed the
+next `Accept`). These connections are also logged at warning level, as
+before.
 
 `ConnectionLifecycleMetrics.OnConnectionOpened(addr, role)` is called when the
 server starts serving a `tcp` or `tcp+tls` connection (on `tcp+tls`, once its
@@ -309,7 +316,7 @@ locks when it logs.
 | `Is` or `Unwrap` of the authorizer's error | `the error of the authorizer for FC 0x.. from <client> did not return normally` | the request is refused with Server Device Failure |
 | `TLSHandshakeMetrics.OnTLSHandshake` (server) | `TLSHandshakeMetrics.OnTLSHandshake for <addr> did not return normally` | the server goes on as if it had returned |
 | `ProtocolViolationMetrics.OnProtocolViolation` | `ProtocolViolationMetrics.OnProtocolViolation for <addr> did not return normally` | the server goes on as if it had returned |
-| `AcceptErrorMetrics.OnAcceptError` | `AcceptErrorMetrics.OnAcceptError did not return normally` | the accept loop goes on as if it had returned |
+| `AcceptErrorMetrics.OnAcceptError` | `AcceptErrorMetrics.OnAcceptError did not return normally` | the server goes on as if it had returned; the accept loop never waited for it (since v1.27.0) |
 | private key of `TLSServerCert` (a `crypto.Signer`) | `TLS handshake with <client> did not return normally` | the handshake fails and the connection is closed |
 | `ServerConnectionMetrics.OnServerConnection` | `ServerConnectionMetrics.OnServerConnection (<kind>) for <addr> did not return normally` | the server goes on as if it had returned |
 | `ClientMetrics`, `AttemptMetrics`, `TLSHandshakeMetrics`, `ResponseAnomalyMetrics`, `ClientConnectionMetrics` method | `ClientMetrics.OnResponse did not return normally: …` | the request goes on as if it had returned; its result is unchanged |
@@ -337,7 +344,8 @@ closes the connection and reports what ended, with `ErrCallbackExited`:
 | `RequestHandler` method, `ServerMetrics` method, `ServerPDUTap`, a connection's `Logger` entry | the request is not answered; `OnError` with `ErrCallbackExited` if its outcome was not reported yet; the connection is closed with `CloseCallbackExited` |
 | `ServerConfig.Authorizer` | the request is refused and not answered; `OnAuthorizationDecision` with `Failed` and `ErrCallbackExited`; the connection is closed with `CloseCallbackExited` |
 | `ServerConfig.ConnectionAuthorizer` | the connection is refused: `RejectNotAuthorized`, `ServerConnectionEvent.Err` wrapping `ErrCallbackExited` |
-| `ServerConfig.AllowClient`, an accept-loop callback | the connection being decided is closed (`RejectNotAllowed` for `AllowClient`), and a new goroutine goes on accepting |
+| `ServerConfig.AllowClient` | the connection is closed and reported as `RejectNotAllowed`; its slot is given back (since v1.27.0 it runs on the connection's goroutine; before, a new goroutine took over the accept loop) |
+| `ConnectionMetrics`, `ServerConnectionMetrics` or `AcceptErrorMetrics` method, or a `Logger` entry, for an event of the accept loop | that event's remaining report is lost; a new goroutine delivers the events still waiting |
 | `ConnectionLifecycleMetrics.OnConnectionOpened` | the connection is closed and reported closed (`CloseCallbackExited`) |
 
 Up to v1.23.1 such a connection kept its socket and its `MaxClients` slot until

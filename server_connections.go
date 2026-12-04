@@ -81,7 +81,8 @@ func DecisionEnded(ctx context.Context) error {
 }
 
 // serverConn is the entry of one connection in Server.conns, from the moment
-// the accept loop counts it in tcpClients until its goroutine ends. Its fields
+// the accept loop counts it in tcpClients (before ServerConfig.AllowClient is
+// asked about it) until its goroutine ends. Its fields
 // other than closed are guarded by Server.lock.
 type serverConn struct {
 	// conn is the connection's socket in tcpClients: the TLS one once the

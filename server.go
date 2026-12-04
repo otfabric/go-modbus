@@ -28,7 +28,8 @@ var modbusRoleOID asn1.ObjectIdentifier = asn1.ObjectIdentifier{
 const defaultTLSHandshakeTimeout = 10 * time.Second
 
 // ClientFilter decides whether the server serves a client, by its remote
-// address, as soon as the connection is accepted (ServerConfig.AllowClient).
+// address, before anything is read from the connection, on the connection's
+// goroutine (ServerConfig.AllowClient).
 type ClientFilter interface {
 	AllowClient(remote net.Addr) bool
 }
@@ -56,28 +57,36 @@ type ServerConfig struct {
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
 	// connection replaced is closed and the context of its handshake
-	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
-	// signer of TLSServerCert still runs for it, it stays counted, apart from
+	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback, the
+	// signer of TLSServerCert or AllowClient still runs for it, it stays
+	// counted, apart from
 	// the slots: at most MaxClients such connections at once, beyond which a
 	// new connection is refused (RejectMaxClients) instead of replacing one.
 	MaxClients uint
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
-	// as soon as it is accepted, with the client's address: false closes it
-	// before anything is read from it, and ConnectionMetrics reports it as
-	// RejectNotAllowed. A refused connection takes no MaxClients slot. It runs
-	// on the goroutine that accepts connections: every new connection waits
-	// for it, so it should return quickly. It is supplemental (it can only
-	// refuse) and grants admission to what follows, the TLS handshake and
+	// the server admits, with the client's address: false closes it before
+	// anything is read from it, and ConnectionMetrics reports it as
+	// RejectNotAllowed. It runs on the connection's own goroutine, never on
+	// the goroutine that accepts connections, after the connection took its
+	// MaxClients slot and its MaxClientsPerHost count: a connection refused
+	// for a limit is not asked, and one AllowClient refuses holds its slot
+	// until AllowClient returns. While AllowClient blocks, the other
+	// connections are admitted and served; when the slots are all held by
+	// such connections, a new one is refused (RejectMaxClients), and on
+	// tcp+tls it may replace the oldest one AllowClient is still asked about,
+	// as one still handshaking. It is supplemental (it can only refuse) and
+	// grants admission to what follows, the TLS handshake and
 	// ServerConfig.ConnectionAuthorizer on tcp+tls, not to any request. One
-	// that panics or calls runtime.Goexit refuses the connection, and the
-	// server goes on accepting; a connection it allows after the server
-	// stopped is closed without being served. A function serves as one
-	// through ClientFilterFunc.
+	// that panics or calls runtime.Goexit refuses the connection. A
+	// connection closed while it is asked (the server stopped, replaced on
+	// tcp+tls) is closed without being served or reported again, whatever it
+	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
 	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
 	// the server serves at once from one remote host (the IP address of the
-	// client, without its port), connections still in their TLS handshake
-	// included. A connection beyond it is closed as soon as it is accepted,
+	// client, without its port), connections still in their TLS handshake or
+	// still asked about by AllowClient included. A connection beyond it is
+	// closed as soon as it is accepted,
 	// before anything is read from it: it takes no MaxClients slot, does not
 	// replace a connection still handshaking, and ConnectionMetrics reports
 	// it as RejectPerHostLimit. Zero (the default) sets no limit. Clients
@@ -293,9 +302,10 @@ var ErrNoResponse = errors.New("modbus: no response")
 // accepting, cancels the context of every connection and closes the
 // listener and the client sockets. Then it waits for the server's goroutines,
 // the handlers running for other connections included, except the ones of the
-// connection it was called on (or the accept loop, for ServerConfig.AllowClient,
-// a ConnectionMetrics or AcceptErrorMetrics method or a log entry of the
-// accept loop). Stop returns once they have
+// connection it was called on (or the goroutine that reports the events of
+// the accept loop, for a ConnectionMetrics, ServerConnectionMetrics or
+// AcceptErrorMetrics method or a log entry of a refusal or a failed Accept).
+// Stop returns once they have
 // ended. Shutdown also returns when its context ends, and at once when that
 // context is already done: Shutdown with the handler's own context, which the
 // shutdown cancels, returns context.Canceled without waiting.
@@ -474,8 +484,9 @@ type Server struct {
 	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
 	evictedHandshakes uint
 
-	// acceptLogDropped counts the log entries of the accept loop dropped
-	// while the Logger was busy (see acceptLog).
+	// acceptLogDropped counts the events of the accept loop (refused
+	// connections, failed accepts) dropped while the application was busy
+	// or after the run stopped (see acceptLog).
 	acceptLogDropped atomic.Uint64
 
 	// abandonedCloses counts the closes of client connections that a
@@ -494,19 +505,24 @@ type serverRun struct {
 	// cancel cancels ctx with ErrServerStopped as its cause (Shutdown).
 	cancel   context.CancelCauseFunc
 	listener net.Listener
-	// wg counts the accept loop and the client goroutines of this cycle.
+	// wg counts the accept loop, the client goroutines and the goroutine
+	// that delivers the events of the accept loop (log) of this cycle.
 	wg *sync.WaitGroup
 	// goroutines maps the id of every goroutine of this cycle that runs the
-	// application's code (the accept loop, each connection's goroutine and
-	// its reader) to the share of wg it belongs to. Shutdown looks its caller
+	// application's code (each connection's goroutine and its reader, the
+	// goroutine of log) to the share of wg it belongs to. The accept loop
+	// runs none. Shutdown looks its caller
 	// up here, so that it does not wait for itself. Guarded by Server.lock.
 	goroutines map[uint64]*runShare
-	// log takes the log entries of the accept loop to the Logger.
+	// log takes the events of the accept loop to the application.
 	log acceptLog
+	// abandoned is set when a Shutdown of this cycle returned because its
+	// context ended: what is still queued for the application is dropped.
+	abandoned atomic.Bool
 }
 
-// runShare is one count of serverRun.wg: the accept loop, or one connection
-// (its goroutine and the goroutine that reads its requests).
+// runShare is one count of serverRun.wg: one connection (its goroutine and
+// the goroutine that reads its requests), or the goroutine of serverRun.log.
 type runShare struct {
 	wg   *sync.WaitGroup
 	once sync.Once
@@ -676,9 +692,10 @@ func (ms *Server) Start() (err error) {
 			return
 		}
 		ms.tcpListener = run.listener
-		// The accept loop is part of what Stop and Shutdown wait for.
+		// The accept loop is part of what Stop and Shutdown wait for. It
+		// runs no application code.
 		run.wg.Add(1)
-		go ms.acceptTCPClients(run, nil)
+		go ms.acceptTCPClients(run)
 
 	default:
 		run.cancel(ErrServerStopped)
@@ -721,7 +738,8 @@ func (ms *Server) Start() (err error) {
 // ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer, the Logger. It
 // then waits for every goroutine of the server except the ones of the
-// connection, or of the accept loop, that it was called on (see
+// connection, or the goroutine that reports the events of the accept loop,
+// that it was called on (see
 // RequestHandler, "Stopping the server from a handler"). When ctx is already
 // done once the listener and the client sockets are closed, as the context a
 // handler received is (the shutdown cancels it), such a call returns ctx.Err()
@@ -751,6 +769,7 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 		// do not wait for it.
 		own.release()
 		if err := ctx.Err(); err != nil {
+			run.abandoned.Store(true)
 			ms.abandonCloses(closing)
 			return err
 		}
@@ -765,6 +784,7 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	select {
 	case <-closing.done:
 	case <-ctx.Done():
+		run.abandoned.Store(true)
 		ms.abandonCloses(closing)
 		return ctx.Err()
 	}
@@ -772,6 +792,7 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	case <-done:
 		return listenErr
 	case <-ctx.Done():
+		run.abandoned.Store(true)
 		ms.abandonCloses(closing)
 		return ctx.Err()
 	}
@@ -870,7 +891,8 @@ func (ms *Server) Addr() net.Addr {
 // ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer or the Logger,
 // Stop returns once every other goroutine of the server has ended; it does
-// not wait for the connection, or the accept loop, it was called on (see
+// not wait for the connection, or the goroutine that reports the events of
+// the accept loop, it was called on (see
 // RequestHandler).
 func (ms *Server) Stop() error {
 	return ms.Shutdown(context.Background())

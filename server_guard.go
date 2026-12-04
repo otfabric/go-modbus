@@ -15,7 +15,8 @@ import (
 )
 
 // The server calls application code in these places, each through call, on
-// the goroutine of the accept loop or of a connection:
+// the goroutine of a connection or the goroutine that reports the events of
+// the accept loop (acceptLog), never on the accept loop itself:
 //
 //   - the RequestHandler methods (safeDispatch), and the methods of the error a
 //     handler returns, which choose the answer (answerFor);

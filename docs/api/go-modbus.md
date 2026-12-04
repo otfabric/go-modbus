@@ -233,7 +233,7 @@ type AcceptErrorMetrics interface {
 }
 ```
 
-AcceptErrorMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told of every Accept of the listener that failed while the server was not stopping (no file descriptors left, for example), with the error and the wait before the next attempt (see OBSERVABILITY.md, "Accept errors"). It runs on the accept loop, which it delays: it must not block. One that does not return normally is logged, and the server goes on as if it had returned; it may call Stop or Shutdown.
+AcceptErrorMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told of every Accept of the listener that failed while the server was not stopping (no file descriptors left, for example), with the error and the wait before the next attempt (see OBSERVABILITY.md, "Accept errors"). It is called in order by the goroutine of the server that reports the events of its accept loop, never by the accept loop, which does not wait for it: while it is slow at most 64 such events wait and the others are dropped and counted (see Logger). It should return quickly. One that does not return normally is logged, and the server goes on as if it had returned; it may call Stop or Shutdown.
 
 ### type AttemptMetrics
 
@@ -992,7 +992,7 @@ type ClientFilter interface {
 }
 ```
 
-ClientFilter decides whether the server serves a client, by its remote address, as soon as the connection is accepted (ServerConfig.AllowClient).
+ClientFilter decides whether the server serves a client, by its remote address, before anything is read from the connection, on the connection's goroutine (ServerConfig.AllowClient).
 
 ### type ClientFilterFunc
 
@@ -1495,11 +1495,11 @@ ConnectionMetrics is an optional extension of ServerMetrics. If the value assign
   - a connection it accepted when every slot was taken, which it closes at once (RejectMaxClients);
   - on tcp+tls, a connection whose TLS handshake had not completed, which it closed to make room for a newer one (RejectTLSHandshakeEvicted).
 
-It is also called for a connection ServerConfig.AllowClient refused (RejectNotAllowed) and for one beyond ServerConfig.MaxClientsPerHost (RejectPerHostLimit), both closed as soon as they were accepted, and for a tcp+tls connection ServerConfig.ConnectionAuthorizer refused after its handshake (RejectNotAuthorized).
+It is also called for a connection ServerConfig.AllowClient refused (RejectNotAllowed), closed before anything was read from it, for one beyond ServerConfig.MaxClientsPerHost (RejectPerHostLimit), closed as soon as it was accepted, and for a tcp+tls connection ServerConfig.ConnectionAuthorizer refused after its handshake (RejectNotAuthorized).
 
 Connections accepted while the server is stopping, and connections that close for any other reason, are not reported.
 
-addr is the remote address of the connection (host:port). The method is called after the connection was closed, with no lock held: on the server's accept loop, which it delays, except for RejectNotAuthorized, which is reported on the connection's goroutine. It must be non-blocking. Like the ServerMetrics methods, a method that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
+addr is the remote address of the connection (host:port). The method is called after the connection was closed, with no lock held. RejectNotAllowed and RejectNotAuthorized are reported on the connection's goroutine. The refusals of the accept loop (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted) are reported in order by a goroutine of the server, never by the accept loop, which does not wait for them: while the method is slow at most 64 such events wait and the others are dropped and counted (see Logger), and after a Shutdown that returned because its context ended the events still waiting are dropped. It should return quickly. Like the ServerMetrics methods, a method that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
 ### type ConnectionOrigin
 
@@ -2039,7 +2039,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by Config and ServerConfig. Implement this interface to integrate any structured or levelled logging library (e.g. zap, zerolog, slog, logrus).
 
-The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (two per connection). The entries of a server's accept loop (refused connections, failed accepts) are written by a goroutine of the server instead, in order, so that admitting connections never waits for the Logger: while it is busy at most 64 of them wait and the others are dropped, and their number is logged once it takes entries again. Stop and Shutdown wait for that goroutine as for the server's others. A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
+The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (two per connection). The entries of a server's accept loop (refused connections, failed accepts) are written by a goroutine of the server instead, in order and each before the metrics report of the same event, so that admitting connections never waits for the application: while it is busy at most 64 of these events wait and the others are dropped, and their number is logged once it takes them again. Stop and Shutdown wait for that goroutine as for the server's others; after a Shutdown that returned because its context ended, the events still waiting are dropped. A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
 
 #### func NewSlogLogger
 
@@ -2414,8 +2414,8 @@ const (
 	// not completed, closed to make room for a newer connection (see
 	// ServerConfig.MaxClients).
 	RejectTLSHandshakeEvicted
-	// RejectNotAllowed is a tcp or tcp+tls connection the server closed as soon
-	// as it was accepted, because ServerConfig.AllowClient refused it.
+	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
+	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
 	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
 	// soon as it was accepted, because its host already had
@@ -2588,7 +2588,7 @@ An error returned by a handler method is sent to the client as the matching Modb
 
 Ownership. The slices in a request (Args, WriteValues, Data, Requests, Records) are the handler's: the server made them for this call and does not use them again. A slice, or a response struct, that a handler returns is read by the server after the handler has returned, while it encodes the response, and not kept after that: return a copy of shared state, not a view of it (h.regs\[a:b]) that another call may be writing to. This holds for the optional handler interfaces as well.
 
-Stopping the server from a handler. A handler method may call Stop or Shutdown, and so may a method of ServerConfig.Metrics (ServerMetrics and its optional extensions: ConnectionMetrics, ConnectionLifecycleMetrics, ConnectionCloseMetrics, TLSHandshakeMetrics, AcceptErrorMetrics, ProtocolViolationMetrics, ServerConnectionMetrics, AuthorizationDecisionMetrics), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer and the Logger. The call stops the server as a call from any other goroutine does: it stops accepting, cancels the context of every connection and closes the listener and the client sockets. Then it waits for the server's goroutines, the handlers running for other connections included, except the ones of the connection it was called on (or the accept loop, for ServerConfig.AllowClient, a ConnectionMetrics or AcceptErrorMetrics method or a log entry of the accept loop). Stop returns once they have ended. Shutdown also returns when its context ends, and at once when that context is already done: Shutdown with the handler's own context, which the shutdown cancels, returns context.Canceled without waiting.
+Stopping the server from a handler. A handler method may call Stop or Shutdown, and so may a method of ServerConfig.Metrics (ServerMetrics and its optional extensions: ConnectionMetrics, ConnectionLifecycleMetrics, ConnectionCloseMetrics, TLSHandshakeMetrics, AcceptErrorMetrics, ProtocolViolationMetrics, ServerConnectionMetrics, AuthorizationDecisionMetrics), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer and the Logger. The call stops the server as a call from any other goroutine does: it stops accepting, cancels the context of every connection and closes the listener and the client sockets. Then it waits for the server's goroutines, the handlers running for other connections included, except the ones of the connection it was called on (or the goroutine that reports the events of the accept loop, for a ConnectionMetrics, ServerConnectionMetrics or AcceptErrorMetrics method or a log entry of a refusal or a failed Accept). Stop returns once they have ended. Shutdown also returns when its context ends, and at once when that context is already done: Shutdown with the handler's own context, which the shutdown cancels, returns context.Canceled without waiting.
 
 When the call returns, the listener and the client sockets are closed and every other goroutine of the server has ended. The caller's connection is still served on the caller's goroutine until the request in progress is complete: that request is not answered (its connection is closed), its handler is still called, with its context cancelled, when the call came from OnRequest or OnAuthorizationDecision (but not when ServerConfig. Authorizer is still to decide: a decision made after the stop refuses), and its outcome is reported to ServerMetrics as usual. Then no further request of the connection is dispatched and its goroutines end; they may still write log entries. A Stop on any other goroutine (go srv.Stop() from a handler, say) waits for them too, and so for the handler that started it to return.
 
@@ -2826,8 +2826,9 @@ type Server struct {
 	// their handshake may still be running the application's code. Guarded
 	// by lock; it outlives a Start..Stop cycle, as tcpClients does.
 
-	// acceptLogDropped counts the log entries of the accept loop dropped
-	// while the Logger was busy (see acceptLog).
+	// acceptLogDropped counts the events of the accept loop (refused
+	// connections, failed accepts) dropped while the application was busy
+	// or after the run stopped (see acceptLog).
 
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
@@ -2887,7 +2888,7 @@ The client sockets are closed without the server's lock and concurrently: the cl
 
 Only the first Shutdown or Stop of a Start..Stop cycle waits. A call made while that one is still waiting, or after it returned because its context ended, finds the server stopped and returns nil at once, although handler goroutines of the cycle may still be running; nothing else waits for them.
 
-Shutdown may be called from the application's code that the server runs: a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer, the Logger. It then waits for every goroutine of the server except the ones of the connection, or of the accept loop, that it was called on (see RequestHandler, "Stopping the server from a handler"). When ctx is already done once the listener and the client sockets are closed, as the context a handler received is (the shutdown cancels it), such a call returns ctx.Err() without waiting.
+Shutdown may be called from the application's code that the server runs: a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer, the Logger. It then waits for every goroutine of the server except the ones of the connection, or the goroutine that reports the events of the accept loop, that it was called on (see RequestHandler, "Stopping the server from a handler"). When ctx is already done once the listener and the client sockets are closed, as the context a handler received is (the shutdown cancels it), such a call returns ctx.Err() without waiting.
 
 #### func (Server) Start
 
@@ -2905,7 +2906,7 @@ func (ms *Server) Stop() error
 
 Stop stops the server and blocks until all handler goroutines have exited. It is equivalent to Shutdown(context.Background()), and like Shutdown it waits only when it is the first such call of a Start..Stop cycle: a Stop after a Shutdown whose context ended, or while another Stop is waiting, returns nil at once.
 
-Called from a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer or the Logger, Stop returns once every other goroutine of the server has ended; it does not wait for the connection, or the accept loop, it was called on (see RequestHandler).
+Called from a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer or the Logger, Stop returns once every other goroutine of the server has ended; it does not wait for the connection, or the goroutine that reports the events of the accept loop, it was called on (see RequestHandler).
 
 ### type ServerConfig
 
@@ -2924,28 +2925,36 @@ type ServerConfig struct {
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
 	// connection replaced is closed and the context of its handshake
-	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
-	// signer of TLSServerCert still runs for it, it stays counted, apart from
+	// (tls.ClientHelloInfo.Context) cancelled; while a TLS callback, the
+	// signer of TLSServerCert or AllowClient still runs for it, it stays
+	// counted, apart from
 	// the slots: at most MaxClients such connections at once, beyond which a
 	// new connection is refused (RejectMaxClients) instead of replacing one.
 	MaxClients uint
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
-	// as soon as it is accepted, with the client's address: false closes it
-	// before anything is read from it, and ConnectionMetrics reports it as
-	// RejectNotAllowed. A refused connection takes no MaxClients slot. It runs
-	// on the goroutine that accepts connections: every new connection waits
-	// for it, so it should return quickly. It is supplemental (it can only
-	// refuse) and grants admission to what follows, the TLS handshake and
+	// the server admits, with the client's address: false closes it before
+	// anything is read from it, and ConnectionMetrics reports it as
+	// RejectNotAllowed. It runs on the connection's own goroutine, never on
+	// the goroutine that accepts connections, after the connection took its
+	// MaxClients slot and its MaxClientsPerHost count: a connection refused
+	// for a limit is not asked, and one AllowClient refuses holds its slot
+	// until AllowClient returns. While AllowClient blocks, the other
+	// connections are admitted and served; when the slots are all held by
+	// such connections, a new one is refused (RejectMaxClients), and on
+	// tcp+tls it may replace the oldest one AllowClient is still asked about,
+	// as one still handshaking. It is supplemental (it can only refuse) and
+	// grants admission to what follows, the TLS handshake and
 	// ServerConfig.ConnectionAuthorizer on tcp+tls, not to any request. One
-	// that panics or calls runtime.Goexit refuses the connection, and the
-	// server goes on accepting; a connection it allows after the server
-	// stopped is closed without being served. A function serves as one
-	// through ClientFilterFunc.
+	// that panics or calls runtime.Goexit refuses the connection. A
+	// connection closed while it is asked (the server stopped, replaced on
+	// tcp+tls) is closed without being served or reported again, whatever it
+	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
 	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
 	// the server serves at once from one remote host (the IP address of the
-	// client, without its port), connections still in their TLS handshake
-	// included. A connection beyond it is closed as soon as it is accepted,
+	// client, without its port), connections still in their TLS handshake or
+	// still asked about by AllowClient included. A connection beyond it is
+	// closed as soon as it is accepted,
 	// before anything is read from it: it takes no MaxClients slot, does not
 	// replace a connection still handshaking, and ConnectionMetrics reports
 	// it as RejectPerHostLimit. Zero (the default) sets no limit. Clients
@@ -3098,7 +3107,7 @@ ServerConnectionMetrics is an optional extension of ServerMetrics: the detailed 
 
 A tcp+tls connection whose TLS handshake fails is neither opened nor closed here; TLSHandshakeMetrics reports it, with the same ConnectionID. Nor is one that ServerConfig.ConnectionAuthorizer refused: it is reported as Rejected, after its handshake. A Shutdown or Stop called from a callback of a connection (this one included) ends that connection's callbacks: nothing more is reported for it.
 
-OnServerConnection runs on the accept loop (Rejected) or on the connection's goroutine, with no lock held, and must not block. One that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
+OnServerConnection runs on the connection's goroutine, with no lock held, except for a connection refused as soon as it was accepted (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted): that Rejected is delivered by the goroutine of the server that reports the refusals of its accept loop, in order, after OnConnectionRejected (see ConnectionMetrics). It should return quickly. One that does not return normally is logged at error level with the stack, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
 ### type ServerMetrics
 

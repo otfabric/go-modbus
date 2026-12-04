@@ -76,8 +76,9 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   `ConnectionAuthorizer` or `Authorizer`, and cannot stop one that ignores its
   context. A decision that allows after the server stopped or the connection
   was closed refuses (since v1.24.0), but a blocking one holds what it holds
-  until it returns: the accept loop for `AllowClient`, the connection's
-  `MaxClients` slot and per-host count for the others.
+  until it returns: the connection's `MaxClients` slot and per-host count
+  (for `AllowClient` since v1.27.0; up to v1.26.0 it held the accept loop,
+  and with it every new connection).
 - **TLS configuration within MBAPS.** `ConfigureTLS` (since v1.24.0) can add
   to the `tls.Config` but not remove client-certificate verification on the
   server, server verification on the client, or TLS 1.2 as the minimum, and
@@ -224,7 +225,8 @@ Either way, many hosts can still crowd out a client whose handshake is slow.
   `ServerConfig.AllowClient`, `ServerConfig.Authorizer`,
   `ServerConfig.ConnectionAuthorizer`, `ServerConfig.PDUTap` or the `Logger`
   do not wait for
-  the connection (or the accept loop) they were called on: when they return,
+  the connection (or the goroutine that delivers the accept loop's events)
+  they were called on: when they return,
   that connection's goroutines are still finishing the request in progress (its
   outcome hook included) and end afterwards
   ([API.md § 3.2](API.md#32-lifecycle)). Only the first `Stop` or `Shutdown`

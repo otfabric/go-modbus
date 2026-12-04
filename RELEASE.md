@@ -1,5 +1,38 @@
 # go-modbus Releases
 
+## v1.27.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.26.0
+
+Minor release for otfabric/engineering policy 1.8 (CONC-R01, CONC-R02), finding MB-1 of the go-modbus review (`audit/reviews/policy-1.8/go-modbus.md`). The server's accept loop runs no application code any more. Nothing changes on the wire, and no exported identifier is added, removed or changed; the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** MB-1 (GHSA-9552-vg26-g32x). v1.26.0 moved the accept loop's `Logger` calls off it; this release moves the rest: `ServerConfig.AllowClient`, `ConnectionMetrics.OnConnectionRejected`, `ServerConnectionMetrics` for a refused connection, `AcceptErrorMetrics.OnAcceptError`, and the error entry written when one of them does not return normally.
+- **Open:** MB-3, MB-4, MB-7. The repository's policy pin stays at 1.7: this release claims no policy 1.8 compliance.
+
+### Fixed
+
+- `ServerConfig.AllowClient` ran on the accept loop, before the connection was counted: one call that blocked held every new connection, and the established ones went on alone. It now runs on the connection's own goroutine, before anything is read from it, after the connection took its `MaxClients` slot and its `MaxClientsPerHost` count. A call that blocks holds that slot only: the other connections are admitted and served, and when every slot is held by such calls a new connection is refused at once (`RejectMaxClients`) without asking `AllowClient`. On `tcp+tls` a connection `AllowClient` is still asked about counts as one still handshaking: a newer connection may replace it (`RejectTLSHandshakeEvicted`), after which it stays counted until `AllowClient` returns, within the bound v1.26.0 set for replaced handshakes.
+- `ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a connection the accept loop refused (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`), and `AcceptErrorMetrics.OnAcceptError`, ran on the accept loop, once for every refused connection or failed `Accept`: one that blocked held every new connection. They are now delivered by the goroutine that writes the accept loop's log entries since v1.26.0, in order, each event's log entry first, then `OnConnectionRejected`, then `ServerConnectionMetrics`. The accept loop hands an event over without waiting. While the application is slow at most 64 events wait; the others are dropped and counted, and their number is logged at warning level after the events that were kept.
+- A `Shutdown` whose context ended while such a callback ran returned at its context, but the callback that ran on the accept loop then still delivered the rest of its event (`ServerConnectionMetrics` after `OnConnectionRejected`). Once a `Shutdown` has returned because its context ended, no event of the accept loop is delivered any more: the events still waiting are dropped and counted, and a callback that is still running finishes alone. A connection whose `AllowClient` was abandoned that way is closed without being served or reported once it returns, and its slot is counted until then, also by the server started again.
+- A connection accepted while the server was stopping was logged as refused for `MaxClients`, although it was not refused nor reported. It is no longer logged.
+
+### Breaking
+
+Behaviour changes in a minor, as a fix of an unbounded wait on a shared worker (otfabric/engineering `audit/policy-1.8-gap-assessment.md`, "Release treatment"). See [docs/upgrading.md](docs/upgrading.md).
+
+- `ServerConfig.AllowClient` runs on the connection's goroutine, after the connection took its `MaxClients` slot and `MaxClientsPerHost` count, not on the accept loop before. A connection `AllowClient` refuses holds a slot until it returns; up to v1.26.0 it took none. When every slot is taken, a new connection is refused with `RejectMaxClients` (or `RejectPerHostLimit`) without asking `AllowClient`; up to v1.26.0 `AllowClient` was asked first and a connection it refused was reported `RejectNotAllowed`. `AllowClient` calls for different connections may now run concurrently.
+- A connection that is closed while `AllowClient` is asked about it (the server stopped, replaced on `tcp+tls`) is not served and, whatever `AllowClient` answers, not reported `RejectNotAllowed`. A refusal by `AllowClient` is logged and reported on the connection's goroutine. An `AllowClient` that calls `runtime.Goexit` ends that goroutine, not the accept loop's.
+- `OnConnectionRejected` and `ServerConnectionMetrics` for the accept loop's refusals, and `OnAcceptError`, run after the next `Accept` may have begun, on the goroutine that delivers the accept loop's events, not on the accept loop. While they are slow, at most 64 events wait; the others are neither logged nor reported, only counted, and the log line that counts them reads "N events of the accept loop (refused connections, failed accepts) were neither logged nor reported while the application was busy" (in v1.26.0, "N log entries of the accept loop were dropped while the logger was busy"). A `Stop` or `Shutdown` called from one of them runs on that goroutine: it does not wait for itself, and the events still waiting are not delivered.
+- After a `Shutdown` that returned because its context ended, the events of the accept loop still waiting are dropped, not delivered.
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections (`server_admission_test.go`, rows C1, C5 and C11 of the engineering concurrency matrix): an `AllowClient`, an `OnConnectionRejected` and an `OnAcceptError` that block do not stop the next connection from being admitted and served (C1); with both slots held by a blocked `AllowClient`, a third connection is refused at once, reported as `RejectMaxClients` and `AllowClient` is not asked about it (C5); with 200 refusals behind a blocked `OnConnectionRejected`, 64 reports wait, 135 are dropped and counted, and once it returns the 65 are delivered to both observers (C5); a `Shutdown` with a 1 s context while `AllowClient` blocks returns `context.DeadlineExceeded` at exactly 1 s, the server started again refuses a connection for the slot the abandoned call holds, and once it returns its connection is closed unanswered, never reported opened, and the slot is taken by a new connection (C11); a `Shutdown` with a 1 s context while `OnConnectionRejected` blocks returns at 1 s and, once the observer returns, no callback follows and the queued event is counted as dropped (C11). At v1.26.0 every one of these tests fails: the accept loop waits in the callback. A `Stop` from the `Logger` for a refusal's warning returns and the refusal is not reported after it (`TestServerAdmission_StopFromRefusalWarning`).
+- Adjusted to the behaviour change: `TestAcceptErrorMetrics` waits for the run's goroutines before it reads the reports, and `TestAcceptErrorMetrics_StopFromHook` runs under `testing/synctest` and shows the accept loop ending during the wait that follows the failure, at once.
+
+---
+
 ## v1.26.0
 
 **Date:** 2026-12-04
