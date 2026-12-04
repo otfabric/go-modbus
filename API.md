@@ -326,6 +326,18 @@ ones requests are running on: requests in flight, callers waiting for a
 connection and requests sleeping between two retry attempts return promptly with
 `ErrClientNotOpen`.
 
+**`Close` is bounded (since v1.26.0).** The client is closed as soon as `Close` is
+called; its connections are then closed on a goroutine of the library, because the
+`Close` of a `Config.Dialer` connection is the application's code. `Close` waits for
+that at most `Config.Timeout`. When the connections are still closing then, it
+returns an error matching `os.ErrDeadlineExceeded`; the close goes on, and the
+closes it ends are reported to `ClientConnectionMetrics` from that goroutine once it
+has. A `Close` called while another one is closing (also one that the `Close` of a
+`Dialer` connection makes) returns nil when that close ends, or at the same deadline.
+The client can be opened again at once. Up to v1.25.1 `Close` waited for the
+connections without a bound, and a `Close` made from the `Close` of a `Dialer`
+connection never returned (see [docs/upgrading.md](docs/upgrading.md)).
+
 **`Close` during `Open`.** `Open` takes no context, and `Close` does not end an
 `Open` that is in progress. A `Close` called while `Open` is still dialling finds
 nothing to close and returns nil; `Open` then completes, and the client is open on
@@ -2392,7 +2404,7 @@ on a buffered channel).
 | `TLSHandshakeMetrics` (client), `ResponseAnomalyMetrics` | the goroutine that dials, or that runs the request | is stopped there and logged through `Config.Logger`; the dial or the request goes on unchanged |
 | `ServerConnectionMetrics` | the accept loop (rejected) or the connection's goroutine | is stopped there and logged; the server goes on as if it had returned |
 | `AuthorizationDecisionMetrics` | the connection's goroutine | is stopped there and logged; the request is served or refused as decided |
-| `ClientConnectionMetrics` | the goroutine of the `Open`, request or `Close` that caused the event | is stopped there and logged through `Config.Logger`; the client goes on unchanged |
+| `ClientConnectionMetrics` | the goroutine of the `Open`, request or `Close` that caused the event; for a close that outlasted its `Close` (§ 2.2), the library's goroutine that ran it | is stopped there and logged through `Config.Logger`; the client goes on unchanged |
 
 `ServerMetrics` methods get the unit ID and the function code as the client sent
 them. `OnRequest` is called before the server has checked that it serves the
@@ -2671,7 +2683,8 @@ locks held; they must not block, and a client callback must not make requests
 on the same client. A client callback may call `Close`: the connections a
 `Close` closes are reported once it has closed them all, so a `Close` called
 from the callback returns at once, and a `Close` called concurrently may
-return before they are reported.
+return before they are reported. When they take longer than `Config.Timeout`,
+`Close` returns first and they are reported when they end (since v1.26.0).
 
 ### `TLSHandshakeMetrics` (optional, server and client)
 

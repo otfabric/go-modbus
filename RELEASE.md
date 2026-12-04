@@ -1,5 +1,33 @@
 # go-modbus Releases
 
+## v1.26.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.25.1
+
+Bounds `Client.Close` by `Config.Timeout`, so that a `Close` made from the `Close` of a `Config.Dialer` connection returns instead of deadlocking: finding MB-5 of the policy 1.8 review of go-modbus (otfabric/engineering `audit/reviews/policy-1.8/go-modbus.md`; CONC-R02, C4). This release closes MB-5. MB-1, MB-2, MB-3, MB-4 and MB-7 stay open; the repository's policy pin stays at 1.7. Nothing changes on the wire, and no exported identifier is added, removed or changed.
+
+### Fixed
+
+- A `Close` called from the `Close` of a `Config.Dialer` connection, which the documentation does not forbid, never returned, and neither did the `Close` that closed that connection: the nested call waited for the outer one, which waited for the connection's `Close`. The connections are now closed on a goroutine of the library, and every `Close` waits for them at most `Config.Timeout`: both calls return.
+
+### Breaking
+
+A behaviour change in a minor, as the fix of a deadlock (otfabric/engineering `audit/policy-1.8-gap-assessment.md`, "Release treatment"). See [docs/upgrading.md](docs/upgrading.md).
+
+- `Client.Close` no longer always returns only once the connections are closed. When they are still closing after `Config.Timeout` (a `Dialer` connection whose `Close` blocks, or a TLS peer that does not read its `close_notify`), `Close` returns an error matching `os.ErrDeadlineExceeded`, the close goes on on a goroutine of the library and is counted, and the connections it closes are reported to `ClientConnectionMetrics` from that goroutine when it ends, possibly after a new `Open`. Up to v1.25.1 `Close` waited without a bound and returned the connections' close error.
+- A `Close` called while another one is closing returns nil when that close ends or at the same deadline, whichever is first; up to v1.25.1 it returned only once the connections were closed.
+
+### Tests
+
+- Under `testing/synctest` with in-memory `Dialer` connections: a connection `Close` that calls `Client.Close` (C4, L10): both calls return at `Config.Timeout`, the client is closed and opens again; a connection `Close` that blocks (C1, C11): `Close` returns `os.ErrDeadlineExceeded` at `Config.Timeout` and counts one abandoned close, a concurrent `Close` returns nil at the same instant, `Open` dials a new connection meanwhile, and the close is reported once it ends. At v1.25.1 both tests deadlock.
+
+### Documentation
+
+- API.md § 2.2 (`Close` is bounded), the delivery of `ClientConnectionMetrics`; `Client.Close`; TESTING.md (L10); docs/upgrading.md (new).
+
+---
+
 ## v1.25.1
 
 **Date:** 2026-12-04
