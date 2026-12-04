@@ -807,7 +807,7 @@ func TestClientInfo_MetricsExtensions(t *testing.T) {
 	}
 }
 
-// --- the accept loop after a Goexit -----------------------------------------
+// --- AllowClient that ends its goroutine --------------------------------------
 
 // shutdownOnReject is surfaceMetrics whose OnConnectionRejected calls
 // Shutdown on the server it is given.
@@ -823,8 +823,8 @@ func (m *shutdownOnReject) OnConnectionRejected(addr string, r RejectReason) {
 }
 
 // An AllowClient that calls Shutdown and then runtime.Goexit stops the
-// server: the connection it was asked about is closed, nothing is reported
-// for it and the accept loop is not restarted.
+// server: the connection it was asked about is closed and nothing is
+// reported for it.
 func TestServerGoexit_AllowClientAfterShutdown(t *testing.T) {
 	var srv atomic.Pointer[Server]
 	ready := make(chan struct{})
@@ -853,8 +853,9 @@ func TestServerGoexit_AllowClientAfterShutdown(t *testing.T) {
 	}
 }
 
-// The accept loop that takes over after a Goexit in AllowClient reports the
-// refusal first; a Shutdown from that report ends it without accepting more.
+// The goroutine of a connection whose AllowClient called runtime.Goexit
+// reports the refusal as it ends; a Shutdown from that report stops the
+// server.
 func TestServerGoexit_AllowClientShutdownOnReport(t *testing.T) {
 	m := &shutdownOnReject{surfaceMetrics: &surfaceMetrics{}, shutdown: make(chan error, 1)}
 	ready := make(chan struct{})
@@ -883,7 +884,7 @@ func TestServerGoexit_AllowClientShutdownOnReport(t *testing.T) {
 }
 
 // A Stop that began while AllowClient was running is not undone by a Goexit
-// in it: the accept loop is not restarted and Stop returns.
+// in it: Stop returns.
 func TestServerGoexit_AllowClientDuringStop(t *testing.T) {
 	entered := make(chan struct{})
 	exit := make(chan struct{})

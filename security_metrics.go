@@ -152,8 +152,11 @@ func addrString(a net.Addr) string {
 // ServerConfig.Metrics that implements it is told of every Accept of the
 // listener that failed while the server was not stopping (no file
 // descriptors left, for example), with the error and the wait before the
-// next attempt (see OBSERVABILITY.md, "Accept errors"). It runs on the accept
-// loop, which it delays: it must not block. One that does not return
+// next attempt (see OBSERVABILITY.md, "Accept errors"). It is called in
+// order by the goroutine of the server that reports the events of its
+// accept loop, never by the accept loop, which does not wait for it: while
+// it is slow at most 64 such events wait and the others are dropped and
+// counted (see Logger). It should return quickly. One that does not return
 // normally is logged, and the server goes on as if it had returned; it may
 // call Stop or Shutdown.
 type AcceptErrorMetrics interface {

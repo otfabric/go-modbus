@@ -145,7 +145,7 @@ func TestServerAccept_ConnectionDuringStopIsNotReported(t *testing.T) {
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	defer run.cancel(nil)
 	run.wg.Add(1)
-	ms.acceptTCPClients(run, nil)
+	ms.acceptTCPClients(run)
 	run.wg.Wait()
 
 	if got := m.snapshot(); len(got) != 0 {

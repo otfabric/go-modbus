@@ -573,7 +573,7 @@ func TestServerAccept_SurvivesTransientErrors(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		ms.acceptTCPClients(run, nil)
+		ms.acceptTCPClients(run)
 		close(done)
 	}()
 	select {

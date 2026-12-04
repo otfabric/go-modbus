@@ -132,8 +132,9 @@ type ServerMetrics interface {
 //     closed to make room for a newer one (RejectTLSHandshakeEvicted).
 //
 // It is also called for a connection ServerConfig.AllowClient refused
-// (RejectNotAllowed) and for one beyond ServerConfig.MaxClientsPerHost
-// (RejectPerHostLimit), both closed as soon as they were accepted, and for a
+// (RejectNotAllowed), closed before anything was read from it, for one beyond
+// ServerConfig.MaxClientsPerHost (RejectPerHostLimit), closed as soon as it
+// was accepted, and for a
 // tcp+tls connection ServerConfig.ConnectionAuthorizer refused after its
 // handshake (RejectNotAuthorized).
 //
@@ -141,9 +142,15 @@ type ServerMetrics interface {
 // close for any other reason, are not reported.
 //
 // addr is the remote address of the connection (host:port). The method is
-// called after the connection was closed, with no lock held: on the server's
-// accept loop, which it delays, except for RejectNotAuthorized, which is
-// reported on the connection's goroutine. It must be non-blocking.
+// called after the connection was closed, with no lock held. RejectNotAllowed
+// and RejectNotAuthorized are reported on the connection's goroutine. The
+// refusals of the accept loop (RejectMaxClients, RejectPerHostLimit,
+// RejectTLSHandshakeEvicted) are reported in order by a goroutine of the
+// server, never by the accept loop, which does not wait for them: while the
+// method is slow at most 64 such events wait and the others are dropped and
+// counted (see Logger), and after a Shutdown that returned because its
+// context ended the events still waiting are dropped. It should return
+// quickly.
 // Like the ServerMetrics methods, a method that does not return normally is
 // logged at error level with the stack, and the server goes on as if it had
 // returned. It may call Stop or Shutdown (see RequestHandler).
@@ -283,8 +290,8 @@ const (
 	// not completed, closed to make room for a newer connection (see
 	// ServerConfig.MaxClients).
 	RejectTLSHandshakeEvicted
-	// RejectNotAllowed is a tcp or tcp+tls connection the server closed as soon
-	// as it was accepted, because ServerConfig.AllowClient refused it.
+	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
+	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
 	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
 	// soon as it was accepted, because its host already had

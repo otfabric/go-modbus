@@ -42,95 +42,22 @@ func nextAcceptBackoff(prev time.Duration) time.Duration {
 // acceptTCPClients accepts new client connections for one Start..Stop cycle, as
 // long as the configured connection limit allows it.
 //
-// The goroutine runs the application's code: ServerConfig.AllowClient, the
-// Logger, and the ConnectionMetrics of a connection it closes. It starts the goroutine of a
-// connection it admits before any of that, so that a Shutdown called there,
-// which waits for that goroutine, does not wait for a goroutine that only its
-// caller would start.
-//
-// A callback that calls runtime.Goexit ends the goroutine. The connection it
-// was deciding on is then closed (and, for ServerConfig.AllowClient, reported
-// as RejectNotAllowed), and a new goroutine takes over accepting, unless the
-// server was stopped meanwhile: a callback cannot stop the server from
-// accepting by exiting its goroutine. rejected is the connection the previous
-// goroutine closed that way, nil for the first.
-func (ms *Server) acceptTCPClients(run *serverRun, rejected *heldConn) {
-	share := ms.join(run, nil)
-	defer share.done()
-	defer ms.leave(run)
-	var held heldConn
-	exited := true
-	defer func() {
-		if exited {
-			ms.acceptLoopExited(run, share, held)
-		}
-	}()
-	if rejected != nil {
-		ms.reportRejected(share, rejected.conn, rejected.id, RejectNotAllowed)
-		if share.released.Load() {
-			exited = false
-			return
-		}
-	}
-	ms.acceptLoop(run, share, &held)
-	exited = false
-}
-
-// heldConn is the connection the accept loop is deciding on: accepted, and
-// neither handed to its goroutine nor closed yet. asking: ServerConfig.
-// AllowClient is being asked about it.
-type heldConn struct {
-	conn   net.Conn
-	id     ConnectionID
-	asking bool
-}
-
-// acceptLoopExited is what remains of the accept loop of run after a callback
-// on it called runtime.Goexit: it closes held, the connection it was deciding
-// on, and starts a new accept loop unless the server stopped meanwhile.
-func (ms *Server) acceptLoopExited(run *serverRun, share *runShare, held heldConn) {
-	if held.conn != nil {
-		_ = held.conn.Close()
-	}
-	if share.released.Load() {
-		// A Shutdown called from the callback: no further callback.
-		return
-	}
-	ms.lock.Lock()
-	restart := ms.started && ms.run == run
-	if restart {
-		// Under the lock, as for a connection: see acceptLoop.
-		run.wg.Add(1)
-	}
-	ms.lock.Unlock()
-	if !restart {
-		return
-	}
-	var rejected *heldConn
-	if held.conn != nil && held.asking {
-		rejected = &held
-	}
-	go ms.acceptTCPClients(run, rejected)
-}
-
-// acceptLoop is the loop of acceptTCPClients. held is the connection it is
-// deciding on, for acceptLoopExited.
-func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
+// The accept loop runs no application code. A connection it admits takes its
+// slot (MaxClients, MaxClientsPerHost) here and is handed to its own
+// goroutine, which asks ServerConfig.AllowClient before anything is read. The
+// refusals it decides here and the Accept calls that fail are logged and
+// reported through run.log, which never waits for the application.
+func (ms *Server) acceptTCPClients(run *serverRun) {
+	defer run.wg.Done()
 	var backoff time.Duration
 	for {
-		*held = heldConn{}
 		sock, err := run.listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
 			backoff = nextAcceptBackoff(backoff)
-			ms.acceptWarningf(run, share, "failed to accept client connection (next attempt in %v): %v", backoff, err)
-			ms.reportAcceptError(err, backoff)
-			if share.released.Load() {
-				// A Shutdown called from OnAcceptError.
-				return
-			}
+			ms.acceptFailedf(run, err, backoff, "failed to accept client connection (next attempt in %v): %v", backoff, err)
 			// The wait ends early when the server stops.
 			timer := time.NewTimer(backoff)
 			select {
@@ -142,111 +69,86 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 			continue
 		}
 		backoff = 0
-		id := ConnectionID(connid.Next())
+		ms.admit(run, sock)
+	}
+}
 
-		*held = heldConn{conn: sock, id: id, asking: true}
-		allowed := ms.allowClient(sock)
-		held.asking = false
-		if share.released.Load() {
-			// A Shutdown called from AllowClient: no further callback.
-			_ = sock.Close()
-			*held = heldConn{}
-			return
+// admit gives sock, a connection the accept loop of run accepted, its slot
+// and its goroutine, or closes it and reports the refusal.
+func (ms *Server) admit(run *serverRun, sock net.Conn) {
+	id := ConnectionID(connid.Next())
+	accepted, perHost, stopping := false, false, false
+	var sc *serverConn
+	var evicted net.Conn
+	var evictedID ConnectionID
+	var evictedCancel context.CancelCauseFunc
+	ms.lock.Lock()
+	// ms.run != run once the server has been stopped (and maybe started again).
+	if ms.started && ms.run == run {
+		host := remoteHost(sock)
+		if ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost {
+			// Refused before MaxClients is looked at: it evicts nobody.
+			perHost = true
+		} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS &&
+			ms.evictedHandshakes < ms.conf.MaxClients {
+			// A connection closed to make room stays counted until its
+			// goroutine ends: at the bound, a new connection is refused.
+			evicted, evictedID, evictedCancel = ms.evictPendingTLSLocked(host)
 		}
-		if !allowed {
-			addr := sock.RemoteAddr().String()
-			_ = sock.Close()
-			*held = heldConn{}
-			ms.acceptWarningf(run, share, "rejecting %v: not allowed", addr)
-			ms.reportRejected(share, sock, id, RejectNotAllowed)
-			if share.released.Load() {
-				return
-			}
-			continue
-		}
-
-		accepted, refused, perHost := false, false, false
-		var sc *serverConn
-		var evicted net.Conn
-		var evictedID ConnectionID
-		var evictedCancel context.CancelCauseFunc
-		ms.lock.Lock()
-		// ms.run != run once the server has been stopped (and maybe started again).
-		if ms.started && ms.run == run {
-			host := remoteHost(sock)
-			if ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost {
-				// Refused before MaxClients is looked at: it evicts nobody.
-				perHost = true
-			} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS &&
-				ms.evictedHandshakes < ms.conf.MaxClients {
-				// A connection closed to make room stays counted until its
-				// goroutine ends: at the bound, a new connection is refused.
-				evicted, evictedID, evictedCancel = ms.evictPendingTLSLocked(host)
-			}
-			if perHost {
-				refused = true
-			} else if uint(len(ms.tcpClients)) < ms.conf.MaxClients {
-				ms.tcpClients = append(ms.tcpClients, sock)
-				if ms.transportType == modbusTCPOverTLS {
-					ms.tlsPending = append(ms.tlsPending, sock)
-					if ms.pendingIDs == nil {
-						ms.pendingIDs = make(map[net.Conn]ConnectionID)
-					}
-					ms.pendingIDs[sock] = id
+		if !perHost && uint(len(ms.tcpClients)) < ms.conf.MaxClients {
+			ms.tcpClients = append(ms.tcpClients, sock)
+			if ms.transportType == modbusTCPOverTLS {
+				ms.tlsPending = append(ms.tlsPending, sock)
+				if ms.pendingIDs == nil {
+					ms.pendingIDs = make(map[net.Conn]ConnectionID)
 				}
-				sc = &serverConn{conn: sock}
-				if ms.conns == nil {
-					ms.conns = make(map[ConnectionID]*serverConn)
-				}
-				ms.conns[id] = sc
-				accepted = true
-				// Registered under the lock: Shutdown clears started under the same lock before
-				// it waits, so this Add can never run concurrently with its Wait.
-				run.wg.Add(1)
-			} else {
-				refused = true
+				ms.pendingIDs[sock] = id
 			}
+			sc = &serverConn{conn: sock}
+			if ms.conns == nil {
+				ms.conns = make(map[ConnectionID]*serverConn)
+			}
+			ms.conns[id] = sc
+			accepted = true
+			// Registered under the lock: Shutdown clears started under the same lock before
+			// it waits, so this Add can never run concurrently with its Wait.
+			run.wg.Add(1)
 		}
-		ms.lock.Unlock()
+	} else {
+		stopping = true
+	}
+	ms.lock.Unlock()
 
-		if accepted {
-			go ms.handleTCPClient(run, sock, id, sc)
-			*held = heldConn{}
+	if accepted {
+		go ms.handleTCPClient(run, sock, id, sc)
+	}
+	if evicted != nil {
+		// Its handshake, or its ServerConfig.AllowClient, fails and its
+		// goroutine ends.
+		if evictedCancel != nil {
+			// Ends the handshake's context, which its callbacks see.
+			evictedCancel(errHandshakeEvicted)
 		}
-		if evicted != nil {
-			// Its handshake fails and its goroutine ends.
-			addr := evicted.RemoteAddr().String()
-			ms.acceptWarningf(run, share, "max. number of concurrent connections reached, "+
-				"closing %v (TLS handshake not completed) for %v",
-				addr, sock.RemoteAddr())
-			if evictedCancel != nil {
-				// Ends the handshake's context, which its callbacks see.
-				evictedCancel(errHandshakeEvicted)
-			}
-			_ = evicted.Close()
-			ms.reportRejected(share, evicted, evictedID, RejectTLSHandshakeEvicted)
-		}
-		if !accepted {
-			addr := sock.RemoteAddr().String()
-			reason := RejectMaxClients
-			if perHost {
-				reason = RejectPerHostLimit
-				ms.acceptWarningf(run, share, "max. number of concurrent connections "+
-					"per host reached, rejecting %v", addr)
-			} else {
-				ms.acceptWarningf(run, share, "max. number of concurrent connections "+
-					"reached, rejecting %v", addr)
-			}
-			_ = sock.Close()
-			*held = heldConn{}
-			if refused {
-				ms.reportRejected(share, sock, id, reason)
-			}
-		}
-		if share.released.Load() {
-			// A Shutdown called above, on this goroutine.
-			return
-		}
+		_ = evicted.Close()
+		ms.acceptRefused(run, evicted, evictedID, RejectTLSHandshakeEvicted,
+			"max. number of concurrent connections reached, closing %v (TLS handshake not completed) for %v",
+			addrString(evicted.RemoteAddr()), addrString(sock.RemoteAddr()))
+	}
+	if accepted {
+		return
+	}
+	addr := addrString(sock.RemoteAddr())
+	_ = sock.Close()
+	switch {
+	case stopping:
+		// Accepted while the server stops: not refused for a limit, not
+		// reported.
+	case perHost:
+		ms.acceptRefused(run, sock, id, RejectPerHostLimit,
+			"max. number of concurrent connections per host reached, rejecting %v", addr)
+	default:
+		ms.acceptRefused(run, sock, id, RejectMaxClients,
+			"max. number of concurrent connections reached, rejecting %v", addr)
 	}
 }
 
@@ -433,10 +335,11 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 
 	// The socket is closed and the connection's slot given back however this
 	// goroutine ends, also when a callback on it calls runtime.Goexit (see
-	// call). deciding: ServerConfig.ConnectionAuthorizer is being asked about
-	// the connection; one that exits refuses it, reported as rejected.
+	// call). asking: ServerConfig.AllowClient is being asked about the
+	// connection; deciding: ServerConfig.ConnectionAuthorizer is. One that
+	// exits refuses it, reported as rejected.
 	var tlsSock *tls.Conn
-	deciding := false
+	asking, deciding := false, false
 	var rejected ServerConnectionEvent
 	defer func() {
 		ms.lock.Lock()
@@ -451,11 +354,38 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			_ = tlsSock.Close()
 		}
 		_ = sock.Close()
+		if asking && !share.released.Load() && connCtx.Err() == nil {
+			ms.reportRejected(share, sock, id, RejectNotAllowed)
+		}
 		if deciding && !share.released.Load() {
 			rejected.Err = &connNotAuthorizedError{cause: fmt.Errorf("%w: %w", errConnectionAuthorizerFailed, ErrCallbackExited)}
 			ms.reportRejectedConn(share, rejected)
 		}
 	}()
+
+	if ms.conf.AllowClient != nil {
+		// Before anything is read, while the connection holds its slot.
+		asking = true
+		allowed := ms.allowClient(sock)
+		asking = false
+		if share.released.Load() {
+			// A Shutdown called from AllowClient: no further callback.
+			return
+		}
+		if connCtx.Err() != nil {
+			// The server stopped, the application closed the connection or
+			// it was closed to make room for a newer one (reported then)
+			// while AllowClient was asked: whatever it answered, the
+			// connection is not served and not reported again.
+			return
+		}
+		if !allowed {
+			ms.logger.Warningf("rejecting %v: not allowed", sock.RemoteAddr())
+			_ = sock.Close()
+			ms.reportRejected(share, sock, id, RejectNotAllowed)
+			return
+		}
+	}
 
 	switch ms.transportType {
 	case modbusTCP:

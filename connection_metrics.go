@@ -57,8 +57,12 @@ func (id ConnectionID) String() string { return strconv.FormatUint(uint64(id), 1
 // Shutdown or Stop called from a callback of a connection (this one
 // included) ends that connection's callbacks: nothing more is reported for it.
 //
-// OnServerConnection runs on the accept loop (Rejected) or on the
-// connection's goroutine, with no lock held, and must not block. One that
+// OnServerConnection runs on the connection's goroutine, with no lock held,
+// except for a connection refused as soon as it was accepted
+// (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted): that
+// Rejected is delivered by the goroutine of the server that reports the
+// refusals of its accept loop, in order, after OnConnectionRejected (see
+// ConnectionMetrics). It should return quickly. One that
 // does not return normally is logged at error level with the stack, and the
 // server goes on as if it had returned. It may call Stop or Shutdown (see
 // RequestHandler).

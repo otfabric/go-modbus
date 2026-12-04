@@ -513,7 +513,9 @@ func TestAcceptErrorMetrics(t *testing.T) {
 		run.ctx, run.cancel = context.WithCancelCause(context.Background())
 		defer run.cancel(nil)
 		run.wg.Add(1)
-		ms.acceptTCPClients(run, nil)
+		ms.acceptTCPClients(run)
+		// Reported off the accept loop, by a goroutine of the run.
+		run.wg.Wait()
 		m.mu.Lock()
 		got := append([]error(nil), m.accepts...)
 		m.mu.Unlock()
@@ -523,29 +525,32 @@ func TestAcceptErrorMetrics(t *testing.T) {
 	})
 }
 
-// An accept error hook that stops the server ends the accept loop at once.
+// An accept error hook that stops the server ends the accept loop during the
+// wait that follows the failure it reports: it is reported off the accept
+// loop, which does not wait for it.
 func TestAcceptErrorMetrics_StopFromHook(t *testing.T) {
-	ms, err := NewServer(&ServerConfig{URL: "tcp://127.0.0.1:0", Logger: NopLogger()}, &fnHandler{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln := &scriptedListener{repeat: errors.New("accept failed"), limit: 1000}
-	ms.acceptMetrics = acceptStopper{ms: ms}
-	ms.started = true
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancelCause(context.Background())
-	ms.run = run
-	run.wg.Add(1)
-	done := make(chan struct{})
-	go func() { ms.acceptTCPClients(run, nil); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(e2eWait):
-		t.Fatal("the accept loop went on after a Stop from OnAcceptError")
-	}
-	if n := ln.count(); n != 1 {
-		t.Errorf("%d Accept calls, want 1", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ms, err := NewServer(&ServerConfig{URL: "tcp://127.0.0.1:0", Logger: NopLogger()}, &fnHandler{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := &scriptedListener{repeat: errors.New("accept failed"), limit: 1000}
+		ms.acceptMetrics = acceptStopper{ms: ms}
+		ms.started = true
+		run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
+		run.ctx, run.cancel = context.WithCancelCause(context.Background())
+		ms.run = run
+		run.wg.Add(1)
+		start := time.Now()
+		ms.acceptTCPClients(run)
+		run.wg.Wait()
+		if d := time.Since(start); d != 0 {
+			t.Errorf("the accept loop ended %v after the Stop from OnAcceptError, want at once", d)
+		}
+		if n := ln.count(); n != 1 {
+			t.Errorf("%d Accept calls, want 1", n)
+		}
+	})
 }
 
 type acceptStopper struct{ ms *Server }
