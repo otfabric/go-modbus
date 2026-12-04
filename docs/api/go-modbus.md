@@ -2814,6 +2814,13 @@ type Server struct {
 	// run is what the last Start created. The fields below it are copies of its
 	// members, written by Start under lock and kept after the server has stopped.
 
+	// listen opens the listener of Start; nil is net.Listen. Tests replace it
+	// with an in-memory listener.
+
+	// abandonedCloses counts the closes of client connections that a
+	// Shutdown gave up on when its context ended: TLS connections whose
+	// close_notify had not been written, whose sockets it then closed.
+
 }
 ```
 
@@ -2863,6 +2870,8 @@ func (ms *Server) Shutdown(ctx context.Context) error
 ```
 
 Shutdown gracefully shuts down the server. It stops accepting new connections, cancels all per-connection contexts, closes client sockets, and waits for the accept loop and the in-flight handler goroutines to exit. A request a client sent ahead and the server had read but not yet dispatched is not dispatched after the stop, and a decision that returns after it refuses (see ErrDecisionEnded). If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use Stop() as a convenience wrapper that waits indefinitely.
+
+The client sockets are closed without the server's lock and concurrently: the close of a tcp+tls connection first sends close\_notify, which a peer that does not read holds for up to the 5 s write deadline crypto/tls sets, and n such peers cost one such wait, not n. When ctx ends first, Shutdown closes the sockets under the TLS connections whose close\_notify has not been sent, and returns ctx.Err(); the peer then sees the connection end without close\_notify.
 
 Only the first Shutdown or Stop of a Start..Stop cycle waits. A call made while that one is still waiting, or after it returned because its context ended, finds the server stopped and returns nil at once, although handler goroutines of the cycle may still be running; nothing else waits for them.
 
