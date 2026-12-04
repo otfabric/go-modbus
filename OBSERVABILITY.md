@@ -402,6 +402,21 @@ it, so a table indexed by function code needs room for all 256 values. It is
 called for every request read, also for one the server then answers itself or
 the authorizer refuses: it is not a record that a handler ran.
 
+### Callbacks a Shutdown gave up on (since v1.29.0)
+
+A `Server.Shutdown` whose context ends before the server's goroutines do
+returns `ctx.Err()` and leaves the application's callbacks that ignored the
+stop running, each on the goroutine it was called on (its connection's, or the
+one that delivers the accept loop's events); no goroutine of the library runs
+beside them. `Server.AbandonedCallbacks()` reports how many there are: one per
+connection and one for the accept loop's events, each taken off when it
+returns, also after the server was started again. The accept loop's events
+still waiting when the `Shutdown` returns are not delivered. A handler that
+returns afterwards has its outcome reported as it happened
+(`ServerMetrics.OnResponse` or `OnError`), its answer is not written, and its
+connection is reported closed with `CloseServerStopped`. A value that stays
+above zero is code of the application that does not honour its context.
+
 ### Accept errors
 
 A server whose `Accept` fails (other than because it is stopping) logs a warning

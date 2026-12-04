@@ -1416,6 +1416,7 @@ func (ms *Server) Addr() net.Addr
 ```go
 func (ms *Server) CloseConnection(id ConnectionID) bool            // since v1.24.0
 func (ms *Server) MetricsExtensions() ServerMetricsExtensions      // since v1.24.0
+func (ms *Server) AbandonedCallbacks() int                         // since v1.29.0
 ```
 
 `NewServer` validates the configuration and handler (handler must be non-nil).
@@ -1427,7 +1428,11 @@ and the optional extensions of `Metrics` are found there, once
 `Start` binds the listener and begins accepting connections. `Shutdown(ctx)` stops
 accepting, cancels per-connection contexts, closes sockets, and blocks until the
 accept loop and all handler goroutines exit or `ctx` expires (returning
-`ctx.Err()`). `Stop()` is equivalent to `Shutdown(context.Background())` — it
+`ctx.Err()`). When `ctx` expires first, what is left running is the
+application's callbacks that ignored the stop, each on its own goroutine, and
+nothing of the library beside them; `AbandonedCallbacks` counts them (one per
+connection, one for the delivery of the accept loop's events) until they
+return, also after the server was started again (since v1.29.0). `Stop()` is equivalent to `Shutdown(context.Background())` — it
 blocks indefinitely. Since v1.26.0 the client sockets are closed outside the
 server's lock and concurrently: a `tcp+tls` connection sends `close_notify`
 first, which a peer that does not read holds for up to the 5 s write deadline

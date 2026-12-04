@@ -362,7 +362,7 @@ func acceptLoop(t *testing.T, ln net.Listener, logger Logger) (stop func(), done
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
+	run := &serverRun{listener: ln, wg: &runGroup{}}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	run.wg.Add(1)
 	ended := make(chan struct{})

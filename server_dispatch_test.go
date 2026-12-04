@@ -568,7 +568,7 @@ func TestServerAccept_SurvivesTransientErrors(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	ln := &flakyListener{errs: []error{errors.New("too many open files"), errors.New("connection aborted")}}
-	run := &serverRun{ctx: context.Background(), listener: ln, wg: &sync.WaitGroup{}}
+	run := &serverRun{ctx: context.Background(), listener: ln, wg: &runGroup{}}
 	run.wg.Add(1)
 
 	done := make(chan struct{})
@@ -592,7 +592,7 @@ func TestServerHandleTCPClient_UnknownTransportClosesConnection(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	ms.transportType = transportType(0xEE)
-	run := &serverRun{ctx: context.Background(), wg: &sync.WaitGroup{}}
+	run := &serverRun{ctx: context.Background(), wg: &runGroup{}}
 
 	c1, c2 := net.Pipe()
 	defer func() { _ = c2.Close() }()

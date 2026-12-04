@@ -28,6 +28,8 @@ import (
 type admissionMetrics struct {
 	hookMetrics
 	gate chan struct{}
+	// onWait, if set, is called by a callback before it waits.
+	onWait func()
 
 	mu         sync.Mutex
 	waiting    int
@@ -51,6 +53,9 @@ func (m *admissionMetrics) enter() {
 }
 
 func (m *admissionMetrics) wait() {
+	if m.onWait != nil {
+		m.onWait()
+	}
 	m.mu.Lock()
 	m.waiting++
 	m.mu.Unlock()
@@ -517,7 +522,7 @@ func TestServerAdmission_EventAfterDeliveryEnded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	run := &serverRun{wg: &sync.WaitGroup{}}
+	run := &serverRun{wg: &runGroup{}}
 	run.log.closed = true
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()

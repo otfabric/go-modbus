@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -309,7 +308,7 @@ func TestServerTLSHandshake_ReplacedBeforeContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := &serverRun{wg: &sync.WaitGroup{}}
+	run := &serverRun{wg: &runGroup{}}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	defer run.cancel(nil)
 	c1, c2 := net.Pipe()

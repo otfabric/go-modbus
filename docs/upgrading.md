@@ -15,6 +15,14 @@ What to do:
 - A `Dialer` or a connection method that makes requests on the client it dials for: use another client; such a request now fails with `ErrReentrantRequest` instead of waiting until its context ended.
 - There is no option that restores the v1.28.0 behaviour.
 
+## v1.29.0: a server Shutdown that gives up leaves only the abandoned callbacks
+
+What changed: when the context of `Server.Shutdown` ends before the server's goroutines do, the application's callbacks that ignored the stop are all that is left running; no goroutine of the library waits for them, and the reader of a connection ends even when the connection's request queue is full. `Server.AbandonedCallbacks` counts them until they return. What the server dispatches, reports and answers is unchanged.
+
+What to do:
+
+- Nothing is required. Code that waited for the goroutines of a stopped server by other means (a goroutine leak check that allowed for the library's waiter) can wait until `AbandonedCallbacks()` is zero instead.
+
 ## v1.28.0: each source gets a share of admission
 
 What changed: a source (an IPv4 address, an IPv4-mapped IPv6 address counting as it, or an IPv6 /64) runs at most its share of admissions at once: `AllowClient` and, on `tcp+tls`, the TLS handshake. The share is `ServerConfig.MaxPendingPerHost`, by default max(1, MaxClients/8): 1 with the default `MaxClients` of 10. The source's further connections wait for their turn in their slot. While a slot is free every connection is admitted. When every slot is taken, a connection from a source at its share is refused (`RejectPerHostLimit`), and one from a source below its share replaces a waiting connection of the source most above its share (`RejectAdmissionEvicted` on `tcp`, `RejectTLSHandshakeEvicted` on `tcp+tls`). An explicit `MaxClientsPerHost` now counts IPv6 clients by /64.

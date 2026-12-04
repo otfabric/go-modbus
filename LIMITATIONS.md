@@ -252,7 +252,9 @@ by default) bounds all the connections of one source.
   outcome hook included) and end afterwards
   ([API.md § 3.2](API.md#32-lifecycle)). Only the first `Stop` or `Shutdown`
   waits: after a `Shutdown` whose context ended, nothing waits for the handlers
-  that are still running.
+  that are still running, and `Server.AbandonedCallbacks` counts them (since
+  v1.29.0). The library cannot stop them: each keeps its connection's
+  `MaxClients` slot until it returns, also after the server was started again.
 - The guard on the application's code stops a call that panics. A server
   callback that calls `runtime.Goexit` cannot be stopped: its goroutine ends,
   and the server releases what it held and reports it (`CloseCallbackExited`,

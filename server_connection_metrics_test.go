@@ -5,7 +5,6 @@ package modbus
 import (
 	"context"
 	"net"
-	"sync"
 	"testing"
 )
 
@@ -142,7 +141,7 @@ func TestServerAccept_ConnectionDuringStopIsNotReported(t *testing.T) {
 	// One connection, then net.ErrClosed. The server is not started, as when
 	// Shutdown has run between Accept and the admission.
 	ln := &scriptedListener{script: []error{nil}}
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
+	run := &serverRun{listener: ln, wg: &runGroup{}}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	defer run.cancel(nil)
 	run.wg.Add(1)
