@@ -2,6 +2,19 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.28.0: each source gets a share of admission
+
+What changed: a source (an IPv4 address, an IPv4-mapped IPv6 address counting as it, or an IPv6 /64) runs at most its share of admissions at once: `AllowClient` and, on `tcp+tls`, the TLS handshake. The share is `ServerConfig.MaxPendingPerHost`, by default max(1, MaxClients/8): 1 with the default `MaxClients` of 10. The source's further connections wait for their turn in their slot. While a slot is free every connection is admitted. When every slot is taken, a connection from a source at its share is refused (`RejectPerHostLimit`), and one from a source below its share replaces a waiting connection of the source most above its share (`RejectAdmissionEvicted` on `tcp`, `RejectTLSHandshakeEvicted` on `tcp+tls`). An explicit `MaxClientsPerHost` now counts IPv6 clients by /64.
+
+What to do:
+
+- A client that opens several `tcp+tls` connections at once from one source (a pool, a SCADA master with one connection per polling group, a gateway): its handshakes run a share at a time. Where that delays it, raise `MaxPendingPerHost` to the number of handshakes it needs at once, or raise `MaxClients`.
+- An `AllowClient` that is slow for some clients: the other connections of the same source wait behind it. Keep it fast.
+- Counting refusals by reason: expect `RejectPerHostLimit` on servers that did not set `MaxClientsPerHost`, when every slot is taken, and the new `RejectAdmissionEvicted` on `tcp`. A `switch` over `RejectReason` needs a case or a default for it.
+- `MaxClientsPerHost` with IPv6 clients in one /64 (one LAN segment): size it for all of them together.
+- Metrics that pair every replaced `tcp+tls` connection with an `OnTLSHandshake` call: a connection replaced while it waited for its turn has none.
+- To keep the behaviour of v1.27.0: `MaxPendingPerHost: modbus.UnlimitedPendingPerHost` (the /64 grouping of an explicit `MaxClientsPerHost` stays).
+
 ## v1.27.0: `AllowClient` runs on the connection's goroutine, after the connection is counted
 
 What changed: `ServerConfig.AllowClient` is asked on the goroutine of the connection, before anything is read from it, after the connection took its `MaxClients` slot and its `MaxClientsPerHost` count. A connection it refuses holds the slot until it returns. When the slots are all taken, a new connection is refused (`RejectMaxClients`, `RejectPerHostLimit`) without asking `AllowClient`. Calls for different connections can run at the same time. A connection closed while `AllowClient` is asked (the server stopped, replaced on `tcp+tls`) is not reported `RejectNotAllowed`, whatever it answers.

@@ -72,6 +72,7 @@ func TestServerConnectionMetrics_TLSHandshakeEvicted(t *testing.T) {
 	dev.setHolding(1, 0x0101)
 	p := e2eStart(t, "tcp+tls", dev, e2eOpts{noOpen: true, server: func(c *ServerConfig) {
 		c.MaxClients = 1
+		c.MaxPendingPerHost = UnlimitedPendingPerHost // one source
 		c.Metrics = m
 	}})
 	pending := dialRaw(t, p.server)
@@ -166,6 +167,7 @@ func TestRejectReason_String(t *testing.T) {
 		RejectNotAllowed:          "not allowed",
 		RejectPerHostLimit:        "per-host limit",
 		RejectNotAuthorized:       "not authorized",
+		RejectAdmissionEvicted:    "admission evicted",
 		0:                         "RejectReason(0)",
 		200:                       "RejectReason(200)",
 	} {

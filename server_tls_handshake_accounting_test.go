@@ -314,7 +314,7 @@ func TestServerTLSHandshake_ReplacedBeforeContext(t *testing.T) {
 	defer run.cancel(nil)
 	c1, c2 := net.Pipe()
 	defer func() { _ = c2.Close() }()
-	sc := &serverConn{conn: c1, evicted: true}
+	sc := &serverConn{conn: c1, evicted: true, lingering: true}
 	ms.evictedHandshakes = 1
 	run.wg.Add(1)
 	ms.handleTCPClient(run, c1, 9, sc)

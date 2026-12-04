@@ -59,7 +59,8 @@ func (id ConnectionID) String() string { return strconv.FormatUint(uint64(id), 1
 //
 // OnServerConnection runs on the connection's goroutine, with no lock held,
 // except for a connection refused as soon as it was accepted
-// (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted): that
+// (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted,
+// RejectAdmissionEvicted): that
 // Rejected is delivered by the goroutine of the server that reports the
 // refusals of its accept loop, in order, after OnConnectionRejected (see
 // ConnectionMetrics). It should return quickly. One that
@@ -76,8 +77,9 @@ type ServerConnectionEventKind uint8
 
 const (
 	// ServerConnectionRejected is a connection the server closed as soon as
-	// it was accepted, or (RejectTLSHandshakeEvicted) during its TLS
-	// handshake. RejectReason says why.
+	// it was accepted, during its TLS handshake (RejectTLSHandshakeEvicted),
+	// or while it waited for AllowClient (RejectAdmissionEvicted).
+	// RejectReason says why.
 	ServerConnectionRejected ServerConnectionEventKind = iota + 1
 	// ServerConnectionOpened is a connection the server starts serving.
 	ServerConnectionOpened

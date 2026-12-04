@@ -129,7 +129,10 @@ type ServerMetrics interface {
 //   - a connection it accepted when every slot was taken, which it closes at
 //     once (RejectMaxClients);
 //   - on tcp+tls, a connection whose TLS handshake had not completed, which it
-//     closed to make room for a newer one (RejectTLSHandshakeEvicted).
+//     closed to make room for a newer one (RejectTLSHandshakeEvicted);
+//   - on tcp, a connection waiting for its turn to be asked about by
+//     ServerConfig.AllowClient, which it closed to make room for a newer one
+//     (RejectAdmissionEvicted, since v1.28.0).
 //
 // It is also called for a connection ServerConfig.AllowClient refused
 // (RejectNotAllowed), closed before anything was read from it, for one beyond
@@ -145,7 +148,7 @@ type ServerMetrics interface {
 // called after the connection was closed, with no lock held. RejectNotAllowed
 // and RejectNotAuthorized are reported on the connection's goroutine. The
 // refusals of the accept loop (RejectMaxClients, RejectPerHostLimit,
-// RejectTLSHandshakeEvicted) are reported in order by a goroutine of the
+// RejectTLSHandshakeEvicted, RejectAdmissionEvicted) are reported in order by a goroutine of the
 // server, never by the accept loop, which does not wait for them: while the
 // method is slow at most 64 such events wait and the others are dropped and
 // counted (see Logger), and after a Shutdown that returned because its
@@ -288,26 +291,34 @@ const (
 	RejectMaxClients RejectReason = iota + 1
 	// RejectTLSHandshakeEvicted is a tcp+tls connection whose TLS handshake had
 	// not completed, closed to make room for a newer connection (see
-	// ServerConfig.MaxClients).
+	// ServerConfig.MaxClients and ServerConfig.MaxPendingPerHost).
 	RejectTLSHandshakeEvicted
 	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
 	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
 	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
-	// soon as it was accepted, because its host already had
-	// ServerConfig.MaxClientsPerHost connections.
+	// soon as it was accepted, because its source (an IPv4 address or an
+	// IPv6 /64) already held ServerConfig.MaxClientsPerHost connections or,
+	// with every slot taken, its share of connections in admission
+	// (ServerConfig.MaxPendingPerHost, since v1.28.0).
 	RejectPerHostLimit
 	// RejectNotAuthorized is a tcp+tls connection whose TLS handshake
 	// completed, closed before it was served because
 	// ServerConfig.ConnectionAuthorizer refused it (or did not return
 	// normally). ServerConnectionEvent.Err says why. Since v1.23.0.
 	RejectNotAuthorized
+	// RejectAdmissionEvicted is a tcp connection that was waiting for its
+	// turn to be asked about by ServerConfig.AllowClient, closed to make
+	// room for a connection from a source below its share (see
+	// ServerConfig.MaxPendingPerHost). Nothing was read from it, and
+	// AllowClient was not asked. On tcp+tls such a connection is reported as
+	// RejectTLSHandshakeEvicted. Since v1.28.0.
+	RejectAdmissionEvicted
 )
 
 // String returns the name of the reason ("max clients", "tls handshake
-// evicted", "not allowed", "per-host limit", "not authorized"), or
-// "RejectReason(n)" for a
-// value without one.
+// evicted", "not allowed", "per-host limit", "not authorized", "admission
+// evicted"), or "RejectReason(n)" for a value without one.
 func (r RejectReason) String() string {
 	switch r {
 	case RejectMaxClients:
@@ -320,6 +331,8 @@ func (r RejectReason) String() string {
 		return "per-host limit"
 	case RejectNotAuthorized:
 		return "not authorized"
+	case RejectAdmissionEvicted:
+		return "admission evicted"
 	default:
 		return "RejectReason(" + strconv.Itoa(int(r)) + ")"
 	}

@@ -158,6 +158,7 @@ func TestServerConnectionMetrics_Rejected(t *testing.T) {
 	dev := e2eNewDevice()
 	p := e2eStart(t, "tcp+tls", dev, e2eOpts{noOpen: true, server: func(c *ServerConfig) {
 		c.MaxClients = 1
+		c.MaxPendingPerHost = UnlimitedPendingPerHost // one source
 		c.Metrics = m
 	}})
 	pending := dialRaw(t, p.server)
