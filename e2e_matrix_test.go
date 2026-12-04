@@ -861,6 +861,8 @@ type e2eOpts struct {
 	client func(*Config)
 	// noOpen leaves the client closed.
 	noOpen bool
+	// listener, when set, wraps the server's listener.
+	listener func(net.Listener) net.Listener
 }
 
 // e2ePair is a started server plus a client configured to reach it.
@@ -918,6 +920,15 @@ func e2eStart(t *testing.T, kind string, handler RequestHandler, opts e2eOpts) *
 	server, err := NewServer(&sconf, handler)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
+	}
+	if opts.listener != nil {
+		server.listen = func(network, address string) (net.Listener, error) {
+			ln, err := net.Listen(network, address)
+			if err != nil {
+				return nil, err
+			}
+			return opts.listener(ln), nil
+		}
 	}
 	if err := server.Start(); err != nil {
 		t.Fatalf("Start: %v", err)

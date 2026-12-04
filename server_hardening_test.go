@@ -103,14 +103,37 @@ func TestServerMaxClientsPerHost_TLSHandshaking(t *testing.T) {
 	}
 }
 
+// countingListener counts the connections its Accept returned.
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return c, err
+}
+
 // Many peers connecting and leaving at once never get past the limit, and
 // every connection is accounted for.
 func TestServerMaxClientsPerHost_Churn(t *testing.T) {
 	const limit, peers, rounds = 3, 12, 20
 	m := &hardeningMetrics{}
-	p := startHardened(t, "tcp", m, func(c *ServerConfig) {
-		c.MaxClientsPerHost = limit
-		c.MaxClients = 64
+	dev := e2eNewDevice()
+	dev.setHolding(1, 0x0101)
+	ln := &countingListener{}
+	p := e2eStart(t, "tcp", dev, e2eOpts{
+		noOpen: true,
+		server: func(c *ServerConfig) {
+			c.Metrics = m
+			c.Logger = NopLogger()
+			c.MaxClientsPerHost = limit
+			c.MaxClients = 64
+		},
+		listener: func(inner net.Listener) net.Listener { ln.Listener = inner; return ln },
 	})
 	var over atomic.Bool
 	stop := make(chan struct{})
@@ -131,13 +154,17 @@ func TestServerMaxClientsPerHost_Churn(t *testing.T) {
 			time.Sleep(100 * time.Microsecond)
 		}
 	}()
-	var served, dialled atomic.Int64
+	var served, dialled, dialErrs atomic.Int64
 	var wg sync.WaitGroup
 	for range peers {
 		wg.Go(func() {
 			for range rounds {
 				conn, err := net.Dial("tcp", p.hostPort)
 				if err != nil {
+					// Under load a dial can fail on the client after the
+					// server accepted the connection: the server's own
+					// count of accepted connections is what is accounted.
+					dialErrs.Add(1)
 					continue
 				}
 				dialled.Add(1)
@@ -158,9 +185,27 @@ func TestServerMaxClientsPerHost_Churn(t *testing.T) {
 		t.Errorf("more than %d connections of one host were served at once", limit)
 	}
 	e2eEventually(t, "every connection to end", func() bool { return p.conns() == 0 })
-	e2eEventually(t, "every close to be reported", func() bool {
-		return int64(len(m.reasonsSnapshot())+len(m.rejections())) == dialled.Load()
-	})
+	// Every connection the server accepted is reported closed or rejected,
+	// or its refusal is counted as dropped: since v1.27.0 the accept loop's
+	// refusals are delivered by a goroutine of their own, and those beyond
+	// the 64 that wait for it are counted, not reported. A burst of refusals
+	// faster than that goroutine runs (a busy machine) drops some.
+	accounted := func() (reported, rejected int, dropped uint64, ok bool) {
+		reported, rejected = len(m.reasonsSnapshot()), len(m.rejections())
+		dropped = p.server.acceptLogDropped.Load()
+		return reported, rejected, dropped, int64(reported+rejected)+int64(dropped) == ln.accepted.Load()
+	}
+	deadline := time.Now().Add(e2eWait)
+	for _, _, _, ok := accounted(); !ok && time.Now().Before(deadline); _, _, _, ok = accounted() {
+		time.Sleep(time.Millisecond)
+	}
+	if reported, rejected, dropped, ok := accounted(); !ok {
+		t.Fatalf("not every connection accounted for: served %d, dialled %d (%d dials failed), accepted %d, closes reported %d, rejections reported %d, refusals dropped %d",
+			served.Load(), dialled.Load(), dialErrs.Load(), ln.accepted.Load(), reported, rejected, dropped)
+	}
+	if ln.accepted.Load() < dialled.Load() {
+		t.Errorf("%d connections accepted, fewer than the %d dialled", ln.accepted.Load(), dialled.Load())
+	}
 	if int64(len(m.reasonsSnapshot())) < served.Load() || served.Load() == 0 {
 		t.Errorf("%d served, %d closes reported", served.Load(), len(m.reasonsSnapshot()))
 	}
