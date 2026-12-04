@@ -1236,7 +1236,13 @@ type ServerConfig struct {
     // tcp+tls a connection whose TLS handshake has not completed counts too,
     // but when every slot is taken a new connection replaces the oldest one
     // still handshaking (preferring a host with more of them); a connection
-    // that completed its handshake is never closed to make room.
+    // that completed its handshake is never closed to make room. The
+    // replaced connection is closed and its handshake's context
+    // (tls.ClientHelloInfo.Context) cancelled; while a TLS callback or the
+    // signer of TLSServerCert still runs for it, it stays counted, apart
+    // from the slots: at most MaxClients such connections at once, beyond
+    // which a new connection is refused (RejectMaxClients) instead of
+    // replacing one (since v1.25.2).
     MaxClients uint
 
     // AllowClient, when set, is asked about every tcp and tcp+tls connection
@@ -2502,7 +2508,7 @@ type ConnectionMetrics interface {
 type RejectReason uint8
 
 const (
-    RejectMaxClients          RejectReason = iota + 1 // closed as soon as accepted: every MaxClients slot taken
+    RejectMaxClients          RejectReason = iota + 1 // closed as soon as accepted: every MaxClients slot taken, none replaceable
     RejectTLSHandshakeEvicted                         // tcp+tls: handshake not completed, closed to make room
     RejectNotAllowed                                  // closed as soon as accepted: ServerConfig.AllowClient refused it
     RejectPerHostLimit                                // closed as soon as accepted: its host had MaxClientsPerHost connections (v1.21.0)
@@ -2714,7 +2720,12 @@ On a server, `OnTLSHandshake` is called once for every admitted `tcp+tls`
 connection (not refused through `AllowClient`, `MaxClients` or
 `MaxClientsPerHost`) when its handshake ends: completed, failed, timed out
 after `TLSHandshakeTimeout`, or cut short by eviction or by the server
-stopping. It runs before `OnConnectionOpened`. On a client it is called for
+stopping. Eviction, the timeout, the server stopping and `CloseConnection`
+close the socket and cancel the handshake's context, which `GetCertificate`
+receives as `ClientHelloInfo.Context()`; a callback that does not return
+still holds its handshake until it does (since v1.25.2; up to v1.25.1 the
+handshake ran with `context.Background()`, and a connection replaced while a
+callback ran was no longer counted). It runs before `OnConnectionOpened`. On a client it is called for
 every handshake of a dial (`Open`, a re-dial, a pool connection), before the
 connection is used; it must not make requests on the same client.
 `PeerCertificates` are parsed afresh for each call from copies of their DER

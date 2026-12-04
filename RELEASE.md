@@ -1,6 +1,7 @@
 # go-modbus Releases
 
 ## v1.26.0
+## v1.25.2
 
 **Date:** 2026-12-04
 **Previous release:** v1.25.1
@@ -25,6 +26,20 @@ A behaviour change in a minor, as the fix of a deadlock (otfabric/engineering `a
 ### Documentation
 
 - API.md § 2.2 (`Close` is bounded), the delivery of `ClientConnectionMetrics`; `Client.Close`; TESTING.md (L10); docs/upgrading.md (new).
+Runs the TLS handshake of a `tcp+tls` server with a context that ends, and keeps a connection replaced during its handshake counted until its handshake has ended: finding MB-2 of the policy 1.8 review of go-modbus (otfabric/engineering `audit/reviews/policy-1.8/go-modbus.md`; CONC-R02). This release closes MB-2. MB-1, MB-3, MB-4, MB-5 and MB-7 stay open; the repository's policy pin stays at 1.7. Nothing in the exported API changes.
+
+### Fixed
+
+- The server ran the TLS handshake with `Handshake()`, so the context that `GetCertificate` receives (`tls.ClientHelloInfo.Context()`) never ended. It now runs `HandshakeContext` with the connection's context bounded by `TLSHandshakeTimeout`: it ends when the connection is replaced to make room for a newer one (cause matching `ErrConnectionEnded`), when the server stops (`ErrServerStopped`), when `CloseConnection` closes it, and at the timeout. A handshake that ends at `TLSHandshakeTimeout` is still reported with an error matching `os.ErrDeadlineExceeded`. A connection that `CloseConnection` closed before its handshake began does not begin it: no TLS callback runs for it, and `OnTLSHandshake` reports it failed with `ErrConnectionClosed` (up to v1.25.1 the handshake ran on the closed socket and failed). API.md said a replaced handshake was cut short; for a callback that does not return, it now is as far as the callback allows.
+- A `tcp+tls` connection replaced while its handshake was still in a TLS callback or in the signer of `TLSServerCert` was no longer counted, so such handshakes were not bounded by `MaxClients`. Such a connection now stays counted, apart from the `MaxClients` slots, until its goroutine ends; at most `MaxClients` of them at once, beyond which a new connection is refused (`RejectMaxClients`) instead of replacing one. The account is kept on the `Server`, across `Shutdown` and `Start`. A handshake that ends when its socket is closed (the usual case) is uncounted at once, as before.
+
+### Tests
+
+- Under `testing/synctest`, with a `GetCertificate` and a `VerifyConnection` that block: the handshake's context ends on replacement, stop and timeout (C1); with `MaxClients` 2 and ten connections, four callbacks run, two connections are replaced and six refused, and once the callbacks return the account is empty (C5); a `Shutdown` whose context ends while callbacks run returns at its end, and a server started again still counts them (C6, C11). At v1.25.1 these tests fail. A connection replaced, or closed by `CloseConnection`, before its handshake began runs no TLS callback and is reported failed with its cause (`TestServerTLSHandshake_ReplacedBeforeContext`; `TestHandlerContextCause_ClosedBeforeContext`, rewritten: it asked the `ConnectionAuthorizer` of a connection whose handshake ran on an open in-memory socket).
+
+### Documentation
+
+- API.md (`MaxClients`, `RejectMaxClients`, `OnTLSHandshake`), `ServerConfig.MaxClients`, `RejectMaxClients`, TESTING.md (L5).
 
 ---
 

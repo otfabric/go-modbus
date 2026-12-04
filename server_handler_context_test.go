@@ -10,6 +10,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -522,14 +523,26 @@ func (h *ctxHandler) HandleHoldingRegisters(ctx context.Context, req *HoldingReg
 
 // A connection that CloseConnection closed before its goroutine made its
 // context starts with that context cancelled, with ErrConnectionClosed: the
-// ConnectionAuthorizer of a tcp+tls connection sees it.
+// TLS handshake of a tcp+tls connection runs with it (since v1.25.2), so it
+// does not begin, no TLS callback runs, the handshake is reported failed with
+// that cause, and the ConnectionAuthorizer is not asked.
 func TestHandlerContextCause_ClosedBeforeContext(t *testing.T) {
 	pki := e2ePKI(t)
-	causes := make(chan error, 1)
+	var called atomic.Bool
+	rec := &secRecorder{}
 	ms, err := NewServer(&ServerConfig{
 		URL: "tcp+tls://127.0.0.1:0", TLSServerCert: &pki.serverCert, TLSClientCAs: pki.ca.pool, Logger: NopLogger(),
-		ConnectionAuthorizer: ConnectionAuthorizerFunc(func(ctx context.Context, _ TLSHandshakeInfo) error {
-			causes <- context.Cause(ctx)
+		Metrics: rec,
+		ConfigureTLS: TLSConfigurerFunc(func(c *tls.Config) error {
+			cert := c.Certificates[0]
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				called.Store(true)
+				return &cert, nil
+			}
+			return nil
+		}),
+		ConnectionAuthorizer: ConnectionAuthorizerFunc(func(context.Context, TLSHandshakeInfo) error {
+			called.Store(true)
 			return nil
 		}),
 	}, holdingOne())
@@ -545,26 +558,15 @@ func TestHandlerContextCause_ClosedBeforeContext(t *testing.T) {
 	sc.closed.Store(true)
 	ms.tcpClients, ms.tlsPending = []net.Conn{c1}, []net.Conn{c1}
 	ms.conns = map[ConnectionID]*serverConn{7: sc}
-	go func() {
-		cl := tls.Client(c2, &tls.Config{
-			Certificates: []tls.Certificate{pki.clientCert}, RootCAs: pki.ca.pool,
-			ServerName: "localhost", MinVersion: tls.VersionTLS12,
-		})
-		if cl.Handshake() == nil {
-			// Read until the server closes, so that its close_notify does not
-			// wait on the pipe.
-			_, _ = io.Copy(io.Discard, cl)
-		}
-	}()
 	run.wg.Add(1)
 	ms.handleTCPClient(run, c1, 7, sc)
-	select {
-	case c := <-causes:
-		if c != ErrConnectionClosed {
-			t.Errorf("cause %v, want ErrConnectionClosed", c)
-		}
-	default:
-		t.Fatal("the authorizer was not asked")
+	if called.Load() {
+		t.Error("a TLS callback or the authorizer ran for a closed connection")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.handshakes) != 1 || rec.handshakes[0].Err != ErrConnectionClosed {
+		t.Fatalf("handshakes reported = %+v, want one failed with ErrConnectionClosed", rec.handshakes)
 	}
 }
 

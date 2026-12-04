@@ -275,8 +275,9 @@ type RejectReason uint8
 const (
 	// RejectMaxClients is a connection the server closed as soon as it was
 	// accepted, because every ServerConfig.MaxClients slot was taken: by
-	// connections that completed their TLS handshake on tcp+tls, by any
-	// connection on tcp.
+	// connections that completed their TLS handshake on tcp+tls, or that
+	// could not be replaced (see ServerConfig.MaxClients), by any connection
+	// on tcp.
 	RejectMaxClients RejectReason = iota + 1
 	// RejectTLSHandshakeEvicted is a tcp+tls connection whose TLS handshake had
 	// not completed, closed to make room for a newer connection (see

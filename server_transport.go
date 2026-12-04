@@ -169,6 +169,7 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 		var sc *serverConn
 		var evicted net.Conn
 		var evictedID ConnectionID
+		var evictedCancel context.CancelCauseFunc
 		ms.lock.Lock()
 		// ms.run != run once the server has been stopped (and maybe started again).
 		if ms.started && ms.run == run {
@@ -176,8 +177,11 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 			if ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost {
 				// Refused before MaxClients is looked at: it evicts nobody.
 				perHost = true
-			} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS {
-				evicted, evictedID = ms.evictPendingTLSLocked(host)
+			} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS &&
+				ms.evictedHandshakes < ms.conf.MaxClients {
+				// A connection closed to make room stays counted until its
+				// goroutine ends: at the bound, a new connection is refused.
+				evicted, evictedID, evictedCancel = ms.evictPendingTLSLocked(host)
 			}
 			if perHost {
 				refused = true
@@ -215,6 +219,10 @@ func (ms *Server) acceptLoop(run *serverRun, share *runShare, held *heldConn) {
 			ms.logger.Warningf("max. number of concurrent connections reached, "+
 				"closing %v (TLS handshake not completed) for %v",
 				addr, sock.RemoteAddr())
+			if evictedCancel != nil {
+				// Ends the handshake's context, which its callbacks see.
+				evictedCancel(errHandshakeEvicted)
+			}
 			_ = evicted.Close()
 			ms.reportRejected(share, evicted, evictedID, RejectTLSHandshakeEvicted)
 		}
@@ -279,19 +287,32 @@ func (ms *Server) hostClientsLocked(host string) uint {
 // mostly displace one another rather than clients from other hosts. A host
 // that already has as many pending connections as any other displaces its own
 // oldest one; a host with fewer displaces the oldest of a host with more.
-// It also returns the victim's ConnectionID. ms.lock must be held.
-func (ms *Server) evictPendingTLSLocked(host string) (net.Conn, ConnectionID) {
+// It also returns the victim's ConnectionID, and the function that cancels
+// its context (nil when its goroutine has not made it yet: the goroutine
+// then cancels it itself). The victim stays counted in evictedHandshakes
+// until its goroutine ends. ms.lock must be held.
+func (ms *Server) evictPendingTLSLocked(host string) (net.Conn, ConnectionID, context.CancelCauseFunc) {
 	i := pickPendingVictim(ms.tlsPending, host)
 	if i < 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 	victim := ms.tlsPending[i]
 	id := ms.pendingIDs[victim]
 	ms.dropPendingLocked(victim)
 	ms.removeTCPClientLocked(victim)
+	var cancel context.CancelCauseFunc
+	if sc := ms.conns[id]; sc != nil {
+		sc.evicted = true
+		cancel = sc.cancel
+		ms.evictedHandshakes++
+	}
 	delete(ms.conns, id)
-	return victim, id
+	return victim, id, cancel
 }
+
+// errHandshakeEvicted is the cause of the context of a connection closed
+// during its TLS handshake to make room for a newer one.
+var errHandshakeEvicted = fmt.Errorf("%w: closed during its TLS handshake to make room for a newer connection", ErrConnectionEnded)
 
 // pickPendingVictim returns the index in pending (oldest first) of the
 // connection evictPendingTLSLocked removes for a new connection from host, -1
@@ -382,6 +403,15 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	share := ms.join(run, nil)
 	defer share.done()
 	defer ms.leave(run)
+	// A connection closed to make room for a newer one is counted until its
+	// goroutine ends (see evictPendingTLSLocked).
+	defer func() {
+		ms.lock.Lock()
+		if sc.evicted {
+			ms.evictedHandshakes--
+		}
+		ms.lock.Unlock()
+	}()
 
 	connCtx, connCancel := context.WithCancelCause(run.ctx)
 	// A connection that ends without an earlier cause (a failed handshake,
@@ -392,6 +422,11 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	if sc.closed.Load() {
 		// Closed by Server.CloseConnection before its context existed.
 		connCancel(ErrConnectionClosed)
+	}
+	if sc.evicted {
+		// Closed to make room for a newer connection before its context
+		// existed.
+		connCancel(errHandshakeEvicted)
 	}
 	ms.lock.Unlock()
 	st := connState{id: id, localAddr: addrString(sock.LocalAddr()), run: run, share: share, sc: sc}
@@ -430,7 +465,7 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 
 	case modbusTCPOverTLS:
 		start := time.Now()
-		hs, clientRole, roleErr, err := ms.startTLS(sock)
+		hs, clientRole, roleErr, err := ms.startTLS(connCtx, sock)
 		tlsSock = hs
 		handshakeTime := time.Since(start)
 		ms.reportTLSHandshake(id, sock, tlsSock, handshakeTime, clientRole, roleErr, err)
@@ -1208,13 +1243,27 @@ func (ms *Server) dispatchRequest(ctx context.Context, req *adu.Request, txnID u
 // startTLS performs a TLS handshake with client authentication. roleErr is
 // the error of a Modbus Role extension that could not be used (clientRole is
 // then empty). tlsSock is nil when the handshake could not be started.
-func (ms *Server) startTLS(tcpSock net.Conn) (
+//
+// The handshake's context, which its callbacks receive
+// (tls.ClientHelloInfo.Context), is ctx, the connection's, bounded by
+// TLSHandshakeTimeout: it ends when the server stops, when the connection is
+// closed to make room for a newer one, or by CloseConnection, and at the
+// timeout.
+func (ms *Server) startTLS(ctx context.Context, tcpSock net.Conn) (
 	tlsSock *tls.Conn, clientRole string, roleErr error, err error) {
 
-	err = tcpSock.SetDeadline(time.Now().Add(ms.conf.TLSHandshakeTimeout))
+	if ctx.Err() != nil {
+		// Closed before the handshake began: no callback runs for it.
+		err = context.Cause(ctx)
+		return
+	}
+	deadline := time.Now().Add(ms.conf.TLSHandshakeTimeout)
+	err = tcpSock.SetDeadline(deadline)
 	if err != nil {
 		return
 	}
+	hsCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	tlsSock = tls.Server(tcpSock, ms.tlsConfig)
 
@@ -1223,8 +1272,12 @@ func (ms *Server) startTLS(tcpSock net.Conn) (
 	// ServerConfig.ConfigureTLS installed.
 	err = ms.call("TLS handshake", func() string {
 		return fmt.Sprintf("TLS handshake with %s did not return normally", tcpSock.RemoteAddr())
-	}, tlsSock.Handshake)
+	}, func() error { return tlsSock.HandshakeContext(hsCtx) })
 	if err != nil {
+		if hsCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			// The timeout: reported as the socket deadline reports it.
+			err = fmt.Errorf("TLS handshake not completed within %v: %w", ms.conf.TLSHandshakeTimeout, os.ErrDeadlineExceeded)
+		}
 		return
 	}
 
