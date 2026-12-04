@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -457,6 +458,15 @@ type Server struct {
 	tcpListener net.Listener
 	stopCancel  context.CancelCauseFunc
 	stopCtx     context.Context
+
+	// listen opens the listener of Start; nil is net.Listen. Tests replace it
+	// with an in-memory listener.
+	listen func(network, address string) (net.Listener, error)
+
+	// abandonedCloses counts the closes of client connections that a
+	// Shutdown gave up on when its context ended: TLS connections whose
+	// close_notify had not been written, whose sockets it then closed.
+	abandonedCloses atomic.Uint64
 }
 
 // serverRun groups what belongs to one Start..Stop cycle. Every goroutine of a
@@ -639,7 +649,11 @@ func (ms *Server) Start() (err error) {
 
 	switch ms.transportType {
 	case modbusTCP, modbusTCPOverTLS:
-		run.listener, err = net.Listen("tcp", ms.conf.URL)
+		listen := ms.listen
+		if listen == nil {
+			listen = net.Listen
+		}
+		run.listener, err = listen("tcp", ms.conf.URL)
 		if err != nil {
 			run.cancel(ErrServerStopped)
 			return
@@ -671,6 +685,14 @@ func (ms *Server) Start() (err error) {
 // If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use
 // Stop() as a convenience wrapper that waits indefinitely.
 //
+// The client sockets are closed without the server's lock and concurrently:
+// the close of a tcp+tls connection first sends close_notify, which a peer
+// that does not read holds for up to the 5 s write deadline crypto/tls sets,
+// and n such peers cost one such wait, not n. When ctx ends first, Shutdown
+// closes the sockets under the TLS connections whose close_notify has not
+// been sent, and returns ctx.Err(); the peer then sees the connection end
+// without close_notify.
+//
 // Only the first Shutdown or Stop of a Start..Stop cycle waits. A call made
 // while that one is still waiting, or after it returned because its context
 // ended, finds the server stopped and returns nil at once, although handler
@@ -699,17 +721,20 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	run.cancel(ErrServerStopped)
 
 	listenErr := run.listener.Close()
-	for _, sock := range ms.tcpClients {
-		_ = sock.Close()
-	}
+	socks := slices.Clone(ms.tcpClients)
 	own := run.goroutines[caller]
 	ms.lock.Unlock()
+
+	// The sockets are closed outside the lock: the close of a TLS connection
+	// writes close_notify, which waits for a peer that does not read.
+	closing := closeClients(socks)
 
 	if own != nil {
 		// Called from the application's code on one of the cycle's goroutines:
 		// do not wait for it.
 		own.release()
 		if err := ctx.Err(); err != nil {
+			ms.abandonCloses(closing)
 			return err
 		}
 	}
@@ -721,10 +746,87 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	}()
 
 	select {
+	case <-closing.done:
+	case <-ctx.Done():
+		ms.abandonCloses(closing)
+		return ctx.Err()
+	}
+	select {
 	case <-done:
 		return listenErr
 	case <-ctx.Done():
+		ms.abandonCloses(closing)
 		return ctx.Err()
+	}
+}
+
+// clientsClosing is the close of the client sockets Shutdown found.
+type clientsClosing struct {
+	// tls are the TLS connections, closed concurrently; ended[i] is set when
+	// the Close of tls[i] has returned.
+	tls   []*tls.Conn
+	ended []atomic.Bool
+	// pending counts the closes that have not returned; done is closed when
+	// it reaches zero.
+	pending atomic.Int64
+	done    chan struct{}
+}
+
+// closeClients closes socks, the client sockets of a server that is shutting
+// down, and returns their closing, which is done once all have closed.
+//
+// A TCP socket, or one whose TLS handshake has not completed, closes at once.
+// A TLS connection first sends close_notify, which crypto/tls bounds with a
+// write deadline of 5 s, and which a peer that does not read holds for all of
+// that time: each TLS connection is closed on a goroutine of its own, so that
+// n such peers cost the shutdown one bound, not n of them.
+func closeClients(socks []net.Conn) *clientsClosing {
+	c := &clientsClosing{done: make(chan struct{})}
+	for _, sock := range socks {
+		if tc, ok := sock.(*tls.Conn); ok {
+			c.tls = append(c.tls, tc)
+			continue
+		}
+		_ = sock.Close()
+	}
+	c.ended = make([]atomic.Bool, len(c.tls))
+	c.pending.Store(int64(len(c.tls)))
+	if len(c.tls) == 0 {
+		close(c.done)
+	}
+	for i, tc := range c.tls {
+		go func() {
+			_ = tc.Close()
+			c.ended[i].Store(true)
+			if c.pending.Add(-1) == 0 {
+				close(c.done)
+			}
+		}()
+	}
+	return c
+}
+
+// abandon ends the closes that are still running when the Shutdown context
+// ends: it closes the socket under every TLS connection of c, which ends a
+// close_notify still waiting for its peer (the connection's own goroutine
+// may be the one sending it) at once, and returns the number of closes of c
+// that had not returned.
+func (c *clientsClosing) abandon() int {
+	n := 0
+	for i, tc := range c.tls {
+		if !c.ended[i].Load() {
+			n++
+		}
+		_ = tc.NetConn().Close()
+	}
+	return n
+}
+
+// abandonCloses abandons the closes of c that are still running and counts
+// them in abandonedCloses.
+func (ms *Server) abandonCloses(c *clientsClosing) {
+	if n := c.abandon(); n > 0 {
+		ms.abandonedCloses.Add(uint64(n))
 	}
 }
 

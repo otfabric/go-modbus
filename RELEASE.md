@@ -1,5 +1,30 @@
 # go-modbus Releases
 
+## v1.25.1
+
+**Date:** 2026-12-04
+**Previous release:** v1.25.0
+
+Bounds the socket closes of `Server.Shutdown` by its context: finding MB-6 of the policy 1.8 review of go-modbus (otfabric/engineering `audit/reviews/policy-1.8/go-modbus.md`; CONC-R02, lifecycle). This release closes MB-6. It does not address the other findings of that review (MB-1 to MB-5, MB-7), which stay open; the repository's policy pin stays at 1.7. Nothing changes on the wire for a peer that reads, and nothing in the exported API changes.
+
+### Fixed
+
+- `Shutdown(ctx)` closed the client sockets one after another while holding the server's lock. The close of a `tcp+tls` connection first sends `close_notify`, which `crypto/tls` bounds with a 5 s write deadline and which a peer that does not read holds for all of it: with n such peers, `Shutdown` returned up to n × 5 s after its context had ended, against its documentation ("If ctx expires before all handlers finish, Shutdown returns ctx.Err()"), and the accept loop, `CloseConnection` and the connections' own goroutines waited for the lock meanwhile. The sockets are now copied under the lock and closed after it is released, each TLS connection on a goroutine of its own, so that n such peers cost one bound. When the context ends first, `Shutdown` closes the sockets under the TLS connections whose `close_notify` has not been sent, which ends those closes at once, counts them, and returns `ctx.Err()`. `Stop` still waits for every close; it now takes at most one `close_notify` bound for all peers together.
+
+### Changed
+
+- A peer whose connection a `Shutdown` closes after its context ended sees the connection end without `close_notify`. That includes a `Shutdown` called from a handler with the context it received, which is already done (API.md § 3.2): the closes are then not waited on. Up to v1.25.0 such a `Shutdown` sent `close_notify` to every peer first, waiting up to 5 s for each one that did not read.
+
+### Tests
+
+- On in-memory connections under `testing/synctest`, with a `tcp+tls` server and TLS peers that do not read after their handshake (L15): `Shutdown` with a 1 s context and four peers returns `context.DeadlineExceeded` at exactly 1 s, does not hold the server's lock while the closes wait, counts four abandoned closes, and leaves no goroutine of the server running (`TestServerL15_ShutdownWithTLSPeersThatDoNotRead`; at v1.25.0 the accept loop blocks on the server's lock while `Shutdown` waits in `close_notify`); `Stop` with four such peers returns after one 5 s bound (`TestServerL15_StopClosesTLSPeersConcurrently`); peers that read receive `close_notify` and nothing is abandoned (`TestServerShutdown_TLSPeersReceiveCloseNotify`).
+
+### Documentation
+
+- API.md § 3.2 (how `Shutdown` closes the sockets), ARCHITECTURE.md (what `Server.lock` is held for), TESTING.md (L15).
+
+---
+
 ## v1.25.0
 
 **Date:** 2026-11-30

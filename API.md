@@ -1353,7 +1353,16 @@ and the optional extensions of `Metrics` are found there, once
 accepting, cancels per-connection contexts, closes sockets, and blocks until the
 accept loop and all handler goroutines exit or `ctx` expires (returning
 `ctx.Err()`). `Stop()` is equivalent to `Shutdown(context.Background())` — it
-blocks indefinitely. A stopped server can be started again with `Start`. Since
+blocks indefinitely. Since v1.25.1 the client sockets are closed outside the
+server's lock and concurrently: a `tcp+tls` connection sends `close_notify`
+first, which a peer that does not read holds for up to the 5 s write deadline
+of `crypto/tls`, and several such peers cost one such wait, not one each. When
+`ctx` ends first, `Shutdown` closes the sockets under the TLS connections whose
+`close_notify` has not been sent and returns `ctx.Err()`; such a peer sees the
+connection end without `close_notify`. Up to v1.25.0 the sockets were closed one
+after another under the lock, so `Shutdown` could return up to 5 s per such
+peer after its context, and new connections and `CloseConnection` waited
+meanwhile. A stopped server can be started again with `Start`. Since
 v1.24.0 a request a client sent ahead, which the server read but had not
 dispatched when it stopped, is not dispatched after the stop, and a decision
 of `Authorizer` or `ConnectionAuthorizer` that allows after the stop refuses
