@@ -40,3 +40,10 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+// ID is called on the path of a client request: it must not allocate.
+func TestIDDoesNotAllocate(t *testing.T) {
+	if n := testing.AllocsPerRun(100, func() { _ = ID() }); n != 0 {
+		t.Errorf("ID allocates %v times, want 0", n)
+	}
+}

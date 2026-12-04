@@ -41,11 +41,13 @@ var ErrInvalidRole = errors.New("modbus: invalid Modbus Role extension")
 // is not served: OnConnectionOpened says which connections were.
 //
 // On a client, it is called for every handshake of a dial (Open, a re-dial,
-// a connection of the pool), on the goroutine that dials, after the
-// handshake and before the connection is used. As for AttemptMetrics, it must
-// not make requests on the same client.
+// a connection of the pool): for Open, on its goroutine, after the handshake;
+// for a dial during a request, once that request has let its connection go,
+// on its goroutine (see AttemptMetrics.OnRetryDial for a re-dial it stopped
+// waiting for). It may make requests on the same client. Since v1.29.0; up to
+// v1.28.0 it ran while the request held its connection.
 //
-// It must not block. A method that does not return normally is logged at
+// It must not block on a server. A method that does not return normally is logged at
 // error level with its stack, and the library goes on as if it had returned:
 // the handshake's outcome is not changed. On a server it may call Stop or
 // Shutdown (see RequestHandler).
@@ -248,10 +250,12 @@ type ProtocolViolation struct {
 // through the request's error, to ClientMetrics.OnError and
 // AttemptMetrics.OnAttempt, and not here.
 //
-// OnResponseAnomaly runs on the goroutine executing the request, while the
-// request holds its connection: like AttemptMetrics, it must not block and
-// must not make requests on the same client. One that does not return
-// normally is logged, and the request goes on as if it had returned.
+// OnResponseAnomaly runs on the goroutine executing the request, after the
+// attempt that met the anomaly, once the request has let its connection go:
+// like AttemptMetrics, one that blocks delays its own request only, and it may
+// make requests on the same client (since v1.29.0; up to v1.28.0 it ran while
+// the request held its connection). One that does not return normally is
+// logged, and the request goes on as if it had returned.
 type ResponseAnomalyMetrics interface {
 	OnResponseAnomaly(a ResponseAnomaly)
 }

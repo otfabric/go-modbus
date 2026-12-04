@@ -368,9 +368,10 @@ func TestEngine_CloseInterrupts(t *testing.T) {
 		if err := <-done; !errors.Is(err, protocol.ErrClientNotOpen) {
 			t.Errorf("request that was dialling during Close: %v, want ErrClientNotOpen", err)
 		}
-		if !late.isClosed() {
-			t.Error("the connection dialled during Close was not closed")
-		}
+		// The re-dial runs on a goroutine of its own, which the request
+		// stopped waiting for at Close (since v1.29.0): it closes the late
+		// connection when it returns.
+		waitFor(t, late.isClosed)
 	})
 }
 

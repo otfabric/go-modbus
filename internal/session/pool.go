@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/otfabric/go-modbus/internal/goid"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -36,6 +37,11 @@ type Pool[Req any, Res any] struct {
 	dial     func(ctx context.Context) (Transport[Req, Res], error)
 	// observe is told what happens to the pool's connections.
 	observe observer
+	// gate is the client's (see Gate); nil for a pool of its own. track: a
+	// request registers its goroutine with gate while it holds a slot (see
+	// Config.AppTransport).
+	gate  *Gate
+	track bool
 }
 
 // idleConn is an idle connection of the pool.
@@ -98,7 +104,7 @@ func newPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial
 			// close what we already opened and propagate the error
 			for _, c := range p.idle {
 				_ = c.t.Close()
-				observe.discarded(c.meta, true, DiscardOpenFailed, err)
+				observe.discarded(ctx, c.meta, true, DiscardOpenFailed, err)
 			}
 			return nil, err
 		}
@@ -119,50 +125,81 @@ func (p *Pool[Req, Res]) acquire(ctx context.Context) (Transport[Req, Res], erro
 
 // acquireConn is acquire that also returns the connection's identifier.
 func (p *Pool[Req, Res]) acquireConn(ctx context.Context) (Transport[Req, Res], uint64, error) {
+	t, id, unhold, err := p.acquireHeld(ctx)
+	if err == nil {
+		unhold()
+	}
+	return t, id, err
+}
+
+// acquireHeld is acquireConn for a request of the engine. A caller that runs
+// the client's transport code for a request (see Gate) gets
+// ErrReentrantRequest rather than wait for a slot. With track set, the caller's
+// goroutine is registered with the gate from the moment it has a slot (the
+// dial runs the application's code) until it calls unhold, once it has
+// released or discarded the connection.
+func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res], id uint64, unhold func(), err error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
-		return nil, 0, errPoolClosed
+		return nil, 0, nil, errPoolClosed
 	}
 
 	select {
 	case <-p.slots:
 	default:
+		if p.gate.reentrant() {
+			return nil, 0, nil, protocol.ErrReentrantRequest
+		}
 		// pool is at capacity — wait for a slot, shutdown, or ctx cancellation
 		select {
 		case <-p.slots:
 		case <-p.done:
-			return nil, 0, errPoolClosed
+			return nil, 0, nil, errPoolClosed
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return nil, 0, nil, ctx.Err()
 		}
+	}
+
+	unhold = nop
+	if p.track {
+		gid := goid.ID()
+		p.gate.hold(gid)
+		unhold = func() { p.gate.release(gid) }
+	}
+	fail := func(err error) (Transport[Req, Res], uint64, func(), error) {
+		unhold()
+		p.slots <- struct{}{}
+		return nil, 0, nil, err
 	}
 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		p.slots <- struct{}{}
-		return nil, 0, errPoolClosed
+		return fail(errPoolClosed)
 	}
 	if len(p.idle) > 0 {
 		c := p.idle[0]
 		p.idle = p.idle[1:]
 		p.inUse[c.t] = &connUse{meta: c.meta}
 		p.mu.Unlock()
-		return c.t, c.meta.id, nil
+		return c.t, c.meta.id, unhold, nil
 	}
 	p.mu.Unlock()
 
 	// The slot is held while dialling, so the pool never exceeds maxConns.
-	t, meta, err := dialConn(ctx, p.dial, p.observe, OriginOnDemand, true)
+	dctx := ctx
+	if p.gate != nil {
+		dctx = p.gate.mark(ctx)
+	}
+	t, meta, err := dialConn(dctx, p.dial, p.observe, OriginOnDemand, true)
 	if err == nil && t == nil {
 		// A dial function that reports success without a transport.
 		err = protocol.ErrClientNotOpen
 	}
 	if err != nil {
-		p.slots <- struct{}{}
-		return nil, 0, mapDialTimeout(err)
+		return fail(mapDialTimeout(err))
 	}
 
 	p.mu.Lock()
@@ -170,14 +207,17 @@ func (p *Pool[Req, Res]) acquireConn(ctx context.Context) (Transport[Req, Res], 
 		// CloseAll ran while we were dialling: nobody else will close this one.
 		p.mu.Unlock()
 		_ = t.Close()
-		p.observe.closed(meta, true)
-		p.slots <- struct{}{}
-		return nil, 0, errPoolClosed
+		p.observe.closed(ctx, meta, true)
+		return fail(errPoolClosed)
 	}
 	p.inUse[t] = &connUse{meta: meta}
 	p.mu.Unlock()
-	return t, meta.id, nil
+	return t, meta.id, unhold, nil
 }
+
+// nop is the unhold of acquireHeld without track: a function literal there
+// would be allocated on every request, the method being generic.
+func nop() {}
 
 // release returns a healthy transport to the idle pool, or closes it if the pool
 // is closed or the transport was not handed out by acquire.
@@ -206,19 +246,20 @@ func (p *Pool[Req, Res]) release(t Transport[Req, Res]) {
 // discard closes an unhealthy transport and frees its slot so that a
 // replacement can be dialled, by this caller's next acquire or by a waiter.
 func (p *Pool[Req, Res]) discard(t Transport[Req, Res]) {
-	p.discardFor(t, DiscardTransportError, nil)
+	p.discardFor(context.Background(), t, DiscardTransportError, nil)
 }
 
 // discardFor is discard that reports the connection discarded for reason and
-// err, unless CloseAll already reported it closed.
-func (p *Pool[Req, Res]) discardFor(t Transport[Req, Res], reason DiscardReason, err error) {
+// err, unless CloseAll already reported it closed, through the Recorder of
+// ctx when it carries one.
+func (p *Pool[Req, Res]) discardFor(ctx context.Context, t Transport[Req, Res], reason DiscardReason, err error) {
 	p.mu.Lock()
 	use, owned := p.inUse[t]
 	delete(p.inUse, t)
 	p.mu.Unlock()
 	_ = t.Close()
 	if owned && !use.shut {
-		p.observe.discarded(use.meta, true, reason, err)
+		p.observe.discarded(ctx, use.meta, true, reason, err)
 	}
 	// A transport that was not handed out by acquire holds no slot.
 	if owned {
@@ -243,7 +284,7 @@ func (p *Pool[Req, Res]) Execute(ctx context.Context, req Req) (Res, error) {
 
 	res, err := t.ExecuteRequest(ctx, req)
 	if err != nil {
-		p.discardFor(t, DiscardTransportError, err)
+		p.discardFor(ctx, t, DiscardTransportError, err)
 		return res, err
 	}
 
@@ -259,7 +300,7 @@ func (p *Pool[Req, Res]) Execute(ctx context.Context, req Req) (Res, error) {
 func (p *Pool[Req, Res]) CloseAll() error {
 	closed, err := p.closeAll()
 	for _, m := range closed {
-		p.observe.closed(m, true)
+		p.observe.closed(context.Background(), m, true)
 	}
 	return err
 }

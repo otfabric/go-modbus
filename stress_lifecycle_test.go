@@ -254,7 +254,15 @@ func TestStressCloseDuringRetryBackoff(t *testing.T) {
 				t.Fatalf("round %d: the retrying request did not return %v after Close\n%s", round, time.Since(start), chaosAllStacks())
 			}
 			// Close won: nothing may be dialled afterwards (counted on the client side,
-			// by its AttemptMetrics), and no connection may be left behind.
+			// by its AttemptMetrics), and no connection may be left behind. A re-dial
+			// that began before Close runs on a goroutine of its own, which Close
+			// cancels: it is reported when it ends, which may be after the request
+			// returned.
+			// (Reported right after it ends: let that happen.)
+			if !chaosEventually(2*time.Second, func() bool { return !client.Info().AbandonedDial }) {
+				t.Fatalf("round %d: a re-dial still runs 2s after Close", round)
+			}
+			time.Sleep(backoff)
 			dials := metrics.dials.Load()
 			time.Sleep(2 * backoff)
 			if n := metrics.dials.Load(); n != dials {

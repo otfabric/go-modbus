@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT
+
+package session
+
+import (
+	"context"
+	"errors"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/protocol"
+)
+
+// funcObserver is an AttemptObserver of two functions, each optional.
+type funcObserver struct {
+	attempt func(attempt int, err error)
+	redial  func(attempt int, err error)
+}
+
+func (o funcObserver) OnAttempt(_ uint8, _ byte, attempt int, _ time.Duration, err error) {
+	if o.attempt != nil {
+		o.attempt(attempt, err)
+	}
+}
+
+func (o funcObserver) OnRetryDial(attempt int, _ time.Duration, err error) {
+	if o.redial != nil {
+		o.redial(attempt, err)
+	}
+}
+
+func isoReq() *adu.Request { return &adu.Request{UnitID: 1, FunctionCode: 0x03} }
+
+func openEngine(t *testing.T, cfg Config) *Engine {
+	t.Helper()
+	e := NewEngine(cfg)
+	if err := e.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	return e
+}
+
+// With Defer, the observers run once the request has released the turn: one
+// that makes a request on the same engine gets it served.
+func TestEngine_DeferDeliversAfterTheTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var e *Engine
+		var started bool
+		var nested []error
+		var events []ConnEventKind
+		e = openEngine(t, Config{
+			Dial:  func(context.Context) (aduTransport, error) { return &mockTransport{}, nil },
+			Defer: true,
+			Connections: func(ev ConnEvent) {
+				events = append(events, ev.Kind)
+			},
+			Attempts: funcObserver{attempt: func(int, error) {
+				if started {
+					return
+				}
+				started = true
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_, err := e.Execute(ctx, isoReq())
+				nested = append(nested, err)
+			}},
+		})
+		if _, err := e.Execute(context.Background(), isoReq()); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(nested) != 1 || nested[0] != nil {
+			t.Fatalf("request from OnAttempt: %v, want served", nested)
+		}
+		if len(events) != 1 || events[0] != ConnDialed {
+			t.Errorf("events %v, want the dial of Open", events)
+		}
+	})
+}
+
+// A transport that ends the request's goroutine (runtime.Goexit) while the
+// request holds the turn: the turn is released all the same.
+func TestEngine_GoexitWhileHoldingTheTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		e := openEngine(t, Config{
+			Defer: true,
+			Dial: func(context.Context) (aduTransport, error) {
+				return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+					if calls.Add(1) == 1 {
+						runtime.Goexit()
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			_, _ = e.Execute(context.Background(), isoReq())
+		}()
+		<-exited
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := e.Execute(ctx, isoReq()); err != nil {
+			t.Fatalf("request after the goroutine exited: %v, want served", err)
+		}
+	})
+}
+
+// A request made with the context of a dial, or on the goroutine of a dial,
+// fails at once with ErrReentrantRequest instead of waiting for that dial.
+func TestEngine_RequestFromTheRedialFailsAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func(dial context.Context) context.Context
+	}{
+		{"dial context", func(dial context.Context) context.Context { return dial }},
+		{"dial goroutine", func(context.Context) context.Context { return context.Background() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var e *Engine
+				var dials atomic.Int32
+				var nested error
+				fail := atomic.Bool{}
+				e = openEngine(t, Config{
+					Dial: func(ctx context.Context) (aduTransport, error) {
+						if dials.Add(1) == 2 {
+							start := time.Now()
+							_, nested = e.Execute(tc.ctx(ctx), isoReq())
+							if d := time.Since(start); d != 0 {
+								t.Errorf("nested request took %v, want no wait", d)
+							}
+						}
+						return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+							if fail.Load() {
+								return nil, errors.New("link down")
+							}
+							return &adu.Response{UnitID: req.UnitID}, nil
+						}}, nil
+					},
+				})
+				fail.Store(true)
+				_, _ = e.Execute(context.Background(), isoReq())
+				fail.Store(false)
+				if _, err := e.Execute(context.Background(), isoReq()); err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if !errors.Is(nested, protocol.ErrReentrantRequest) {
+					t.Fatalf("request from the dial: %v, want ErrReentrantRequest", nested)
+				}
+			})
+		})
+	}
+}
+
+// With AppTransport, a request made from the transport of the request that
+// holds the turn fails at once, and the connection that request then drops is
+// closed after the turn has been released, also the one a retry drops.
+func TestEngine_AppTransport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var e *Engine
+		var nested []error
+		var closedWithTurn []bool
+		errTransient := errors.New("transient")
+		var n atomic.Int32
+		e = openEngine(t, Config{
+			AppTransport: true,
+			Retry:        fixedRetry{max: 1},
+			Broken:       func(err error) bool { return !errors.Is(err, errTransient) },
+			Dial: func(context.Context) (aduTransport, error) {
+				return &mockTransport{
+					execFn: func(ctx context.Context, req *adu.Request) (*adu.Response, error) {
+						if n.Add(1) == 1 {
+							return nil, errTransient
+						}
+						_, err := e.Execute(ctx, isoReq())
+						nested = append(nested, err)
+						return nil, err
+					},
+					closeFn: func() error {
+						closedWithTurn = append(closedWithTurn, len(e.turn) > 0)
+						return nil
+					},
+				}, nil
+			},
+		})
+		_, err := e.Execute(context.Background(), isoReq())
+		if !errors.Is(err, protocol.ErrReentrantRequest) {
+			t.Fatalf("Execute: %v, want the nested request's ErrReentrantRequest", err)
+		}
+		if len(nested) != 1 || !errors.Is(nested[0], protocol.ErrReentrantRequest) {
+			t.Fatalf("nested: %v, want ErrReentrantRequest", nested)
+		}
+		// The retry dropped the first connection, the reentrant error the
+		// second.
+		if len(closedWithTurn) != 2 || closedWithTurn[0] || closedWithTurn[1] {
+			t.Fatalf("closed with the turn held: %v, want two closes without it", closedWithTurn)
+		}
+		if e.gate.held.Load() != 0 {
+			t.Errorf("%d goroutines still registered", e.gate.held.Load())
+		}
+	})
+}
+
+// With AppTransport, a request made from the transport of a pooled request
+// gets a free slot; once every slot is held by the requests of that chain,
+// the next one fails at once instead of waiting for a slot its caller holds.
+func TestEngine_AppTransportPoolFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slots = 2
+		var e *Engine
+		var depth int
+		var nested []error
+		e = openEngine(t, Config{
+			UsePool:      true,
+			MaxConns:     slots,
+			AppTransport: true,
+			Dial: func(context.Context) (aduTransport, error) {
+				return &mockTransport{execFn: func(ctx context.Context, req *adu.Request) (*adu.Response, error) {
+					if depth < slots {
+						depth++
+						_, err := e.Execute(ctx, isoReq())
+						nested = append(nested, err)
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		if _, err := e.Execute(context.Background(), isoReq()); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		// Innermost first: the third request of the chain found both slots
+		// held by its callers; the second got the free one.
+		if len(nested) != 2 || !errors.Is(nested[0], protocol.ErrReentrantRequest) || nested[1] != nil {
+			t.Fatalf("nested: %v, want [ErrReentrantRequest <nil>]", nested)
+		}
+		if e.gate.held.Load() != 0 {
+			t.Errorf("%d goroutines still registered", e.gate.held.Load())
+		}
+	})
+}
+
+// A request made on the goroutine of a re-dial that no request waits for any
+// more takes the free turn, and then fails at once instead of waiting for the
+// dial it runs in.
+func TestEngine_RequestFromAnAbandonedRedial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var e *Engine
+		var dials atomic.Int32
+		abandoned := make(chan struct{})
+		nested := make(chan error, 1)
+		fail := atomic.Bool{}
+		e = openEngine(t, Config{
+			DialBound: time.Second,
+			Dial: func(context.Context) (aduTransport, error) {
+				if dials.Add(1) == 2 {
+					<-abandoned
+					_, err := e.Execute(context.Background(), isoReq())
+					nested <- err
+				}
+				return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+					if fail.Load() {
+						return nil, errors.New("link down")
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		fail.Store(true)
+		_, _ = e.Execute(context.Background(), isoReq())
+		fail.Store(false)
+		if _, err := e.Execute(context.Background(), isoReq()); !errors.Is(err, protocol.ErrRequestTimedOut) {
+			t.Fatalf("Execute: %v, want ErrRequestTimedOut at the bound", err)
+		}
+		close(abandoned)
+		start := time.Now()
+		if err := <-nested; !errors.Is(err, protocol.ErrReentrantRequest) || time.Since(start) != 0 {
+			t.Fatalf("request from the dial: %v after %v, want ErrReentrantRequest at once", err, time.Since(start))
+		}
+		synctest.Wait()
+		if _, err := e.Execute(context.Background(), isoReq()); err != nil {
+			t.Fatalf("request after the dial returned: %v, want its connection used", err)
+		}
+	})
+}
+
+// A request waits for a re-dial no longer than DialBound; the dial goes on,
+// the next request waits for that one rather than start another, and uses its
+// connection once it brings one.
+func TestEngine_DialBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 3 * time.Second
+		release := make(chan struct{})
+		var dials atomic.Int32
+		fail := atomic.Bool{}
+		e := openEngine(t, Config{
+			DialBound: bound,
+			Dial: func(context.Context) (aduTransport, error) {
+				if dials.Add(1) == 2 {
+					<-release
+				}
+				return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+					if fail.Load() {
+						return nil, errors.New("link down")
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		fail.Store(true)
+		_, _ = e.Execute(context.Background(), isoReq())
+		fail.Store(false)
+
+		start := time.Now()
+		_, err := e.Execute(context.Background(), isoReq())
+		if !errors.Is(err, protocol.ErrRequestTimedOut) || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Execute: %v, want ErrRequestTimedOut and os.ErrDeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), bound.String()) {
+			t.Errorf("error %q does not name the bound", err)
+		}
+		if d := time.Since(start); d != bound {
+			t.Errorf("returned after %v, want %v", d, bound)
+		}
+		if !e.gate.Abandoned() {
+			t.Error("Abandoned() = false while the dial runs and no request waits")
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Execute(context.Background(), isoReq())
+			done <- err
+		}()
+		synctest.Wait()
+		if e.gate.Abandoned() {
+			t.Error("Abandoned() = true while a request waits for the dial")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("request that joined the dial: %v", err)
+		}
+		if n := dials.Load(); n != 2 {
+			t.Errorf("%d dials, want 2", n)
+		}
+		if e.gate.Abandoned() {
+			t.Error("Abandoned() = true after the dial ended")
+		}
+	})
+}
+
+// Close ends the wait for a re-dial at once and cancels the dial's context;
+// a connection the dial still brings is closed and reported closed.
+func TestEngine_CloseDuringRedial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var events []ConnEventKind
+		var dials atomic.Int32
+		var cause error
+		late := &mockTransport{}
+		lateClosed := atomic.Bool{}
+		late.closeFn = func() error { lateClosed.Store(true); return nil }
+		fail := atomic.Bool{}
+		e := openEngine(t, Config{
+			Connections: func(ev ConnEvent) {
+				mu.Lock()
+				events = append(events, ev.Kind)
+				mu.Unlock()
+			},
+			Dial: func(ctx context.Context) (aduTransport, error) {
+				if dials.Add(1) == 2 {
+					<-ctx.Done()
+					cause = context.Cause(ctx)
+					return late, nil
+				}
+				return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+					if fail.Load() {
+						return nil, errors.New("link down")
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		fail.Store(true)
+		_, _ = e.Execute(context.Background(), isoReq())
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Execute(context.Background(), isoReq())
+			done <- err
+		}()
+		synctest.Wait()
+		_ = e.Close()
+		if err := <-done; !errors.Is(err, protocol.ErrClientNotOpen) {
+			t.Fatalf("request waiting for the dial: %v, want ErrClientNotOpen", err)
+		}
+		synctest.Wait()
+		if !errors.Is(cause, protocol.ErrClientNotOpen) {
+			t.Errorf("dial context cause %v, want ErrClientNotOpen", cause)
+		}
+		if !lateClosed.Load() {
+			t.Error("the connection the dial brought after Close is open")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if last := events[len(events)-1]; last != ConnClosed {
+			t.Errorf("events %v, want the late connection reported closed last", events)
+		}
+	})
+}
+
+// A request that joins a re-dial another request started, which then fails,
+// dials again itself.
+func TestEngine_JoinedRedialFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var dials atomic.Int32
+		fail := atomic.Bool{}
+		e := openEngine(t, Config{
+			Dial: func(context.Context) (aduTransport, error) {
+				if dials.Add(1) == 2 {
+					<-release
+					return nil, errors.New("refused")
+				}
+				return &mockTransport{execFn: func(_ context.Context, req *adu.Request) (*adu.Response, error) {
+					if fail.Load() {
+						return nil, errors.New("link down")
+					}
+					return &adu.Response{UnitID: req.UnitID}, nil
+				}}, nil
+			},
+		})
+		fail.Store(true)
+		_, _ = e.Execute(context.Background(), isoReq())
+		fail.Store(false)
+
+		first := make(chan error, 1)
+		go func() {
+			_, err := e.Execute(context.Background(), isoReq())
+			first <- err
+		}()
+		synctest.Wait()
+		second := make(chan error, 1)
+		go func() {
+			_, err := e.Execute(context.Background(), isoReq())
+			second <- err
+		}()
+		synctest.Wait()
+		close(release)
+		if err := <-first; err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Fatalf("request that started the dial: %v, want its error", err)
+		}
+		if err := <-second; err != nil {
+			t.Fatalf("request that joined it: %v, want served on a dial of its own", err)
+		}
+		if n := dials.Load(); n != 3 {
+			t.Errorf("%d dials, want 3", n)
+		}
+	})
+}
+
+func TestDialBoundError(t *testing.T) {
+	err := error(&dialBoundError{bound: time.Second})
+	if !errors.Is(err, protocol.ErrRequestTimedOut) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("%v does not match ErrRequestTimedOut and os.ErrDeadlineExceeded", err)
+	}
+	if want := "connection attempt had not ended after 1s"; !strings.Contains(err.Error(), want) {
+		t.Errorf("%q, want it to contain %q", err, want)
+	}
+}
+
+func TestGate_NilAndUnmarked(t *testing.T) {
+	var g *Gate
+	if g.Abandoned() || g.reentrant() {
+		t.Error("a nil Gate reports a re-dial or a holder")
+	}
+	g = NewGate()
+	if g.marked(context.Background()) {
+		t.Error("an unmarked context is marked")
+	}
+	if NewGate().marked(g.mark(context.Background())) {
+		t.Error("a context marked for one gate is marked for another")
+	}
+	g.hold(7)
+	g.hold(7)
+	g.release(7)
+	g.mu.Lock()
+	n := g.holders[7]
+	g.mu.Unlock()
+	if n != 1 {
+		t.Errorf("holders[7] = %d after two holds and a release, want 1", n)
+	}
+	g.release(7)
+	if g.held.Load() != 0 || len(g.holders) != 0 {
+		t.Errorf("held %d, holders %v, want none", g.held.Load(), g.holders)
+	}
+}
+
+// The connection events are delivered in the order they happened, whichever
+// goroutine delivers them: an event a request queued while it held the turn
+// is not overtaken by one Close reports at once; one reported from the
+// observer is delivered after the one being delivered; an observer that ends
+// its goroutine leaves the rest to the next delivery; beyond the bound,
+// events are dropped and counted.
+func TestReporterOrder(t *testing.T) {
+	var got []uint64
+	var dropped []int
+	var o observer
+	o = newObserver(func(ev ConnEvent) {
+		got = append(got, ev.ID)
+		if ev.ID == 10 {
+			o.report(context.Background(), ConnEvent{ID: 11})
+		}
+		if ev.ID == 20 {
+			runtime.Goexit()
+		}
+	}, func(n int) { dropped = append(dropped, n) })
+	if newObserver(nil, nil) != nil {
+		t.Fatal("an observer without a function")
+	}
+	var none observer
+	none.report(context.Background(), ConnEvent{ID: 99}) // reports nothing
+
+	// A request's event, then Close's.
+	rec := deferred.New(nil)
+	ctx := deferred.With(context.Background(), rec)
+	o.report(ctx, ConnEvent{ID: 1})
+	o.report(context.Background(), ConnEvent{ID: 2})
+	rec.Flush()
+	// Reported from the observer.
+	o.report(context.Background(), ConnEvent{ID: 10})
+	if want := []uint64{1, 2, 10, 11}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
+	}
+
+	// An observer that ends its goroutine.
+	got = nil
+	o.report(ctx, ConnEvent{ID: 20})
+	o.report(ctx, ConnEvent{ID: 21})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		rec.Flush()
+	}()
+	<-exited
+	o.report(context.Background(), ConnEvent{ID: 22})
+	if want := []uint64{20, 21, 22}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
+	}
+
+	// Beyond the bound.
+	got = nil
+	for i := range deferred.Limit + 2 {
+		o.report(ctx, ConnEvent{ID: uint64(100 + i)})
+	}
+	rec.Flush()
+	if len(got) != deferred.Limit || len(dropped) != 1 || dropped[0] != 2 {
+		t.Fatalf("delivered %d, dropped %v, want %d and [2]", len(got), dropped, deferred.Limit)
+	}
+}

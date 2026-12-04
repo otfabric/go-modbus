@@ -38,6 +38,7 @@ func (mc *Client) executeRequest(ctx context.Context, req *adu.Request) (res *ad
 	}
 
 	res, err = engine.Execute(ctx, req)
+	mc.logTransportFailures()
 	if err != nil {
 		return nil, err
 	}

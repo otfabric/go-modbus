@@ -151,6 +151,49 @@ the client did not read in time is `CloseWriteFailed` with an error matching
 neither opened nor closed; the failure is logged at warning level and, since
 v1.21.0, reported to `TLSHandshakeMetrics`.
 
+### When the client calls your code (since v1.29.0)
+
+A request of a single-connection client holds the connection's turn while it
+dials and exchanges, and a request of a pool holds its slot; the client's other
+requests wait for them. Since v1.29.0 none of the client's observers, its
+`Logger` or its `RetryPolicy` runs while a request holds either: what a
+request reports while it holds them is kept, in order, and delivered on the
+request's own goroutine once it has let them go, before the method returns.
+An observer that blocks holds its own request, nothing else; one that makes a
+request on the same client gets it served.
+
+| Your code | Goroutine | Runs while the request holds the connection? | Calls into the client |
+|---|---|---|---|
+| `ClientMetrics` (`OnRequest`, `OnResponse`, `OnError`, `OnTimeout`), `PDUTap.OnPDU` | the caller's, before and after the request | no (as before) | any method, `Close` included |
+| `AttemptMetrics.OnAttempt`, `RetryPolicy.ShouldRetry` | the caller's, after each attempt | no (up to v1.28.0: yes) | any method; a request is served on another turn |
+| `ResponseAnomalyMetrics`, `ClientConnectionMetrics` (dials and discards during a request), `TLSHandshakeMetrics` (handshakes during a request), the `Logger` entries of a request | the caller's, after the attempt that made them | no (up to v1.28.0: yes) | any method |
+| `AttemptMetrics.OnRetryDial`, and the events of a re-dial | the caller's, after its attempt; when the request stopped waiting for the dial, the dial's goroutine, once the dial has ended | no (up to v1.28.0: yes) | any method |
+| `ClientConnectionMetrics` and `TLSHandshakeMetrics` for `Open` and `Close` | the goroutine of `Open` or `Close` (or the library's, when `Close` returned at `Config.Timeout`) | no | any method |
+| `Config.Dialer`, `ConfigureTLS`'s callbacks and the key of `TLSClientCert`, for a re-dial of the single connection | a goroutine of the dial's own; the request waits for it within its context and `DialTimeout` | the dial holds no turn; at most one runs per client | a request with the dial's context, or on its goroutine, fails at once with `ErrReentrantRequest` |
+| the same, for a connection of a pool, and for `Open` | the goroutine of the request (holding its slot) or of `Open` | the slot, bounded by the dial's context | as above, `ErrReentrantRequest` |
+| the methods of a `Config.Dialer` connection | the request's, holding the turn or slot | yes: it is the connection | a request on the same goroutine fails at once with `ErrReentrantRequest` |
+
+Calls of one callback overlap when requests run at the same time (a pool,
+or a request and an abandoned re-dial); the events of one request reach it in
+the order the request made them. `ClientConnectionMetrics` is the exception:
+its events are delivered one at a time, in the order they happened across the
+client, so that the end of a connection is never reported before its dial.
+While one goroutine delivers them, the events of the others wait for it and
+are delivered by it.
+
+What a request keeps is bounded: at most 256 events between two deliveries.
+The others are dropped, counted in `ClientInfo.EventsDropped`, and the loss is
+logged at warning level. A request makes a few dozen per attempt at most (the
+skipped frames of an attempt are capped at 10), so the bound is not reached in
+normal operation.
+
+A re-dial that does not return stays the client's one re-dial: requests that
+need a connection wait for it within their own context and `DialTimeout`
+rather than start another, also after `Close` and a new `Open`, and use the
+connection it brings. `Close` cancels its context and does not wait for it; a
+connection it brings after `Close` is closed and reported closed.
+`ClientInfo.AbandonedDial` is true while it runs with no request waiting.
+
 ### Security-relevant facts (since v1.21.0)
 
 The library reports what it observes; it does not decide what is an attack.
@@ -279,7 +322,10 @@ own exception answers included, with the client's address and role, the time
 the request was read and the time its answer was decided, for an audit trail or
 a recording of a client. Details: [API.md § 6](API.md#6-metrics).
 
-Callbacks run on the request path and must not block. Absence of a metrics
+Callbacks run on the request path: one that blocks delays its own request (see
+[When the client calls your code](#when-the-client-calls-your-code-since-v1290);
+on the server, the connection or the accept loop the section of each names).
+Return at once, and hand slow work to a goroutine of your own. Absence of a metrics
 implementation is intentional for simple apps — attach one only when you have a
 concrete consumer (Prometheus, statsd, …).
 

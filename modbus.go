@@ -119,6 +119,19 @@ var (
 	ErrUnexpectedParameters           = protocol.ErrUnexpectedParameters
 	ErrSunSpecModelChainInvalid       = protocol.ErrSunSpecModelChainInvalid
 	ErrSunSpecModelChainLimitExceeded = protocol.ErrSunSpecModelChainLimitExceeded
+	// ErrReentrantRequest is the error of a request made on a Client from
+	// the client's own transport code while the client waits for that code:
+	// from Config.Dialer, a method of a connection it returned, a TLS
+	// callback of Config.ConfigureTLS or the signer of TLSClientCert, during
+	// a dial or an exchange of the same client. Such a request would wait
+	// for the connection its caller is establishing or using; it fails at
+	// once instead. The client recognises it when it is made on the
+	// goroutine the client runs that code on, or with a context derived from
+	// the one the client passed to it (the Dialer's ctx, or
+	// tls.CertificateRequestInfo.Context() in GetClientCertificate). One it
+	// cannot recognise waits within its own context, and for a re-dial at
+	// most Config.DialTimeout. Since v1.29.0.
+	ErrReentrantRequest = protocol.ErrReentrantRequest
 )
 
 //

@@ -126,6 +126,19 @@ var (
 	ErrUnexpectedParameters           = protocol.ErrUnexpectedParameters
 	ErrSunSpecModelChainInvalid       = protocol.ErrSunSpecModelChainInvalid
 	ErrSunSpecModelChainLimitExceeded = protocol.ErrSunSpecModelChainLimitExceeded
+	// ErrReentrantRequest is the error of a request made on a Client from
+	// the client's own transport code while the client waits for that code:
+	// from Config.Dialer, a method of a connection it returned, a TLS
+	// callback of Config.ConfigureTLS or the signer of TLSClientCert, during
+	// a dial or an exchange of the same client. Such a request would wait
+	// for the connection its caller is establishing or using; it fails at
+	// once instead. The client recognises it when it is made on the
+	// goroutine the client runs that code on, or with a context derived from
+	// the one the client passed to it (the Dialer's ctx, or
+	// tls.CertificateRequestInfo.Context() in GetClientCertificate). One it
+	// cannot recognise waits within its own context, and for a re-dial at
+	// most Config.DialTimeout. Since v1.29.0.
+	ErrReentrantRequest = protocol.ErrReentrantRequest
 )
 ```
 
@@ -265,7 +278,9 @@ type AttemptMetrics interface {
 }
 ```
 
-AttemptMetrics is an optional extension of ClientMetrics that provides per-attempt visibility into retries and reconnects. If the value assigned to Config.Metrics also implements AttemptMetrics, the library calls its methods for every individual attempt and dial within a retried request. Implementations must be non-blocking, and must not make requests on the same client: on a single connection the methods run while the request holds that connection. As for ClientMetrics, a method that does not return normally is logged, and the request goes on.
+AttemptMetrics is an optional extension of ClientMetrics that provides per-attempt visibility into retries and reconnects. If the value assigned to Config.Metrics also implements AttemptMetrics, the library calls its methods for every individual attempt and dial within a retried request. As for ClientMetrics, a method that does not return normally is logged, and the request goes on.
+
+The methods run on the goroutine executing the request, after the attempt or the dial they report, once the request has let its connection go (the turn of the single connection, or its pool slot): one that blocks delays its own request only, and may make requests on the same client. OnRetryDial of a re-dial the request stopped waiting for runs on the dial's goroutine once the dial has returned. Since v1.29.0; up to v1.28.0 they ran while the request held its connection, and had to be non-blocking.
 
 ### type AuthorizationDecisionEvent
 
@@ -407,6 +422,16 @@ type Client struct {
 
 	// abandonedCloses counts the Close calls that returned while the
 	// connections they closed were still closing (see Close).
+
+	// gate is shared by the session engines of every Open (see
+	// session.Gate): the one re-dial of the single connection, and the
+	// goroutines that run the client's transport code for a request.
+
+	// eventsDropped counts the observations requests dropped (see
+	// deferred.Limit and ClientInfo.EventsDropped).
+
+	// transportFailures holds the failures of the methods of Config.Dialer
+	// connections until they can be logged (see callTransport).
 
 }
 ```
@@ -988,7 +1013,9 @@ Every connection that was dialled successfully is reported once more, as Discard
 
 There are no replacement pairs: when a pool dials after a discard, the new connection is not reported as the replacement of the old one, because a pool does not dial for a given connection (any waiting request may take the freed slot, or none). Correlate by time and Target if you need to.
 
-OnClientConnection runs synchronously, on the goroutine of the Open, request or Close that caused the event, with none of the client's locks held. It must be non-blocking and must not make requests on the same client; it may call Close. The connections a Close closes are reported once that Close has closed them all and no longer counts as closing: a Close called from OnClientConnection then returns at once, and one called concurrently may return before they are reported. One that does not return normally is logged at error level with the stack, and the client goes on as if it had returned.
+The events are delivered in the order they happened, one at a time, with none of the client's locks held and never while a request holds its connection (the turn of the single connection, or its pool slot): the events of a request once it has let the connection go, before it returns, on its goroutine; those of Open and Close on theirs; those of a re-dial the request stopped waiting for on the dial's goroutine, once it has returned. When another goroutine is delivering meanwhile, that one delivers them, in order, after its own: the events of one connection never overtake each other. Since v1.29.0; up to v1.28.0 OnClientConnection ran while the request held its connection.
+
+OnClientConnection may call any method of the client, Close included, and should return at once: while it runs, the events of other requests wait for it (at most 256; the others are dropped and counted in ClientInfo.EventsDropped). The connections a Close closes are reported once that Close has closed them all and no longer counts as closing: a Close called from OnClientConnection then returns at once, and one called concurrently may return before they are reported. One that does not return normally is logged at error level with the stack, and the client goes on as if it had returned.
 
 ### type ClientFilter
 
@@ -1034,6 +1061,19 @@ type ClientInfo struct {
 	// Config.Metrics implements, as New found them (see
 	// ClientMetricsExtensions). Since v1.24.0.
 	MetricsExtensions ClientMetricsExtensions
+	// EventsDropped counts, since New, the events requests did not log or
+	// report because one request made more than 256 of them while it held its
+	// connection: the events of a request are delivered once it has let its
+	// connection go (see Config.Metrics), and kept until then up to that
+	// bound. Each such loss is also logged at warning level. Since v1.29.0.
+	EventsDropped uint64
+	// AbandonedDial is true while a re-dial of the single connection runs
+	// that no request waits for any more: the request that started it stopped
+	// waiting at its context or at Config.DialTimeout, and Config.Dialer or
+	// the TLS handshake has not returned. While it runs, a request that needs
+	// a connection waits for it, within its own bounds, instead of starting
+	// another (see Config.Dialer). Since v1.29.0.
+	AbandonedDial bool
 }
 ```
 
@@ -1767,6 +1807,8 @@ For udp and rtuoverudp, each Read of the connection must return one datagram and
 
 A Dialer, or a method of a connection it returned, that does not return normally is stopped there and logged at error level with its stack, through Config.Logger, and fails as if it had returned an error that describes it: the dial fails, or the request using the connection does and the connection is not used again. The errors a Dialer or its connections return are not guarded: errors.Is and errors.As call their methods on the goroutine that called the client.
 
+Where it runs (since v1.29.0): for Open, on Open's goroutine; for a connection of a pool, on the goroutine of the request that needs it, which holds its pool slot meanwhile; for a re-dial of the single connection, on a goroutine of its own, without the connection's turn. The request that needs the re-dial waits for it within its context and Config.DialTimeout; one that stopped waiting leaves it running as the client's one re-dial, which later requests wait for, within their own bounds, rather than start another (see ClientInfo.AbandonedDial). Close cancels ctx and does not wait for it; a connection it returns after Close is closed. The methods of the connection run on the goroutine of the request using it, while it holds the connection. A request made on the same client from any of these with ctx (or a context derived from it), or on the same goroutine, fails at once with ErrReentrantRequest. Up to v1.28.0 a re-dial ran on the request's goroutine while it held the turn, and such a request waited for its context to end.
+
 ### type DiscardReason
 
 ```go
@@ -2046,7 +2088,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by Config and ServerConfig. Implement this interface to integrate any structured or levelled logging library (e.g. zap, zerolog, slog, logrus).
 
-The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (two per connection). The entries of a server's accept loop (refused connections, failed accepts) are written by a goroutine of the server instead, in order and each before the metrics report of the same event, so that admitting connections never waits for the application: while it is busy at most 64 of these events wait and the others are dropped, and their number is logged once it takes them again. Stop and Shutdown wait for that goroutine as for the server's others; after a Shutdown that returned because its context ended, the events still waiting are dropped. A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
+The methods are called synchronously: on a client from the goroutine of the method that logs, on a server from the server's own goroutines (two per connection). A client request that logs while it holds its connection (the turn of the single connection, or its pool slot) keeps the entries and writes them, in order, once it has let the connection go, before it returns (since v1.29.0; see ClientInfo.EventsDropped for the bound); those of a re-dial it stopped waiting for are written on the dial's goroutine. The entries of a server's accept loop (refused connections, failed accepts) are written by a goroutine of the server instead, in order and each before the metrics report of the same event, so that admitting connections never waits for the application: while it is busy at most 64 of these events wait and the others are dropped, and their number is logged once it takes them again. Stop and Shutdown wait for that goroutine as for the server's others; after a Shutdown that returned because its context ended, the events still waiting are dropped. A method that does not return normally is stopped there: the library goes on as if it had returned, and reports it once, at error level with the stack, through the same Logger's Errorf (on the formatted path, whatever the Logger implements); if that call does not return normally either, the entry is lost. This holds for the FieldLogger methods too, With included.
 
 #### func NewSlogLogger
 
@@ -2680,7 +2722,7 @@ type ResponseAnomalyMetrics interface {
 
 ResponseAnomalyMetrics is an optional extension of ClientMetrics. A Config.Metrics that implements it is told of what the client tolerated while it waited for a response, and which therefore does not show in the outcome of the request: frames it skipped and bytes it discarded (see ResponseAnomalyKind). Responses that fail a request (a bad CRC or LRC, a truncated frame, another unit ID, a wrong echo, an exception) are reported through the request's error, to ClientMetrics.OnError and AttemptMetrics.OnAttempt, and not here.
 
-OnResponseAnomaly runs on the goroutine executing the request, while the request holds its connection: like AttemptMetrics, it must not block and must not make requests on the same client. One that does not return normally is logged, and the request goes on as if it had returned.
+OnResponseAnomaly runs on the goroutine executing the request, after the attempt that met the anomaly, once the request has let its connection go: like AttemptMetrics, one that blocks delays its own request only, and it may make requests on the same client (since v1.29.0; up to v1.28.0 it ran while the request held its connection). One that does not return normally is logged, and the request goes on as if it had returned.
 
 ### type RetryPolicy
 
@@ -2689,6 +2731,8 @@ type RetryPolicy = intsession.RetryPolicy
 ```
 
 RetryPolicy is the public alias for the internal/session.RetryPolicy. It is accepted by Config and implemented by NoRetry and the ExponentialBackoff helpers.
+
+ShouldRetry runs on the goroutine executing the request, after each failed attempt, without the request holding its connection (since v1.29.0; up to v1.28.0 the single connection's turn was held): the delay it returns is waited for without it too, and it may make requests on the same client.
 
 Built-in policies classify by error only (not function code). Retries apply equally to reads and writes; after a request may have been written to the wire, a retry can deliver a write at least once. Prefer NoRetry for non-idempotent writes, or use application-level idempotency.
 
@@ -3394,9 +3438,9 @@ TLSHandshakeMetrics is an optional extension of ServerMetrics and of ClientMetri
 
 On a server, OnTLSHandshake is called once for every tcp+tls connection the server admitted (not refused through AllowClient, MaxClients or MaxClientsPerHost), when its handshake has ended: completed, failed, timed out after TLSHandshakeTimeout, or cut short because the connection was closed to make room for a newer one (ConnectionMetrics also reports that, as RejectTLSHandshakeEvicted) or because the server stopped. It runs on the connection's goroutine, before ConnectionLifecycleMetrics.OnConnectionOpened for a connection that is then served. A handshake that completed while the connection was being evicted is reported as completed, and the connection is not served: OnConnectionOpened says which connections were.
 
-On a client, it is called for every handshake of a dial (Open, a re-dial, a connection of the pool), on the goroutine that dials, after the handshake and before the connection is used. As for AttemptMetrics, it must not make requests on the same client.
+On a client, it is called for every handshake of a dial (Open, a re-dial, a connection of the pool): for Open, on its goroutine, after the handshake; for a dial during a request, once that request has let its connection go, on its goroutine (see AttemptMetrics.OnRetryDial for a re-dial it stopped waiting for). It may make requests on the same client. Since v1.29.0; up to v1.28.0 it ran while the request held its connection.
 
-It must not block. A method that does not return normally is logged at error level with its stack, and the library goes on as if it had returned: the handshake's outcome is not changed. On a server it may call Stop or Shutdown (see RequestHandler).
+It must not block on a server. A method that does not return normally is logged at error level with its stack, and the library goes on as if it had returned: the handshake's outcome is not changed. On a server it may call Stop or Shutdown (see RequestHandler).
 
 ### type TransportConfig
 

@@ -413,8 +413,19 @@ type ClientInfo struct {
     // MetricsExtensions: which optional extensions of ClientMetrics
     // Config.Metrics implements, as New found them. Since v1.24.0.
     MetricsExtensions ClientMetricsExtensions
+
+    // EventsDropped: events requests neither logged nor reported because one
+    // request made more than 256 while it held its connection. Since v1.29.0.
+    EventsDropped uint64
+    // AbandonedDial: a re-dial of the single connection runs that no request
+    // waits for any more. Since v1.29.0.
+    AbandonedDial bool
 }
 ```
+
+The client's observers, its `Logger` and its `RetryPolicy` never run while a
+request holds its connection (since v1.29.0): see
+[OBSERVABILITY.md](OBSERVABILITY.md#when-the-client-calls-your-code-since-v1290).
 
 `LastObservedTransactionID` returns the MBAP transaction ID of the last successful
 TCP response; it is 0 for RTU and other non-TCP transports. In pooled/concurrent
@@ -2168,6 +2179,7 @@ var (
     ErrClientNotOpen           // request before Open() or after Close()
     ErrFunctionCodeNotAllowed  // function code not in Config.AllowedFunctionCodes; nothing was sent
     ErrRequestTimedOut         // request exceeded deadline or configured timeout
+    ErrReentrantRequest        // request made from the client's own Dialer, its connection or a TLS callback, while the client waits for it (v1.29.0)
     ErrIllegalFunction         // Modbus exception 0x01
     ErrIllegalDataAddress      // Modbus exception 0x02
     ErrIllegalDataValue        // Modbus exception 0x03

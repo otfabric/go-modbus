@@ -69,6 +69,7 @@ var (
 	ErrUnexpectedParameters           = errors.New("modbus: unexpected parameters")
 	ErrSunSpecModelChainInvalid       = errors.New("modbus: sunspec model chain invalid")
 	ErrSunSpecModelChainLimitExceeded = errors.New("modbus: sunspec model chain limit exceeded")
+	ErrReentrantRequest               = errors.New("modbus: request made from transport code the client is waiting for")
 )
 
 // ToError returns the corresponding sentinel error for known exception codes, or fmt.Errorf for unknown codes.
