@@ -4,11 +4,12 @@ package session
 
 import (
 	"context"
-	"sync"
 	"time"
 
+	"github.com/otfabric/go-modbus/internal/apperr"
 	"github.com/otfabric/go-modbus/internal/connid"
 	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/lane"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -56,10 +57,9 @@ const (
 )
 
 // ConnEvent reports what happened to one connection. It is passed to
-// Config.Connections, outside every lock of the engine and the pool, and
-// outside the engine's turn and the pool's slots: an event of a request is
-// recorded in the request's deferred.Recorder and delivered once the request
-// has released them.
+// Config.Connections on a goroutine of the reporter's own (see reporter),
+// outside every lock of the engine and the pool, and outside the engine's
+// turn and the pool's slots.
 type ConnEvent struct {
 	Kind ConnEventKind
 	// ID is the connection's identifier (internal/connid), allocated before
@@ -91,27 +91,18 @@ type connMeta struct {
 type observer = *reporter
 
 // reporter delivers the events of Config.Connections in the order they
-// happened, across the goroutines that cause them.
-//
-// An event is queued when it happens, which may be while its request holds
-// the turn or a slot. It is delivered by drain, which the request runs once it
-// has let them go (through the deferred.Recorder of its context, at the
-// event's place among the request's other reports), and which Open, Close and
-// a re-dial no request waits for run at once. One goroutine delivers at a
-// time: a drain that finds another one delivering leaves its events to it.
-// So the events of one connection (dialled, then discarded or closed) never
-// overtake each other, although the goroutines that cause them deliver at
-// different times; and an observer that blocks holds the goroutine that
-// delivers, never the turn or a slot. The queue keeps at most deferred.Limit
-// events; the others are dropped and counted (onDrop).
+// happened, across the goroutines that cause them, on a goroutine of its own
+// (a lane): the goroutines that cause them (a request, Open, Close, a
+// re-dial) only queue them, and never deliver another's. So the events of one
+// connection (dialled, then discarded or closed) never overtake each other,
+// and an observer that blocks holds that goroutine and nothing else: no
+// request, no Close. At most deferred.Limit events wait; the others are
+// dropped and counted (onDrop). Since v1.31.0: up to v1.30.0 the request that
+// caused an event delivered the queue once it had let its connection go, the
+// events of other requests included.
 type reporter struct {
-	fn     func(ConnEvent)
-	onDrop func(n int)
-
-	mu       sync.Mutex
-	queue    []ConnEvent
-	dropped  int
-	draining bool
+	fn   func(ConnEvent)
+	lane *lane.Lane
 }
 
 // newObserver returns an observer that reports to fn, nil when fn is nil.
@@ -119,67 +110,23 @@ func newObserver(fn func(ConnEvent), onDrop func(n int)) observer {
 	if fn == nil {
 		return nil
 	}
-	return &reporter{fn: fn, onDrop: onDrop}
+	return &reporter{fn: fn, lane: lane.New(deferred.Limit, onDrop)}
 }
 
-func (o observer) report(ctx context.Context, ev ConnEvent) {
+func (o observer) report(_ context.Context, ev ConnEvent) {
 	if o == nil {
 		return
 	}
-	o.mu.Lock()
-	if len(o.queue) < deferred.Limit {
-		o.queue = append(o.queue, ev)
-	} else {
-		o.dropped++
-	}
-	o.mu.Unlock()
-	deferred.Do(ctx, o.drain)
+	o.lane.Do(func() {
+		// The request that caused the event has let its connection go,
+		// or will without waiting for this goroutine.
+		apperr.Open(ev.Err)
+		o.fn(ev)
+	})
 }
 
-// drain delivers the queued events, unless another goroutine is delivering
-// them. An fn that does not return (runtime.Goexit) leaves the events it did
-// not reach queued, for the next drain.
-func (o observer) drain() {
-	o.mu.Lock()
-	if o.draining {
-		o.mu.Unlock()
-		return
-	}
-	o.draining = true
-	for {
-		events, dropped := o.queue, o.dropped
-		o.queue, o.dropped = nil, 0
-		if len(events) == 0 && dropped == 0 {
-			o.draining = false
-			o.mu.Unlock()
-			return
-		}
-		o.mu.Unlock()
-		o.deliver(events, dropped)
-		o.mu.Lock()
-	}
-}
-
-func (o observer) deliver(events []ConnEvent, dropped int) {
-	i := 0
-	defer func() {
-		if i < len(events) {
-			// fn ended the goroutine: give the rest back and the turn to
-			// deliver to the next drain.
-			o.mu.Lock()
-			o.queue = append(events[i+1:len(events):len(events)], o.queue...)
-			o.dropped += dropped
-			o.draining = false
-			o.mu.Unlock()
-		}
-	}()
-	for ; i < len(events); i++ {
-		o.fn(events[i])
-	}
-	if dropped > 0 && o.onDrop != nil {
-		o.onDrop(dropped)
-	}
-}
+// busy reports whether events wait or are being delivered.
+func (o observer) busy() bool { return o != nil && o.lane.Busy() }
 
 func (o observer) discarded(ctx context.Context, m connMeta, pooled bool, reason DiscardReason, err error) {
 	o.report(ctx, ConnEvent{Kind: ConnDiscarded, ID: m.id, Pooled: pooled, Reason: reason, Age: time.Since(m.dialed), Err: err})
@@ -197,6 +144,9 @@ func dialConn[Req, Res any](ctx context.Context, dial func(context.Context) (Tra
 	start := time.Now()
 	t, err := dial(connid.With(ctx, m.id))
 	m.dialed = time.Now()
+	// A dial runs on a goroutine that holds no turn and no slot: what its
+	// connection's code returned may unwrap to the application's errors.
+	apperr.Open(err)
 	if o != nil {
 		reported := err
 		if err == nil && t == nil {

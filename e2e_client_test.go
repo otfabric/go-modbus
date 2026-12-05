@@ -385,13 +385,16 @@ func TestE2E_Client_ContextAlreadyCancelled(t *testing.T) {
 	})
 }
 
-// Close while a request is in flight makes the request fail promptly.
+// Close while a request is in flight lets it run to the end of the drain,
+// Config.Timeout, and the request fails with ErrClientNotOpen: the server
+// does not answer it here.
 func TestE2E_Client_CloseDuringRequest(t *testing.T) {
+	const timeout = 500 * time.Millisecond
 	forEachTransport(t, func(t *testing.T, kind string) {
 		dev := e2eNewDevice()
 		gate := e2eNewGate()
 		dev.setHook(gate.hook)
-		p := e2eStart(t, kind, dev, e2eOpts{client: func(c *Config) { c.Timeout = e2eWait }})
+		p := e2eStart(t, kind, dev, e2eOpts{client: func(c *Config) { c.Timeout = timeout }})
 
 		done := make(chan error, 1)
 		go func() {
@@ -405,13 +408,13 @@ func TestE2E_Client_CloseDuringRequest(t *testing.T) {
 		}
 		select {
 		case err := <-done:
-			if err == nil || errors.Is(err, ErrRequestTimedOut) {
-				t.Errorf("in-flight request after Close: %v, want a connection error", err)
+			if !errors.Is(err, ErrClientNotOpen) {
+				t.Errorf("in-flight request after Close: %v, want ErrClientNotOpen", err)
 			}
 		case <-time.After(e2eWait / 2):
 			t.Fatal("in-flight request still blocked after Close")
 		}
-		if d := time.Since(start); d > time.Second {
+		if d := time.Since(start); d > 2*timeout+time.Second {
 			t.Errorf("request took %v to fail after Close", d)
 		}
 		gate.open()

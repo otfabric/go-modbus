@@ -70,6 +70,8 @@ var (
 	ErrSunSpecModelChainInvalid       = errors.New("modbus: sunspec model chain invalid")
 	ErrSunSpecModelChainLimitExceeded = errors.New("modbus: sunspec model chain limit exceeded")
 	ErrReentrantRequest               = errors.New("modbus: request made from transport code the client is waiting for")
+	ErrCallbackExited                 = errors.New("modbus: a callback of the application called runtime.Goexit")
+	ErrOutcomeUnknown                 = errors.New("modbus: the outcome of the request is unknown: its write may still be delivered")
 )
 
 // ToError returns the corresponding sentinel error for known exception codes, or fmt.Errorf for unknown codes.

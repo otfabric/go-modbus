@@ -37,6 +37,9 @@ const defaultPendingShare = 8
 // defaultTLSHandshakeTimeout is the default ServerConfig.TLSHandshakeTimeout.
 const defaultTLSHandshakeTimeout = 10 * time.Second
 
+// defaultStopTimeout is the default ServerConfig.StopTimeout.
+const defaultStopTimeout = 10 * time.Second
+
 // ClientFilter decides whether the server serves a client, by its remote
 // address, before anything is read from the connection, on the connection's
 // goroutine (ServerConfig.AllowClient).
@@ -195,8 +198,16 @@ type ServerConfig struct {
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
 	// from accept. Defaults to 10 s.
 	TLSHandshakeTimeout time.Duration
-	Logger              Logger
-	Metrics             ServerMetrics
+	// StopTimeout bounds Stop and Shutdown: the graceful drain of a stop
+	// waits for the handlers and the other callbacks still running, and for
+	// the closes of the client connections, at most this long, then
+	// abandons what is left and counts it (AbandonedCallbacks). Shutdown
+	// waits until its context ends or StopTimeout passes, whichever comes
+	// first. Defaults to 10 s; a negative value is a configuration error.
+	// Since v1.31.0.
+	StopTimeout time.Duration
+	Logger      Logger
+	Metrics     ServerMetrics
 	// PDUTap, when set, receives the raw request and response PDUs of every
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
@@ -687,6 +698,12 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	if ms.conf.FrameTimeout < 0 {
 		return nil, newConfigurationError("FrameTimeout", "must not be negative")
 	}
+	if ms.conf.StopTimeout < 0 {
+		return nil, newConfigurationError("StopTimeout", "must not be negative")
+	}
+	if ms.conf.StopTimeout == 0 {
+		ms.conf.StopTimeout = defaultStopTimeout
+	}
 
 	switch serverType {
 	case "tcp":
@@ -788,10 +805,14 @@ func (ms *Server) Start() (err error) {
 // A request a client sent ahead and the server had read but not yet
 // dispatched is not dispatched after the stop, and a decision that returns
 // after it refuses (see ErrDecisionEnded).
-// If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use
-// Stop() as a convenience wrapper that waits indefinitely.
+// If ctx expires before all handlers finish, Shutdown returns ctx.Err().
+// Whatever ctx, Shutdown waits at most ServerConfig.StopTimeout: it then
+// returns an error matching context.DeadlineExceeded, as if ctx had ended
+// (since v1.31.0; up to v1.30.0 a Shutdown whose context did not end, and
+// Stop, waited without a bound for a callback that ignored the stop).
 //
-// A Shutdown that returned because ctx ended leaves only the application's
+// A Shutdown that returned because ctx ended, or StopTimeout passed, leaves
+// only the application's
 // callbacks that ignored the stop, each on its own goroutine (a connection's,
 // or the one that delivers the accept loop's events): no goroutine of the
 // library waits for them, and the connection's reader ends even when the
@@ -854,24 +875,37 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	select {
-	case <-closing.done:
-	case <-ctx.Done():
-		ms.abandon(run, closing)
-		return ctx.Err()
+	// The library's bound: the drain ends at StopTimeout whatever ctx. No
+	// goroutine waits for the cycle on Shutdown's behalf: when ctx ends or
+	// StopTimeout passes first, what is left of the cycle is the
+	// application's code that ignored the stop, each on its own goroutine,
+	// and nothing of the library beside it (C11).
+	bound := time.NewTimer(ms.conf.StopTimeout)
+	defer bound.Stop()
+	closed := func() <-chan struct{} { return closing.done }
+	for _, ended := range []func() <-chan struct{}{closed, run.wg.Zero} {
+		select {
+		case <-ended():
+		case <-ctx.Done():
+			ms.abandon(run, closing)
+			return ctx.Err()
+		case <-bound.C:
+			ms.abandon(run, closing)
+			return &stopTimeoutError{bound: ms.conf.StopTimeout}
+		}
 	}
-	// No goroutine waits for the cycle on Shutdown's behalf: when ctx ends
-	// first, what is left of the cycle is the application's code that ignored
-	// the stop, each on its own goroutine, and nothing of the library beside
-	// it (C11).
-	select {
-	case <-run.wg.Zero():
-		return listenErr
-	case <-ctx.Done():
-		ms.abandon(run, closing)
-		return ctx.Err()
-	}
+	return listenErr
 }
+
+// stopTimeoutError is the error of a Shutdown or Stop that stopped waiting at
+// ServerConfig.StopTimeout. It matches context.DeadlineExceeded.
+type stopTimeoutError struct{ bound time.Duration }
+
+func (e *stopTimeoutError) Error() string {
+	return fmt.Sprintf("modbus: the server had not stopped after StopTimeout (%v): what still ran is abandoned", e.bound)
+}
+
+func (e *stopTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
 // abandon is what a Shutdown does when its context ended before the cycle
 // did: nothing more is delivered for run, the closes still running are
@@ -896,8 +930,8 @@ func (ms *Server) EventsDropped() uint64 {
 }
 
 // AbandonedCallbacks returns how many of the application's callbacks are
-// still running that a Shutdown stopped waiting for because its context
-// ended: those of a connection (its RequestHandler, ServerMetrics,
+// still running that a Shutdown or Stop stopped waiting for because its
+// context ended or ServerConfig.StopTimeout passed (since v1.31.0): those of a connection (its RequestHandler, ServerMetrics,
 // Authorizer, AllowClient, a Logger entry, …) count one per connection, and
 // the delivery of the accept loop's events (ConnectionMetrics,
 // AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is
@@ -990,11 +1024,13 @@ func (ms *Server) Addr() net.Addr {
 	return ms.tcpListener.Addr()
 }
 
-// Stop stops the server and blocks until all handler goroutines have exited.
-// It is equivalent to Shutdown(context.Background()), and like Shutdown it
-// waits only when it is the first such call of a Start..Stop cycle: a Stop
-// after a Shutdown whose context ended, or while another Stop is waiting,
-// returns nil at once.
+// Stop stops the server and blocks until all handler goroutines have exited,
+// at most ServerConfig.StopTimeout: it then abandons the callbacks still
+// running, counts them in AbandonedCallbacks, and returns an error matching
+// context.DeadlineExceeded. It is equivalent to
+// Shutdown(context.Background()), and like Shutdown it waits only when it is
+// the first such call of a Start..Stop cycle: a Stop after a Shutdown whose
+// context ended, or while another Stop is waiting, returns nil at once.
 //
 // Called from a RequestHandler method, a method of ServerConfig.Metrics
 // (ServerMetrics or one of its optional extensions),

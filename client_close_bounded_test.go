@@ -165,3 +165,74 @@ func TestClientClose_DialerConnCloseThatBlocks(t *testing.T) {
 		}
 	})
 }
+
+// clientClosing.wait, which a Close uses for its own close and a second Close
+// for the first one's: it reports an ended close as ended whenever it is
+// called, waits for one that ends before the deadline, and stops waiting at
+// the deadline for one that does not.
+func TestClientClosing_Wait(t *testing.T) {
+	newClosing := func() *clientClosing {
+		c := &clientClosing{done: make(chan struct{}), drained: make(chan struct{})}
+		c.deadline = time.Now().Add(closeBoundTimeout)
+		close(c.drained)
+		return c
+	}
+	t.Run("ended", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newClosing()
+			close(c.done)
+			time.Sleep(2 * closeBoundTimeout) // past the deadline
+			if !c.wait() {
+				t.Error("wait = false for a close that has ended")
+			}
+		})
+	})
+	t.Run("ends before the deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newClosing()
+			start := time.Now()
+			go func() {
+				time.Sleep(closeBoundTimeout / 2)
+				close(c.done)
+			}()
+			if !c.wait() {
+				t.Error("wait = false for a close that ended before the deadline")
+			}
+			if d := time.Since(start); d != closeBoundTimeout/2 {
+				t.Errorf("wait returned after %v, want %v", d, closeBoundTimeout/2)
+			}
+		})
+	})
+	t.Run("deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newClosing()
+			start := time.Now()
+			if c.wait() {
+				t.Error("wait = true for a close that has not ended")
+			}
+			if d := time.Since(start); d != closeBoundTimeout {
+				t.Errorf("wait returned after %v, want %v", d, closeBoundTimeout)
+			}
+			close(c.done)
+		})
+	})
+	t.Run("waits for the drain", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := &clientClosing{done: make(chan struct{}), drained: make(chan struct{})}
+			go func() {
+				time.Sleep(closeBoundTimeout)
+				c.deadline = time.Now().Add(closeBoundTimeout)
+				close(c.drained)
+				time.Sleep(closeBoundTimeout / 2)
+				close(c.done)
+			}()
+			start := time.Now()
+			if !c.wait() {
+				t.Error("wait = false for a close that ended before the deadline")
+			}
+			if d, want := time.Since(start), closeBoundTimeout+closeBoundTimeout/2; d != want {
+				t.Errorf("wait returned after %v, want %v", d, want)
+			}
+		})
+	})
+}

@@ -81,6 +81,7 @@ func TestEngine_DeferDeliversAfterTheTurn(t *testing.T) {
 		if len(nested) != 1 || nested[0] != nil {
 			t.Fatalf("request from OnAttempt: %v, want served", nested)
 		}
+		synctest.Wait() // the reporter's lane
 		if len(events) != 1 || events[0] != ConnDialed {
 			t.Errorf("events %v, want the dial of Open", events)
 		}
@@ -527,65 +528,70 @@ func TestGate_HoldGoroutine(t *testing.T) {
 	}
 }
 
-// The connection events are delivered in the order they happened, whichever
-// goroutine delivers them: an event a request queued while it held the turn
-// is not overtaken by one Close reports at once; one reported from the
-// observer is delivered after the one being delivered; an observer that ends
-// its goroutine leaves the rest to the next delivery; beyond the bound,
-// events are dropped and counted.
+// The connection events are delivered in the order they were reported, on
+// the reporter's own goroutine: the goroutine that reports never delivers, so
+// an observer that blocks holds no request and no Close; one reported from
+// the observer is delivered after the one being delivered; an observer that
+// ends its goroutine leaves the rest to a new one; beyond the bound, events
+// are dropped and counted.
 func TestReporterOrder(t *testing.T) {
-	var got []uint64
-	var dropped []int
-	var o observer
-	o = newObserver(func(ev ConnEvent) {
-		got = append(got, ev.ID)
-		if ev.ID == 10 {
-			o.report(context.Background(), ConnEvent{ID: 11})
+	synctest.Test(t, func(t *testing.T) {
+		var got []uint64
+		var dropped []int
+		block := make(chan struct{})
+		var o observer
+		o = newObserver(func(ev ConnEvent) {
+			got = append(got, ev.ID)
+			switch ev.ID {
+			case 10:
+				o.report(context.Background(), ConnEvent{ID: 11})
+			case 20:
+				runtime.Goexit()
+			case 30:
+				<-block
+			}
+		}, func(n int) { dropped = append(dropped, n) })
+		if newObserver(nil, nil) != nil {
+			t.Fatal("an observer without a function")
 		}
-		if ev.ID == 20 {
-			runtime.Goexit()
+		var none observer
+		none.report(context.Background(), ConnEvent{ID: 99}) // reports nothing
+		if none.busy() {
+			t.Fatal("a nil observer is busy")
 		}
-	}, func(n int) { dropped = append(dropped, n) })
-	if newObserver(nil, nil) != nil {
-		t.Fatal("an observer without a function")
-	}
-	var none observer
-	none.report(context.Background(), ConnEvent{ID: 99}) // reports nothing
 
-	// A request's event, then Close's.
-	rec := deferred.New(nil)
-	ctx := deferred.With(context.Background(), rec)
-	o.report(ctx, ConnEvent{ID: 1})
-	o.report(context.Background(), ConnEvent{ID: 2})
-	rec.Flush()
-	// Reported from the observer.
-	o.report(context.Background(), ConnEvent{ID: 10})
-	if want := []uint64{1, 2, 10, 11}; !slices.Equal(got, want) {
-		t.Fatalf("delivered %v, want %v", got, want)
-	}
+		o.report(context.Background(), ConnEvent{ID: 1})
+		o.report(context.Background(), ConnEvent{ID: 2})
+		o.report(context.Background(), ConnEvent{ID: 10})
+		synctest.Wait()
+		if want := []uint64{1, 2, 10, 11}; !slices.Equal(got, want) {
+			t.Fatalf("delivered %v, want %v", got, want)
+		}
 
-	// An observer that ends its goroutine.
-	got = nil
-	o.report(ctx, ConnEvent{ID: 20})
-	o.report(ctx, ConnEvent{ID: 21})
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		rec.Flush()
-	}()
-	<-exited
-	o.report(context.Background(), ConnEvent{ID: 22})
-	if want := []uint64{20, 21, 22}; !slices.Equal(got, want) {
-		t.Fatalf("delivered %v, want %v", got, want)
-	}
+		// An observer that ends its goroutine.
+		got = nil
+		o.report(context.Background(), ConnEvent{ID: 20})
+		o.report(context.Background(), ConnEvent{ID: 21})
+		synctest.Wait()
+		if want := []uint64{20, 21}; !slices.Equal(got, want) {
+			t.Fatalf("delivered %v, want %v", got, want)
+		}
 
-	// Beyond the bound.
-	got = nil
-	for i := range deferred.Limit + 2 {
-		o.report(ctx, ConnEvent{ID: uint64(100 + i)})
-	}
-	rec.Flush()
-	if len(got) != deferred.Limit || len(dropped) != 1 || dropped[0] != 2 {
-		t.Fatalf("delivered %d, dropped %v, want %d and [2]", len(got), dropped, deferred.Limit)
-	}
+		// An observer that blocks: reporting does not wait; beyond the bound,
+		// events are dropped, counted once the lane catches up.
+		got = nil
+		o.report(context.Background(), ConnEvent{ID: 30})
+		synctest.Wait()
+		if !o.busy() {
+			t.Fatal("the reporter is not busy while the observer blocks")
+		}
+		for i := range deferred.Limit + 2 {
+			o.report(context.Background(), ConnEvent{ID: uint64(100 + i)})
+		}
+		close(block)
+		synctest.Wait()
+		if len(got) != 1+deferred.Limit || len(dropped) != 1 || dropped[0] != 2 {
+			t.Fatalf("delivered %d, dropped %v, want %d and [2]", len(got), dropped, 1+deferred.Limit)
+		}
+	})
 }

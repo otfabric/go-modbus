@@ -2,6 +2,47 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.31.0: `Client.Close` drains, then aborts
+
+What changed: `Close` lets the requests in flight finish within `Config.Timeout`, then closes the connections under the ones still running, which fail with `ErrClientNotOpen` and are counted in `ClientInfo.AbandonedRequests`. Requests waiting for the connection, a slot of the pool or a retry fail at once with `ErrClientNotOpen`, as before. The connections then have another `Config.Timeout` to close, so `Close` returns within twice `Config.Timeout`. The closes are reported to `ClientConnectionMetrics`, and the failures of a `Dialer` connection's methods logged, on goroutines of the library, after `Close` may have returned. Up to v1.30.0 `Close` closed the connections under the requests in flight at once.
+
+What to do:
+
+- A shutdown path that closes a client while requests run: expect `Close` to take up to `Config.Timeout` longer, and the requests to return their own outcome when they finish in that time. To cut them short, cancel their contexts before `Close`.
+- Code that read `ClientConnectionMetrics` close events right after `Close`: wait for them.
+- Watch `Info().AbandonedRequests`: a request it counts may have reached the device.
+- There is no option that restores the v1.30.0 behaviour.
+
+## v1.31.0: `Server.Stop` and `Shutdown` are bounded by `StopTimeout`
+
+What changed: `Stop`, and `Shutdown` whatever its context, wait at most `ServerConfig.StopTimeout` (default 10 s) for the server's goroutines. A handler or another callback that ignores the stop is then abandoned and counted in `AbandonedCallbacks`, and the call returns an error matching `context.DeadlineExceeded`. Up to v1.30.0 `Stop`, and a `Shutdown` whose context did not end, waited without a bound.
+
+What to do:
+
+- Nothing, for handlers that honour their context or return quickly.
+- A `Stop` whose error was ignored or treated as fatal: it can now be a timeout; check `errors.Is(err, context.DeadlineExceeded)` and `AbandonedCallbacks()`.
+- Handlers that legitimately run longer than 10 s at shutdown: raise `StopTimeout`. Any value is a bound; none waits without one.
+
+## v1.31.0: a request abandoned while writing reports an unknown outcome
+
+What changed: a request whose `Config.Dialer` connection is abandoned while its `Write` still runs fails with an error that matches `ErrOutcomeUnknown` as well as `ErrRequestTimedOut`. The abandoned write may still complete, and the device may then receive that request after requests the client sent later.
+
+What to do:
+
+- Code that checks `ErrRequestTimedOut` keeps working.
+- A write that fails with `ErrOutcomeUnknown` may have been applied, possibly after a later write to the same register: read the value back before relying on it, and do not resend it blindly.
+
+## v1.31.0: the client runs no application code under a request's turn
+
+What changed: the error methods of a `Dialer` connection's errors run on the connection's goroutine; `ClientConnectionMetrics` events are delivered on a goroutine of the client's; `Open`, the `MinConns` pre-warm and the pool's dials wait for a `Dialer` at most `DialTimeout`, and a pool request that stops waiting gives its slot back; a `Dialer` that calls `runtime.Goexit` during a dial fails it with `ErrCallbackExited`; at most `MaxConns`+1 `Dialer` connections are kept abandoned, with a pool too. On `tcp+tls`, `New` refuses a `ConfigureTLS` result with `Renegotiation` other than `tls.RenegotiateNever`, with `Rand` set, or with `Time` set together with a `ClientSessionCache`; a `ClientSessionCache`'s `Put` runs on a goroutine of the client's, and a ticket that arrives while 16 wait is dropped and counted in `ClientInfo.EventsDropped`.
+
+What to do:
+
+- A `ConfigureTLS` that sets `Renegotiation`, `Rand`, or `Time` with a session cache: remove it; `New` returns a configuration error otherwise. A device that requires renegotiation can no longer be reached with this client.
+- A `Dialer` that ignores its context: `Open` now fails at `DialTimeout` with an error matching `ErrRequestTimedOut` and `context.DeadlineExceeded`; the connection it returns later is closed.
+- Code that read `ClientConnectionMetrics` events right after a request: wait for them.
+- There is no option that restores the v1.30.0 behaviour.
+
 ## v1.30.0: the server's reader no longer writes `Logger` entries
 
 What changed: the entries the goroutine reading a connection's requests used to write itself (each received frame at debug level, the warnings for a header it could not frame) are kept, at most 256, and written by the connection's goroutine, in order, before the request they precede is served and when the connection ends. A `Logger` that blocks no longer stops the reader, so a client that leaves cancels the handler's context at once. A `Logger` that calls `runtime.Goexit` on such an entry now closes the connection with `CloseCallbackExited` and `ErrCallbackExited`; up to v1.29.0 the connection was reported closed with `CloseReason(0)`. Entries beyond 256 waiting are dropped and counted in `Server.EventsDropped`.

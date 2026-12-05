@@ -141,11 +141,19 @@ func TestClientTransportFailuresBeyondTheDepth(t *testing.T) {
 		c.transportFailures.add(&callback.Failure{Name: "net.Conn.Write", Value: "gone", Stack: []byte("goroutine 1")})
 	}
 	c.logTransportFailures()
+	waitLanes() // logged on the client's failure lane
 	n := strings.Count(log.dump(), "net.Conn.Write did not return normally")
 	if n != failureLogDepth {
 		t.Errorf("%d failures logged, want %d", n, failureLogDepth)
 	}
 	if !log.has("E ", "2 more calls of Dialer connections did not return normally") {
 		t.Fatalf("no line for the failures beyond the depth:\n%s", log.dump())
+	}
+	// A flush that finds the failures logged by the one before it (two can
+	// be queued on the lane) logs nothing more.
+	before := log.dump()
+	c.flushTransportFailures()
+	if after := log.dump(); after != before {
+		t.Errorf("a flush with nothing pending logged:\n%s", strings.TrimPrefix(after, before))
 	}
 }

@@ -151,7 +151,9 @@ func TestServerL10_CallbackStopsTheServer(t *testing.T) {
 // L10, server. A Stop or Shutdown called from a handler, or from a hook, waits
 // for the handlers of the other connections: it returns once the one in
 // progress has returned (Stop, Shutdown with a context that does not end), or
-// when its context ends, with that context's error.
+// when its context ends, with that context's error. Either waits at most
+// ServerConfig.StopTimeout (TestServerC4_StopBoundedWhileHandlerIgnoresTheStop);
+// the handlers here return well within it.
 func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 	for _, site := range []string{"handler", "OnResponse"} {
 		for _, until := range []string{"handler returns", "context ends"} {
@@ -248,7 +250,9 @@ func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 
 // L10, server. A Stop on a goroutine the server does not run, whether a
 // handler started it (go srv.Stop()) or not, waits for the handler in
-// progress, and returns once it has returned.
+// progress, and returns once it has returned, within ServerConfig.StopTimeout
+// (a handler that does not return by then:
+// TestServerC4_StopBoundedWhileHandlerIgnoresTheStop).
 func TestServerL10_StopOnAnotherGoroutineWaitsForTheHandler(t *testing.T) {
 	for _, from := range []string{"started by the handler", "the test"} {
 		t.Run(from, func(t *testing.T) {

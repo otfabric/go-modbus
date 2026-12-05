@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/apperr"
 	"github.com/otfabric/go-modbus/internal/deferred"
 	"github.com/otfabric/go-modbus/internal/goid"
 	"github.com/otfabric/go-modbus/internal/logging"
@@ -98,7 +99,8 @@ type Config struct {
 	OnDropped func(n int)
 
 	// DialBound bounds how long a request waits for a re-dial of the single
-	// connection, besides its context and Close. Zero: no bound of its own.
+	// connection or a dial of a pool connection, and Open for its dials,
+	// besides their context and Close. Zero: no bound of its own.
 	DialBound time.Duration
 
 	// Gate is shared by the engines of one client (see Gate). Nil: the
@@ -129,6 +131,15 @@ type Engine struct {
 	mu     sync.Mutex
 	closed bool
 	isOpen bool
+	// draining is set by Drain: no attempt starts any more, and closing is
+	// closed to wake the requests waiting for the turn, a slot or a retry.
+	// inflight counts the attempts running; drained is closed when the last
+	// one ends while draining.
+	draining      bool
+	closing       chan struct{}
+	inflight      int
+	drained       chan struct{}
+	drainedClosed bool
 	// done is closed by Close: it wakes callers waiting for their turn or
 	// sleeping between retry attempts.
 	done chan struct{}
@@ -172,6 +183,8 @@ func NewEngine(cfg Config) *Engine {
 		cfg:          cfg,
 		logger:       logging.NewPrefixedLogger("session", l),
 		done:         make(chan struct{}),
+		closing:      make(chan struct{}),
+		drained:      make(chan struct{}),
 		closedCtx:    closedCtx,
 		cancelClosed: cancelClosed,
 		turn:         make(chan struct{}, 1),
@@ -201,18 +214,22 @@ func (e *Engine) Open(ctx context.Context) error {
 	var tr Transport[*adu.Request, *adu.Response]
 	var meta connMeta
 	if e.cfg.UsePool && e.cfg.MaxConns > 1 {
-		p, err := newPool[*adu.Request, *adu.Response](ctx, e.cfg.MinConns, e.cfg.MaxConns, e.cfg.Dial, e.observe())
+		p, err := newBoundedPool[*adu.Request, *adu.Response](ctx, e.cfg.MinConns, e.cfg.MaxConns, e.cfg.Dial, e.observe(), e.gate, e.cfg.DialBound)
 		if err != nil {
 			return err
 		}
-		p.gate, p.track = e.gate, e.cfg.AppTransport
+		p.track, p.stop = e.cfg.AppTransport, e.closing
 		pool = p
 	} else {
-		t, m, err := dialConn(ctx, e.cfg.Dial, e.observe(), OriginOpen, false)
+		// Waited for at most DialBound: a dial Open stops waiting for goes
+		// on, and the connection it brings is closed (see boundedDial).
+		o := e.observe()
+		r, err := boundedDial(ctx, e.gate, e.cfg.DialBound, e.done, e.cfg.Dial, o, OriginOpen, false,
+			func(r dialOutcome[*adu.Request, *adu.Response]) { closeOrphan(r, o, false) })
 		if err != nil {
 			return err
 		}
-		tr, meta = t, m
+		tr, meta = r.t, r.meta
 	}
 
 	e.mu.Lock()
@@ -256,7 +273,7 @@ func (e *Engine) Open(ctx context.Context) error {
 // holds.
 func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, error) {
 	e.mu.Lock()
-	if e.closed || !e.isOpen {
+	if e.closed || !e.isOpen || e.draining {
 		e.mu.Unlock()
 		return nil, protocol.ErrClientNotOpen
 	}
@@ -308,12 +325,25 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			// error was one that breaks the connection.
 			closeFailed = e.dropTransport(ctx, failedOn, DiscardRetry, lastErr)
 		}
+		if !e.beginAttempt() {
+			// Close is draining: no attempt starts any more. (Reached by a
+			// retry; the first attempt finds the turn or a slot first, which
+			// fail the same way once Close has begun.)
+			if closeFailed != nil {
+				closeFailed()
+			}
+			return nil, errors.Join(lastErr, protocol.ErrClientNotOpen)
+		}
 		attemptStart := time.Now()
 		res, used, closeUsed, err := e.executeOnce(ctx, req, pool, attempt)
+		e.endAttempt()
 		if held {
 			e.releaseTurn()
 			held = false
 		}
+		// The connection is let go: the application's errors in err may
+		// unwrap to the application's code again.
+		apperr.Open(err)
 		// Without the turn: what the application's code does from here on
 		// holds no other request.
 		if closeFailed != nil {
@@ -346,8 +376,9 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			return res, nil
 		}
 		// Close tears the connections down under the running requests: whatever
-		// the transport reported, the reason is that the client is closed.
-		if e.isClosed() {
+		// the transport reported, the reason is that the client is closed. A
+		// failed attempt is not retried once Close drains.
+		if e.isClosing() {
 			if errors.Is(err, protocol.ErrClientNotOpen) {
 				return nil, err
 			}
@@ -379,7 +410,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			case <-ctx.Done():
 				timer.Stop()
 				return nil, ctx.Err()
-			case <-e.done:
+			case <-e.closing:
 				timer.Stop()
 				return nil, errors.Join(err, protocol.ErrClientNotOpen)
 			case <-timer.C:
@@ -400,7 +431,7 @@ func (e *Engine) takeTurn(ctx context.Context) error {
 		}
 		select {
 		case e.turn <- struct{}{}:
-		case <-e.done:
+		case <-e.closing:
 			return protocol.ErrClientNotOpen
 		case <-ctx.Done():
 			return ctx.Err()
@@ -428,22 +459,93 @@ type redialError struct{ err error }
 func (r *redialError) Error() string { return r.err.Error() }
 func (r *redialError) Unwrap() error { return r.err }
 
-// dialBoundError is the error of a request that stopped waiting for a re-dial
-// at Config.DialBound: the dial goes on (see Gate). It matches
-// ErrRequestTimedOut and os.ErrDeadlineExceeded.
+// dialBoundError is the error of Open, or a request, that stopped waiting for
+// a dial at Config.DialBound: the dial goes on (see Gate). It is a timeout:
+// it matches ErrRequestTimedOut, os.ErrDeadlineExceeded and
+// context.DeadlineExceeded, like a dial that ended at its timeout, and is a
+// net.Error whose Timeout reports true.
 type dialBoundError struct{ bound time.Duration }
 
 func (e *dialBoundError) Error() string {
 	return fmt.Sprintf("%v: the connection attempt had not ended after %v", protocol.ErrRequestTimedOut, e.bound)
 }
 func (e *dialBoundError) Unwrap() []error {
-	return []error{protocol.ErrRequestTimedOut, os.ErrDeadlineExceeded}
+	return []error{protocol.ErrRequestTimedOut, os.ErrDeadlineExceeded, context.DeadlineExceeded}
 }
+
+// Timeout reports true: see net.Error.
+func (e *dialBoundError) Timeout() bool { return true }
+
+// Temporary reports true, as a timeout of package net does.
+func (e *dialBoundError) Temporary() bool { return true }
 
 func (e *Engine) isClosed() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.closed
+}
+
+// isClosing reports whether Close has begun: it drains, or has closed.
+func (e *Engine) isClosing() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed || e.draining
+}
+
+// beginAttempt counts an attempt that starts, unless Close drains or has
+// closed the engine.
+func (e *Engine) beginAttempt() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.draining {
+		return false
+	}
+	e.inflight++
+	return true
+}
+
+// endAttempt counts an attempt that ended, and tells Drain when it was the
+// last.
+func (e *Engine) endAttempt() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.inflight--
+	if e.draining && e.inflight == 0 && !e.drainedClosed {
+		e.drainedClosed = true
+		close(e.drained)
+	}
+}
+
+// Drain begins Close gracefully: no attempt starts any more, the requests
+// waiting for the turn, a slot or a retry fail with ErrClientNotOpen, and
+// the attempts in flight are waited for at most bound. It returns how many
+// were still running then: Close abandons them (CloseDeferred closes their
+// connections under them). Modbus has no release service: an attempt is
+// either finished or abandoned.
+func (e *Engine) Drain(bound time.Duration) (abandoned int) {
+	e.mu.Lock()
+	if e.closed || e.draining {
+		e.mu.Unlock()
+		return 0
+	}
+	e.draining = true
+	close(e.closing)
+	if e.inflight == 0 {
+		e.mu.Unlock()
+		return 0
+	}
+	drained := e.drained
+	e.mu.Unlock()
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case <-drained:
+		return 0
+	case <-t.C:
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.inflight
 }
 
 // transport returns the single connection, dialling a new one if there is none.
@@ -463,7 +565,7 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 	var bound <-chan time.Time
 	for {
 		e.mu.Lock()
-		if e.closed {
+		if e.closed || e.draining {
 			e.mu.Unlock()
 			return nil, 0, protocol.ErrClientNotOpen
 		}
@@ -496,7 +598,9 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 					return nil, 0, protocol.ErrClientNotOpen
 				}
 				if d.err != nil {
-					return nil, 0, &redialError{err: mapDialTimeout(d.err)}
+					// Mapped by the dial's goroutine: the dial error's
+					// methods are the application's code.
+					return nil, 0, &redialError{err: d.err}
 				}
 			}
 			// A connection is in place, or the dial this request waited for was
@@ -505,7 +609,9 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 		case <-ctx.Done():
 			d.waiting.Add(-1)
 			return nil, 0, &redialError{err: mapDialTimeout(ctx.Err())}
-		case <-e.done:
+		case <-e.closing:
+			// Close has begun: a request waiting for a connection has sent
+			// nothing, and Close does not wait for it.
 			d.waiting.Add(-1)
 			return nil, 0, protocol.ErrClientNotOpen
 		case <-bound:
@@ -527,6 +633,16 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	id := goid.ID()
 	d.gid.Store(id)
 	e.gate.hold(id)
+	// A Dialer (or the connection's code, or a TLS callback) that ends this
+	// goroutine with runtime.Goexit must not leave the re-dial running for
+	// good: it ends with ErrCallbackExited, and the next request dials again.
+	ended := false
+	defer func() {
+		if !ended {
+			e.gate.release(id)
+			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
+		}
+	}()
 	local := deferred.New(nil)
 	cctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -559,7 +675,8 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	}
 	e.gate.release(id)
 	left := deferred.From(ctx).Append(local)
-	e.gate.endRedial(d, err, err == nil && t == nil)
+	ended = true
+	e.gate.endRedial(d, mapDialTimeoutGuarded(err), err == nil && t == nil)
 	for _, fn := range left {
 		fn()
 	}
@@ -676,8 +793,25 @@ func mapDialTimeout(err error) error {
 	return err
 }
 
+// mapDialTimeoutGuarded is mapDialTimeout for the goroutine of a dial: the
+// methods of a dial error are the application's code, and one that panics
+// leaves the error unmapped rather than end the process.
+func mapDialTimeoutGuarded(err error) (mapped error) {
+	defer func() {
+		if recover() != nil {
+			mapped = err
+		}
+	}()
+	return mapDialTimeout(err)
+}
+
 func mapTimeout(err error) error {
 	if err != nil && os.IsTimeout(err) {
+		// A write the client abandoned may still be delivered: the request
+		// says so (ErrOutcomeUnknown), and still matches ErrRequestTimedOut.
+		if errors.Is(err, protocol.ErrOutcomeUnknown) {
+			return fmt.Errorf("%w: %w", protocol.ErrRequestTimedOut, err)
+		}
 		return protocol.ErrRequestTimedOut
 	}
 	return err
@@ -701,6 +835,10 @@ func (e *Engine) CloseDeferred() (report func(), err error) {
 	if !e.closed {
 		e.closed = true
 		close(e.done)
+		if !e.draining {
+			e.draining = true
+			close(e.closing)
+		}
 		e.cancelClosed()
 	}
 	e.isOpen = false

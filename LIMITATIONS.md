@@ -181,7 +181,32 @@ by default) bounds all the connections of one source.
   connection) still run, a request that needs a new connection fails at once
   with `ErrRequestTimedOut` instead of dialling, so a connection that never
   returns holds at most a few goroutines, not one per request. Up to v1.29.0
-  such a connection held the turn or slot until it returned.
+  such a connection held the turn or slot until it returned. Since v1.31.0
+  the bound counts the connections in use and being dialled with the
+  abandoned ones, so it holds for a pool too (up to v1.30.0 a pool could
+  leave 2×`MaxConns`).
+- A request whose `Dialer` connection is abandoned while its `Write` still
+  runs fails with an error matching `ErrOutcomeUnknown` (and
+  `ErrRequestTimedOut`). The library cannot take the write back: it may still
+  complete, and the device may then receive the abandoned request **after**
+  requests the client sent later on a new connection, for example an older
+  value written over a newer one. A write request that fails with
+  `ErrOutcomeUnknown` must be treated as possibly applied, at an unknown
+  time; read the value back, or serialise writes to one register in the
+  application, before relying on its state. Since v1.31.0 (up to v1.30.0 the
+  error matched `ErrRequestTimedOut` only, which reads as "not applied").
+- `Open`, the pre-warm of `MinConns` connections and a dial of the pool wait
+  for a `Dialer` at most `DialTimeout` (since v1.31.0): the dial goes on, on
+  a goroutine of its own, and a connection it brings later is closed, not
+  used. A pool request that stops waiting for its dial gives its slot back
+  at once.
+- Error methods: the `Error`, `Timeout`, `Is`, `As` and `Unwrap` methods of an
+  error that a `Dialer` connection returns are called on the connection's
+  goroutine, within the same bound as the method that returned it (since
+  v1.31.0). The client matches the result against its own sentinels there;
+  `errors.Is` and `errors.As` reach the application's error once the request
+  has let its connection go. An error method that blocks therefore holds its
+  request until the bound, never another request.
 - A request the client cannot recognise as made from its own transport code
   (a context not derived from the `Dialer`'s, on another goroutine the
   callback waits for) is not refused with `ErrReentrantRequest`: it waits
@@ -189,7 +214,23 @@ by default) bounds all the connections of one source.
 - A re-dial that does not return stays the client's one re-dial until it
   does (`ClientInfo.AbandonedDial`): the requests that need a connection
   meanwhile fail at `DialTimeout`, or at their context's end. A `Dialer` that
-  honours its context does not stay: `Close` cancels it.
+  honours its context does not stay: `Close` cancels it. A `Dialer` that
+  calls `runtime.Goexit` ends the re-dial with `ErrCallbackExited` (since
+  v1.31.0).
+- `Close` is an abort with a bounded graceful drain (Modbus has no release
+  service): it lets the requests in flight finish within `Config.Timeout`,
+  closes the connections under the ones still running then, counts them in
+  `ClientInfo.AbandonedRequests`, and gives the connections another
+  `Config.Timeout` to close, so it returns within twice `Config.Timeout`.
+  A request abandoned this way may still have reached the device. Since
+  v1.31.0.
+- `tcp+tls` and `Config.ConfigureTLS`: a configuration that would make
+  crypto/tls run the application's code while a request reads or writes is
+  refused by `New` (`Renegotiation` other than `tls.RenegotiateNever`, `Rand`,
+  `Time` with a `ClientSessionCache`). The `Put` of a `ClientSessionCache`
+  runs on a goroutine of the client's, in order; a ticket that arrives while
+  16 wait is dropped and counted in `ClientInfo.EventsDropped`, so a cache
+  that blocks loses tickets rather than requests. Since v1.31.0.
 
 ## Known deviations
 
@@ -261,7 +302,9 @@ by default) bounds all the connections of one source.
   ([API.md § 3.2](API.md#32-lifecycle)). Only the first `Stop` or `Shutdown`
   waits: after a `Shutdown` whose context ended, nothing waits for the handlers
   that are still running, and `Server.AbandonedCallbacks` counts them (since
-  v1.29.0). The library cannot stop them: each keeps its connection's
+  v1.29.0). `Stop`, and `Shutdown` whatever its context, wait at most
+  `ServerConfig.StopTimeout` (default 10 s; since v1.31.0) and then abandon
+  and count what still runs in the same way. The library cannot stop them: each keeps its connection's
   `MaxClients` slot until it returns, also after the server was started again.
 - The guard on the application's code stops a call that panics. A server
   callback that calls `runtime.Goexit` cannot be stopped: its goroutine ends,

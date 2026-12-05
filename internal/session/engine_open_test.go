@@ -78,8 +78,9 @@ func modes(t *testing.T, fn func(t *testing.T, pool bool)) {
 }
 
 // Open does not hold the engine's lock while it dials: Close returns while a
-// dial is in progress, and the Open that dialled then closes what it dialled
-// and returns ErrClientNotOpen. On v1.15.3 Close waited for the dial.
+// dial is in progress, the Open returns ErrClientNotOpen, and what the dial
+// brings is closed when it returns (since v1.31.0 on the dial's goroutine:
+// Open does not wait for it). On v1.15.3 Close waited for the dial.
 func TestEngine_CloseDuringOpen(t *testing.T) {
 	modes(t, func(t *testing.T, pool bool) {
 		g := newGatedDial()
@@ -93,9 +94,7 @@ func TestEngine_CloseDuringOpen(t *testing.T) {
 		if err := await(t, "Open", opened); !errors.Is(err, protocol.ErrClientNotOpen) {
 			t.Fatalf("Open after Close: %v, want ErrClientNotOpen", err)
 		}
-		if n := g.closes.Load(); n != 1 {
-			t.Errorf("%d transports closed, want the one Open dialled", n)
-		}
+		waitFor(t, func() bool { return g.closes.Load() == 1 })
 		if engineOpen(e) {
 			t.Error("the engine is open")
 		}

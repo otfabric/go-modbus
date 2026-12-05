@@ -51,6 +51,7 @@ func (r *connRecorder) OnTLSHandshake(info TLSHandshakeInfo) {
 }
 
 func (r *connRecorder) snapshot() ([]ServerConnectionEvent, []ClientConnectionEvent, []TLSHandshakeInfo) {
+	waitLanes() // the client's connection events are delivered on a lane
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]ServerConnectionEvent(nil), r.server...),
@@ -243,9 +244,11 @@ func TestConnectionMetrics_PanicIsContained(t *testing.T) {
 	e2eEventually(t, "the server log line", func() bool {
 		return slog.has("E ", "ServerConnectionMetrics.OnServerConnection (opened) for", "did not return normally: server connection hook")
 	})
-	if !clog.has("E ", "ClientConnectionMetrics.OnClientConnection did not return normally: client connection hook") {
-		t.Error("the client's panic was not logged")
-	}
+	// The client's connection events are delivered, and their failures
+	// logged, on a lane (since v1.31.0).
+	e2eEventually(t, "the client log line", func() bool {
+		return clog.has("E ", "ClientConnectionMetrics.OnClientConnection did not return normally: client connection hook")
+	})
 }
 
 type panicClientConn struct{ countingServerMetricsClient }
@@ -448,6 +451,7 @@ func TestClientConnectionMetrics_CloseFromCallback(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("Close called from OnClientConnection deadlocked")
 			}
+			waitLanes()
 			if got := m.closes.Load(); got != tc.want {
 				t.Errorf("Close called from %d Closed events, want %d", got, tc.want)
 			}

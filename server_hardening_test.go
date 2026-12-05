@@ -374,6 +374,7 @@ func TestServerHardening_NegativeDurations(t *testing.T) {
 	for _, mut := range []func(*ServerConfig){
 		func(c *ServerConfig) { c.FirstRequestTimeout = -time.Second },
 		func(c *ServerConfig) { c.FrameTimeout = -time.Second },
+		func(c *ServerConfig) { c.StopTimeout = -time.Second },
 	} {
 		conf := &ServerConfig{URL: "tcp://127.0.0.1:0"}
 		mut(conf)
