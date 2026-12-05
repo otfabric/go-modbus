@@ -43,7 +43,11 @@ type TCP struct {
 	// OnAnomaly, when set (client use), receives the frames readResponse
 	// skips: another transaction ID, a protocol ID other than 0.
 	OnAnomaly AnomalyFunc
-	lastTxnID uint16
+	// ReadLogger, when set (server use), takes the entries of ReadFrame
+	// instead of Logger: the server's reader records them for the
+	// connection's goroutine rather than run the application's Logger.
+	ReadLogger logging.Logger
+	lastTxnID  uint16
 	// badHeader is the last MBAP header that could not be framed (an invalid
 	// length or a protocol ID other than 0), hasBadHeader whether there is one.
 	badHeader    [adu.MBAPHeaderLength]byte
@@ -155,16 +159,20 @@ func (tt *TCP) WriteResponse(res *adu.Response) error {
 // SetReadDeadline). Together with WriteFrame it lets a server read requests in
 // one goroutine while it answers earlier ones in another.
 func (tt *TCP) ReadFrame() (*adu.Request, uint16, error) {
-	req, txnID, err := tt.readMBAPFrameRaw()
+	l := tt.Logger
+	if tt.ReadLogger != nil {
+		l = tt.ReadLogger
+	}
+	req, txnID, err := tt.readMBAPFrameRaw(l)
 	if err != nil {
 		var lenErr *RequestLengthError
 		if errors.As(err, &lenErr) {
-			tt.Logger.Debugf("RX: unit=0x%02x fc=0x%02x: %v", req.UnitID, req.FunctionCode, err)
+			l.Debugf("RX: unit=0x%02x fc=0x%02x: %v", req.UnitID, req.FunctionCode, err)
 			return req, txnID, err
 		}
 		return nil, 0, err
 	}
-	tt.Logger.Debugf("RX: unit=0x%02x fc=0x%02x payload=% X", req.UnitID, req.FunctionCode, req.Payload)
+	l.Debugf("RX: unit=0x%02x fc=0x%02x payload=% X", req.UnitID, req.FunctionCode, req.Payload)
 	return req, txnID, nil
 }
 
@@ -258,7 +266,7 @@ func (tt *TCP) readResponse(req *adu.Request) (*adu.Response, error) {
 }
 
 func (tt *TCP) readMBAPFrame() (*adu.Response, uint16, error) {
-	req, txnID, err := tt.readMBAPFrameRaw()
+	req, txnID, err := tt.readMBAPFrameRaw(tt.Logger)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -270,7 +278,7 @@ func (tt *TCP) readMBAPFrame() (*adu.Response, uint16, error) {
 	}, txnID, nil
 }
 
-func (tt *TCP) readMBAPFrameRaw() (*adu.Request, uint16, error) {
+func (tt *TCP) readMBAPFrameRaw(l logging.Logger) (*adu.Request, uint16, error) {
 	header := make([]byte, adu.MBAPHeaderLength)
 	if err := tt.readHeader(header); err != nil {
 		return nil, 0, err
@@ -280,11 +288,11 @@ func (tt *TCP) readMBAPFrameRaw() (*adu.Request, uint16, error) {
 		tt.badHeader = [adu.MBAPHeaderLength]byte(header)
 		tt.hasBadHeader = true
 		if errors.Is(err, adu.ErrInvalidMBAPLength) {
-			tt.Logger.Warnf("invalid MBAP length (expected %d-%d)", adu.MBAPLengthMin, adu.MBAPLengthMax)
+			l.Warnf("invalid MBAP length (expected %d-%d)", adu.MBAPLengthMin, adu.MBAPLengthMax)
 			return nil, 0, protocol.ErrInvalidMBAPLength
 		}
 		if errors.Is(err, adu.ErrUnknownProtocolID) {
-			tt.Logger.Warnf("received unexpected protocol id")
+			l.Warnf("received unexpected protocol id")
 			if len(header) >= 6 {
 				bodyLen := int(adu.BytesToUint16(adu.BigEndian, header[4:6]))
 				if bodyLen >= adu.MBAPLengthMin && bodyLen <= adu.MBAPLengthMax {

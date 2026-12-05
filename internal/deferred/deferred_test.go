@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -196,5 +197,40 @@ func TestLogger(t *testing.T) {
 	want := lines{"D d 0102 1", "I i", "W w x", "E e"}
 	if !reflect.DeepEqual(out, want) {
 		t.Fatalf("got %q, want %q", out, want)
+	}
+}
+
+// A function that ends its goroutine during Flush leaves the ones after it,
+// and the drop count, in the Recorder; Discard drops and counts them.
+func TestFlushThatDoesNotReturnAndDiscard(t *testing.T) {
+	var reported []int
+	r := New(func(n int) { reported = append(reported, n) })
+	var ran []int
+	for i := range Limit + 1 {
+		r.Do(func() {
+			ran = append(ran, i)
+			if i == 1 {
+				runtime.Goexit()
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Flush()
+	}()
+	<-done
+	if !reflect.DeepEqual(ran, []int{0, 1}) || len(reported) != 0 {
+		t.Fatalf("ran %v, reported %v: want [0 1] and no report", ran, reported)
+	}
+	if n := r.Discard(); n != Limit-2+1 {
+		t.Fatalf("Discard = %d, want %d: the %d not run and the one dropped", n, Limit-1, Limit-2)
+	}
+	if n := r.Discard(); n != 0 {
+		t.Fatalf("Discard = %d after Discard", n)
+	}
+	var none *Recorder
+	if n := none.Discard(); n != 0 {
+		t.Fatalf("nil Discard = %d", n)
 	}
 }

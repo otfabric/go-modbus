@@ -235,6 +235,9 @@ func (mc *Client) retryPolicy() RetryPolicy {
 // dialApp calls Config.Dialer through call and returns its connection wrapped
 // in an appConn. A dialer that does not return normally fails the dial.
 func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net.Conn, error) {
+	if n := mc.abandonedConns.Load(); n >= mc.abandonedConnLimit() {
+		return nil, mc.errAbandonedConns(n)
+	}
 	var conn net.Conn
 	err := mc.callIn(ctx, "Config.Dialer", func() error {
 		c, err := dial(ctx, network, mc.endpoint)
@@ -242,62 +245,9 @@ func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net
 		return err
 	})
 	if conn != nil {
-		conn = &appConn{conn: conn, mc: mc}
+		conn = newAppConn(conn, mc)
 	}
 	return conn, err
-}
-
-// appConn is a connection returned by Config.Dialer, with every method called
-// through call. A method that does not return normally fails with that error,
-// as a failed read or write does: the request fails and the connection is not
-// used again. LocalAddr and RemoteAddr return nil then.
-type appConn struct {
-	conn net.Conn
-	mc   *Client
-}
-
-func (c *appConn) Read(b []byte) (n int, err error) {
-	err = c.mc.callTransport("net.Conn.Read (Config.Dialer)", func() error {
-		m, err := c.conn.Read(b)
-		n = m
-		return err
-	})
-	return n, err
-}
-
-func (c *appConn) Write(b []byte) (n int, err error) {
-	err = c.mc.callTransport("net.Conn.Write (Config.Dialer)", func() error {
-		m, err := c.conn.Write(b)
-		n = m
-		return err
-	})
-	return n, err
-}
-
-func (c *appConn) Close() error {
-	return c.mc.callTransport("net.Conn.Close (Config.Dialer)", c.conn.Close)
-}
-
-func (c *appConn) LocalAddr() (a net.Addr) {
-	_ = c.mc.callTransport("net.Conn.LocalAddr (Config.Dialer)", func() error { a = c.conn.LocalAddr(); return nil })
-	return a
-}
-
-func (c *appConn) RemoteAddr() (a net.Addr) {
-	_ = c.mc.callTransport("net.Conn.RemoteAddr (Config.Dialer)", func() error { a = c.conn.RemoteAddr(); return nil })
-	return a
-}
-
-func (c *appConn) SetDeadline(t time.Time) error {
-	return c.mc.callTransport("net.Conn.SetDeadline (Config.Dialer)", func() error { return c.conn.SetDeadline(t) })
-}
-
-func (c *appConn) SetReadDeadline(t time.Time) error {
-	return c.mc.callTransport("net.Conn.SetReadDeadline (Config.Dialer)", func() error { return c.conn.SetReadDeadline(t) })
-}
-
-func (c *appConn) SetWriteDeadline(t time.Time) error {
-	return c.mc.callTransport("net.Conn.SetWriteDeadline (Config.Dialer)", func() error { return c.conn.SetWriteDeadline(t) })
 }
 
 // reportTLSHandshake calls TLSHandshakeMetrics.OnTLSHandshake, when

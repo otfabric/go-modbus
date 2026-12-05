@@ -73,6 +73,10 @@ func (ms *Server) call(name string, line func() string, fn func() error) error {
 // ServerConnectionMetrics report the connection closed with
 // CloseCallbackExited, AuthorizationDecisionMetrics a decision that Failed,
 // ServerMetrics.OnError the request in progress. Since v1.24.0.
+//
+// On the client, it is the error of a method of a Config.Dialer connection
+// that called runtime.Goexit on the goroutine the client runs it on, and of
+// the request that used it (since v1.30.0).
 var ErrCallbackExited = errors.New("modbus: a callback of the application called runtime.Goexit")
 
 // reportRejected reports sock, the connection id closed for reason, to

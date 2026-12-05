@@ -136,13 +136,35 @@ func (r *Recorder) take(close bool) (events []func(), dropped int, done bool) {
 	return events, dropped, false
 }
 
+// run runs events, then reports dropped. When one of them does not return
+// (it called runtime.Goexit), the ones after it and the drop count go back
+// into r, ahead of what was recorded meanwhile, for Discard to count.
 func (r *Recorder) run(events []func(), dropped int) {
-	for _, fn := range events {
-		fn()
+	i := 0
+	defer func() {
+		if i < len(events) {
+			r.mu.Lock()
+			r.events = append(events[i+1:], r.events...)
+			r.dropped += dropped
+			r.mu.Unlock()
+		}
+	}()
+	for ; i < len(events); i++ {
+		events[i]()
 	}
 	if dropped > 0 && r.onDrop != nil {
 		r.onDrop(dropped)
 	}
+}
+
+// Discard drops what r holds without running it and returns how many
+// observations that was, those dropped before included. A nil r returns 0.
+func (r *Recorder) Discard() int {
+	if r == nil {
+		return 0
+	}
+	events, dropped, _ := r.take(false)
+	return len(events) + dropped
 }
 
 // Flush runs the observations recorded so far, in order, on the calling
