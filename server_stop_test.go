@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/otfabric/go-modbus/internal/goid"
 )
 
 // Row L10 of the lifecycle matrix in TESTING.md, server: Stop and Shutdown
@@ -164,7 +162,7 @@ func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 				var caller atomic.Uint64
 				returned := make(chan error, 1)
 				stop := func() {
-					caller.Store(goid.ID())
+					caller.Store(testGoroutineID())
 					if until == "context ends" {
 						returned <- ms.Shutdown(ctx)
 					} else {
@@ -260,7 +258,7 @@ func TestServerL10_StopOnAnotherGoroutineWaitsForTheHandler(t *testing.T) {
 			var caller atomic.Uint64
 			stopped := make(chan error, 1)
 			stop := func() {
-				caller.Store(goid.ID())
+				caller.Store(testGoroutineID())
 				stopped <- ms.Stop()
 			}
 			entered := make(chan struct{})

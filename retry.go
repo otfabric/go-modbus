@@ -21,6 +21,18 @@ import (
 // equally to reads and writes; after a request may have been written to the
 // wire, a retry can deliver a write at least once. Prefer NoRetry for
 // non-idempotent writes, or use application-level idempotency.
+//
+// An attempt whose outcome is unknown (an error that matches
+// ErrOutcomeUnknown: its write may still be delivered, after a retry's) is
+// never retried: the client does not call ShouldRetry for it, and the
+// request returns that error (since v1.32.0; up to v1.31.0 a policy that
+// retried ErrRequestTimedOut retried it).
+//
+// ShouldRetry is a decision of the application: the client waits for it at
+// most Config.RetryDecisionTimeout, and fails closed (no retry) when it does
+// not return by then, does not return normally, or cannot be called (see
+// Config.RetryDecisionTimeout). The policies of this package are the
+// library's code and are called directly.
 type RetryPolicy = intsession.RetryPolicy
 
 // ExponentialBackoffConfig is the public alias for the internal/session.ExponentialBackoffConfig.
@@ -41,20 +53,27 @@ const (
 	JitterEqual = intsession.JitterEqual
 )
 
+// DefaultMaxAttempts is the number of retries of an exponential back-off
+// whose MaxAttempts is zero or negative (ExponentialBackoffConfig.MaxAttempts,
+// ExponentialBackoff). Since v1.32.0; up to v1.31.0 zero meant unlimited
+// retries.
+const DefaultMaxAttempts = intsession.DefaultMaxAttempts
+
 // NoRetry returns a RetryPolicy that never retries; requests fail on the first error.
 // This is the default behaviour when Config.RetryPolicy is nil.
 func NoRetry() RetryPolicy { return intsession.NoRetry() }
 
 // ExponentialBackoff returns an exponential back-off RetryPolicy with common defaults.
 // delay grows as base × 2^attempt, capped at maxDelay; retries stop after maxAttempts.
-// Passing maxAttempts = 0 means unlimited retries.
+// Passing maxAttempts = 0 (or a negative value) means DefaultMaxAttempts, 3
+// (since v1.32.0; up to v1.31.0 it meant unlimited retries).
 func ExponentialBackoff(base, maxDelay time.Duration, maxAttempts int) RetryPolicy {
 	return intsession.ExponentialBackoff(base, maxDelay, maxAttempts)
 }
 
 // NewExponentialBackoff constructs an exponential back-off RetryPolicy from a
 // full ExponentialBackoffConfig, allowing control over RetryOnTimeout, Jitter
-// and unlimited attempts. With Jitter set it draws each wait from a source of
+// and the number of attempts (MaxAttempts; zero means DefaultMaxAttempts). With Jitter set it draws each wait from a source of
 // its own that is safe for concurrent use.
 func NewExponentialBackoff(cfg ExponentialBackoffConfig) RetryPolicy {
 	return intsession.NewExponentialBackoff(cfg)

@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/apperr"
 	"github.com/otfabric/go-modbus/internal/deferred"
-	"github.com/otfabric/go-modbus/internal/goid"
 	"github.com/otfabric/go-modbus/internal/logging"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
@@ -95,8 +95,16 @@ type Config struct {
 	// of its own, then reach that request before it returns.
 	Defer bool
 	// OnDropped, when set, is told after a delivery how many observations a
-	// request dropped since the last one (see deferred.Limit).
+	// request dropped since the last one (see deferred.Limit), and by the
+	// lane of Connections how many events it dropped.
 	OnDropped func(n int)
+	// Dropped, when set, counts the events the lane of Connections dropped,
+	// as it drops them (OnDropped is then not to count them again).
+	Dropped *atomic.Uint64
+
+	// Reporter, when set, reports to its function instead of Connections:
+	// the client's, which outlives the engine (see Reporter).
+	Reporter *Reporter
 
 	// DialBound bounds how long a request waits for a re-dial of the single
 	// connection or a dial of a pool connection, and Open for its dials,
@@ -108,10 +116,8 @@ type Config struct {
 	Gate *Gate
 
 	// AppTransport says that the connections run the application's code (a
-	// dialer of its own): a request registers its goroutine with the Gate
-	// while it holds the turn or a slot, so that a request made from that
-	// code fails with ErrReentrantRequest, and a single connection it drops is
-	// closed once it has released the turn.
+	// dialer of its own): a single connection a request drops is closed once
+	// it has released the turn.
 	AppTransport bool
 }
 
@@ -135,7 +141,12 @@ type Engine struct {
 	// closed to wake the requests waiting for the turn, a slot or a retry.
 	// inflight counts the attempts running; drained is closed when the last
 	// one ends while draining.
-	draining      bool
+	draining bool
+	// abandonedAt is set by a Drain whose bound passed with attempts in
+	// flight, when it counts them: each of those fails with
+	// ErrClientNotOpen whatever its own outcome, so that the count Drain
+	// returned is exact (since v1.32.0).
+	abandonedAt   bool
 	closing       chan struct{}
 	inflight      int
 	drained       chan struct{}
@@ -152,10 +163,7 @@ type Engine struct {
 	// observers, the RetryPolicy and the wait between attempts run without
 	// it, and a re-dial runs on a goroutine of its own (see transport).
 	turn chan struct{}
-	// holder is the goroutine id of the request that holds turn, registered
-	// with gate (Config.AppTransport only); read and written by that request.
-	holder uint64
-	gate   *Gate
+	gate *Gate
 	// conns reports to Config.Connections, in order (see reporter).
 	conns observer
 	pool  *Pool[*adu.Request, *adu.Response]
@@ -179,6 +187,10 @@ func NewEngine(cfg Config) *Engine {
 		g = NewGate()
 	}
 	closedCtx, cancelClosed := context.WithCancel(context.Background())
+	conns := cfg.Reporter
+	if conns == nil {
+		conns = newObserver(cfg.Connections, cfg.Dropped, cfg.OnDropped)
+	}
 	return &Engine{
 		cfg:          cfg,
 		logger:       logging.NewPrefixedLogger("session", l),
@@ -189,7 +201,7 @@ func NewEngine(cfg Config) *Engine {
 		cancelClosed: cancelClosed,
 		turn:         make(chan struct{}, 1),
 		gate:         g,
-		conns:        newObserver(cfg.Connections, cfg.OnDropped),
+		conns:        conns,
 	}
 }
 
@@ -218,7 +230,7 @@ func (e *Engine) Open(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p.track, p.stop = e.cfg.AppTransport, e.closing
+		p.stop = e.closing
 		pool = p
 	} else {
 		// Waited for at most DialBound: a dial Open stops waiting for goes
@@ -267,10 +279,9 @@ func (e *Engine) Open(ctx context.Context) error {
 // all without the turn: another request may run between two attempts. A
 // retry never runs on the connection its attempt failed on.
 //
-// A request made with a context of a dial of this client, or on a goroutine
-// that runs the client's transport code for a request (see Gate), fails with
-// ErrReentrantRequest instead of waiting for the turn or slot its caller
-// holds.
+// A request made with a context of a dial of this client fails with
+// ErrReentrantRequest instead of waiting for the dial its caller is (see
+// Gate).
 func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, error) {
 	e.mu.Lock()
 	if e.closed || !e.isOpen || e.draining {
@@ -289,7 +300,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 	}
 
 	var rec *deferred.Recorder
-	if e.cfg.Defer || e.cfg.Attempts != nil || e.cfg.Connections != nil {
+	if e.cfg.Defer || e.cfg.Attempts != nil || e.conns != nil {
 		rec = deferred.New(e.cfg.OnDropped)
 		ctx = deferred.With(ctx, rec)
 		// Last: after the turn has been released, also when a callback ends
@@ -336,7 +347,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 		}
 		attemptStart := time.Now()
 		res, used, closeUsed, err := e.executeOnce(ctx, req, pool, attempt)
-		e.endAttempt()
+		abandoned := e.endAttempt()
 		if held {
 			e.releaseTurn()
 			held = false
@@ -369,8 +380,10 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 		}
 		if err == nil {
 			// Closing a connection takes a moment, and a TLS one tells the peer first:
-			// a response can still arrive once Close has begun.
-			if e.isClosed() {
+			// a response can still arrive once Close has begun. An attempt the
+			// drain counted abandoned fails too, also when it ended before
+			// Close closed its connection.
+			if abandoned || e.isClosed() {
 				return nil, protocol.ErrClientNotOpen
 			}
 			return res, nil
@@ -390,10 +403,22 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			return nil, cerr
 		}
 
+		// An attempt whose write may still be delivered is never retried:
+		// the retry's write could land before it (since v1.32.0).
+		if outcomeUnknown(err) {
+			return nil, err
+		}
 		var retry bool
 		var delay time.Duration
-		if policy != nil {
+		var why error
+		if d, ok := policy.(Decider); ok {
+			retry, delay, why = d.Decide(attempt, err)
+		} else if policy != nil {
 			retry, delay = policy.ShouldRetry(attempt, err)
+		}
+		if why != nil {
+			// The decision failed closed: say why.
+			return nil, errors.Join(err, why)
 		}
 		if !retry {
 			return nil, err
@@ -419,37 +444,48 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 	}
 }
 
+// Decider is a RetryPolicy that also says why it decided without its
+// policy (it failed closed): Execute then returns the attempt's error
+// joined with that reason.
+type Decider interface {
+	Decide(attempt int, err error) (retry bool, delay time.Duration, why error)
+}
+
+// outcomeUnknown reports whether err matches ErrOutcomeUnknown. err may
+// unwrap to the application's errors, whose methods errors.Is calls: one
+// that panics counts as unknown, so that nothing is retried on a guess.
+func outcomeUnknown(err error) (unknown bool) {
+	defer func() {
+		if recover() != nil {
+			unknown = true
+		}
+	}()
+	return errors.Is(err, protocol.ErrOutcomeUnknown)
+}
+
 // takeTurn waits for the turn of the single connection, until ctx is done or
-// the engine is closed. A caller that runs the client's transport code for the
-// request that holds it (see Gate) gets ErrReentrantRequest at once.
+// Close begins.
 func (e *Engine) takeTurn(ctx context.Context) error {
+	// A free turn is taken first, also once Close or Drain has begun: the
+	// caller decides then (a retry drops the connection its attempt failed
+	// on before it finds the engine draining).
 	select {
 	case e.turn <- struct{}{}:
+		return nil
 	default:
-		if e.gate.reentrant() {
-			return protocol.ErrReentrantRequest
-		}
-		select {
-		case e.turn <- struct{}{}:
-		case <-e.closing:
-			return protocol.ErrClientNotOpen
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
-	if e.cfg.AppTransport {
-		e.holder = goid.ID()
-		e.gate.hold(e.holder)
+	select {
+	case e.turn <- struct{}{}:
+		return nil
+	case <-e.closing:
+		return protocol.ErrClientNotOpen
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 // releaseTurn gives the turn back.
 func (e *Engine) releaseTurn() {
-	if e.holder != 0 {
-		e.gate.release(e.holder)
-		e.holder = 0
-	}
 	<-e.turn
 }
 
@@ -505,15 +541,17 @@ func (e *Engine) beginAttempt() bool {
 }
 
 // endAttempt counts an attempt that ended, and tells Drain when it was the
-// last.
-func (e *Engine) endAttempt() {
+// last. It reports whether a Drain had counted the attempt abandoned.
+func (e *Engine) endAttempt() (abandoned bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	abandoned = e.abandonedAt
 	e.inflight--
 	if e.draining && e.inflight == 0 && !e.drainedClosed {
 		e.drainedClosed = true
 		close(e.drained)
 	}
+	return abandoned
 }
 
 // Drain begins Close gracefully: no attempt starts any more, the requests
@@ -545,6 +583,7 @@ func (e *Engine) Drain(bound time.Duration) (abandoned int) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.abandonedAt = e.inflight > 0
 	return e.inflight
 }
 
@@ -579,9 +618,6 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 		d, own := e.gate.startRedial()
 		if own {
 			go e.redial(ctx, d, attempt)
-		} else if gid := d.gid.Load(); gid != 0 && gid == goid.ID() {
-			// Made from the dial it would wait for.
-			return nil, 0, protocol.ErrReentrantRequest
 		}
 		if bound == nil && e.cfg.DialBound > 0 {
 			t := time.NewTimer(e.cfg.DialBound)
@@ -607,15 +643,15 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 			// another's and failed, or was for an engine that is closed: look
 			// again, and dial if there still is none.
 		case <-ctx.Done():
-			d.waiting.Add(-1)
+			e.gate.stopWaiting(d)
 			return nil, 0, &redialError{err: mapDialTimeout(ctx.Err())}
 		case <-e.closing:
 			// Close has begun: a request waiting for a connection has sent
 			// nothing, and Close does not wait for it.
-			d.waiting.Add(-1)
+			e.gate.stopWaiting(d)
 			return nil, 0, protocol.ErrClientNotOpen
 		case <-bound:
-			d.waiting.Add(-1)
+			e.gate.stopWaiting(d)
 			return nil, 0, &redialError{err: &dialBoundError{bound: e.cfg.DialBound}}
 		}
 	}
@@ -630,16 +666,12 @@ func (e *Engine) transport(ctx context.Context, attempt int) (Transport[*adu.Req
 // either way once d has ended, so that an observer that blocks does not keep
 // the client's re-dial running.
 func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
-	id := goid.ID()
-	d.gid.Store(id)
-	e.gate.hold(id)
 	// A Dialer (or the connection's code, or a TLS callback) that ends this
 	// goroutine with runtime.Goexit must not leave the re-dial running for
 	// good: it ends with ErrCallbackExited, and the next request dials again.
 	ended := false
 	defer func() {
 		if !ended {
-			e.gate.release(id)
 			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
 		}
 	}()
@@ -673,7 +705,6 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	if err != nil {
 		local.Do(func() { e.logger.Errorf("reconnect failed (attempt %d): %v", attempt, err) })
 	}
-	e.gate.release(id)
 	left := deferred.From(ctx).Append(local)
 	ended = true
 	e.gate.endRedial(d, mapDialTimeoutGuarded(err), err == nil && t == nil)
@@ -711,11 +742,10 @@ func (e *Engine) dropTransport(ctx context.Context, tr Transport[*adu.Request, *
 // dropTransport).
 func (e *Engine) executeOnce(ctx context.Context, req *adu.Request, pool *Pool[*adu.Request, *adu.Response], attempt int) (res *adu.Response, used Transport[*adu.Request, *adu.Response], closeIt func(), err error) {
 	if pool != nil {
-		tr, id, unhold, err := pool.acquireHeld(ctx)
+		tr, id, err := pool.acquireHeld(ctx)
 		if err != nil {
 			return nil, nil, nil, mapTimeout(err)
 		}
-		defer unhold()
 		res, err := e.exchange(ctx, tr, req)
 		setConnID(res, id)
 		switch {

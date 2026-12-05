@@ -494,7 +494,7 @@ func TestConnEvents_ConcurrentFailuresAndCloseRace(t *testing.T) {
 		wg.Wait()
 		// A dial whose request stopped waiting when Close began goes on;
 		// what it brings is closed, and reported, when it returns.
-		waitFor(t, func() bool { return !e.gate.Abandoned() && !e.observe().busy() })
+		waitFor(t, func() bool { return e.gate.Abandoned() == 0 && !e.observe().busy() })
 		evs := rec.snapshot()
 		if ok := checkLifecycles(t, evs, true); ok == 0 {
 			t.Fatalf("pooled=%v: no dials", pooled)
@@ -584,7 +584,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 	boom := errors.New("boom")
 	p, err := newPool(context.Background(), 1, 1, func(context.Context) (aduTransport, error) {
 		return &fakeTransport{execErr: boom}, nil
-	}, newObserver(rec.observe, nil))
+	}, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +604,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 // ErrClientNotOpen, and the connection has no end.
 func TestConnEvents_NilTransport(t *testing.T) {
 	rec := &connRecorder{}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, newObserver(rec.observe, nil))
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +623,7 @@ func TestConnEvents_NilTransport(t *testing.T) {
 func TestConnEvents_PoolCloseAllTwice(t *testing.T) {
 	rec := &connRecorder{}
 	ft := &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, newObserver(rec.observe, nil))
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestConnEvents_PoolClosedWhileWaiting(t *testing.T) {
 		rec := &connRecorder{}
 		p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) {
 			return &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}, nil
-		}, newObserver(rec.observe, nil))
+		}, newObserver(rec.observe, nil, nil))
 		if err != nil {
 			t.Fatal(err)
 		}

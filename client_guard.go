@@ -5,6 +5,7 @@ package modbus
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/callback"
 	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/session"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -74,8 +76,9 @@ func (mc *Client) callIn(ctx context.Context, name string, fn func() error) erro
 // is kept in transportFailures, and logged by logTransportFailures.
 func (mc *Client) callTransport(name string, fn func() error) error {
 	fail, err := callback.Run(name, fn)
-	if fail != nil {
-		mc.transportFailures.add(fail)
+	if fail != nil && !mc.transportFailures.add(fail) {
+		// Dropped: counted at once, not only in the line that logs it.
+		mc.eventsDropped.Add(1)
 	}
 	return err
 }
@@ -93,15 +96,19 @@ type failureLog struct {
 	pending atomic.Bool
 }
 
-func (l *failureLog) add(f *callback.Failure) {
+// add keeps f, and reports whether it did: beyond failureLogDepth it counts
+// it as dropped instead.
+func (l *failureLog) add(f *callback.Failure) (kept bool) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if len(l.fails) < failureLogDepth {
 		l.fails = append(l.fails, f)
+		kept = true
 	} else {
 		l.dropped++
 	}
 	l.pending.Store(true)
-	l.mu.Unlock()
+	return kept
 }
 
 // logTransportFailures has the failures transportFailures holds logged on
@@ -151,6 +158,13 @@ func (mc *Client) defersObservations() bool {
 		return true
 	}
 	return false
+}
+
+// connectionEventsDropped logs, on the lane of ClientConnectionMetrics, that
+// n of its events were dropped (counted in eventsDropped as they were).
+func (mc *Client) connectionEventsDropped(n int) {
+	mc.logger.Warningf("%d connection events were not reported: "+
+		"ClientConnectionMetrics had %d waiting", n, deferred.Limit)
 }
 
 // observationsDropped counts n observations a request dropped (see
@@ -222,12 +236,51 @@ func (ab *attemptBridge) OnRetryDial(attempt int, d time.Duration, err error) {
 // guardedRetry is Config.RetryPolicy called through call. A ShouldRetry that
 // does not return normally counts as (false, 0): the request is not retried
 // and returns the error of its attempt.
+//
+// A policy of the application is a decision hook (since v1.32.0): it runs
+// on a goroutine of its own, and the request waits for it at most
+// Config.RetryDecisionTimeout (retryHook); one that does not return by then,
+// or ends its goroutine, or is not called because as many calls as the
+// client leaves running were abandoned, fails closed, and the request
+// returns the error of its attempt joined with the reason (see Decide). The
+// policies of this package are the library's code: they are called on the
+// request's goroutine.
 type guardedRetry struct {
 	p  RetryPolicy
 	mc *Client
+	// app: p is the application's (see session.Builtin).
+	app bool
 }
 
 func (g guardedRetry) ShouldRetry(attempt int, err error) (retry bool, delay time.Duration) {
+	retry, delay, _ = g.Decide(attempt, err)
+	return retry, delay
+}
+
+// Decide is ShouldRetry that also returns why it did not retry when the
+// decision failed closed without the policy's answer: an error matching
+// ErrDecisionTimedOut, or ErrCallbackExited.
+func (g guardedRetry) Decide(attempt int, err error) (retry bool, delay time.Duration, why error) {
+	if !g.app {
+		r, d := g.ask(attempt, err)
+		return r, d, nil
+	}
+	// r and d are read only once the call has returned in time.
+	var r bool
+	var d time.Duration
+	c, why := g.mc.retryHook.decide(func() { r, d = g.ask(attempt, err) })
+	if why != nil {
+		return false, 0, why
+	}
+	if c.exited {
+		return false, 0, fmt.Errorf("modbus: RetryPolicy.ShouldRetry ended its goroutine: %w", ErrCallbackExited)
+	}
+	return r, d, nil
+}
+
+// ask calls the policy through call: (false, 0) when it does not return
+// normally.
+func (g guardedRetry) ask(attempt int, err error) (retry bool, delay time.Duration) {
 	if g.mc.call("RetryPolicy.ShouldRetry", func() error {
 		retry, delay = g.p.ShouldRetry(attempt, err)
 		return nil
@@ -242,7 +295,7 @@ func (mc *Client) retryPolicy() RetryPolicy {
 	if mc.conf.RetryPolicy == nil {
 		return nil
 	}
-	return guardedRetry{p: mc.conf.RetryPolicy, mc: mc}
+	return guardedRetry{p: mc.conf.RetryPolicy, mc: mc, app: !session.Builtin(mc.conf.RetryPolicy)}
 }
 
 // dialApp calls Config.Dialer through call and returns its connection wrapped

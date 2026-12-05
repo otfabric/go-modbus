@@ -2,6 +2,87 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.32.0: decision hooks run with a bound and fail closed
+
+What changed: `ServerConfig.AllowClient`, `Authorizer` and `ConnectionAuthorizer`, and the `ShouldRetry` of a `RetryPolicy` of the application, run on a goroutine of the library's. The connection or the request waits for each call at most its timeout (`AllowClientTimeout`, `AuthorizerTimeout`, `ConnectionAuthorizerTimeout`, `Config.RetryDecisionTimeout`; default `DefaultDecisionTimeout`, 5 s, at most `MaxDecisionTimeout`, 1 min). A call that does not return in time, that panics or exits, or that is not made because an earlier call of it still runs, fails closed: the connection is refused, the request answered with Server Device Failure, or the request not retried, with an error matching `ErrDecisionTimedOut`. The call goes on; its late decision is discarded and counted (`Server.DecisionStats`, `ClientInfo.RetryDecisions`). A server connection keeps its slot until the call returns.
+
+What to do:
+
+- Nothing, for hooks that return within a few seconds.
+- A hook that consults something slow (a directory, a revocation service): give it a bound of its own, at most a minute, and watch `DecisionStats` for `Abandoned` and `Late`.
+
+```go
+srv, err := modbus.NewServer(&modbus.ServerConfig{
+	URL:                         url,
+	ConnectionAuthorizer:        authz,
+	ConnectionAuthorizerTimeout: 30 * time.Second,
+}, h)
+if st := srv.DecisionStats().ConnectionAuthorizer; st.Abandoned > 0 {
+	log.Printf("%d connection decisions still running past their bound", st.Abandoned)
+}
+```
+
+- A `ShouldRetry` that waited on purpose to pace retries: return the delay instead (`return true, d`); the library waits it out without holding anything.
+
+## v1.32.0: an unknown outcome is never retried
+
+What changed: an attempt that failed with `ErrOutcomeUnknown` (its write may still be delivered) is returned to the caller; no `RetryPolicy` is asked, `RetryOnTimeout` included. Up to v1.31.0 `NewExponentialBackoff` with `RetryOnTimeout` retried it, and the request could return nil while the abandoned write landed after a later one.
+
+What to do:
+
+```go
+err := client.WriteRegister(ctx, unit, addr, v)
+if errors.Is(err, modbus.ErrOutcomeUnknown) {
+	got, rerr := client.ReadHoldingRegister(ctx, unit, addr)
+	if rerr == nil && got == v {
+		err = nil // it was applied
+	}
+}
+```
+
+## v1.32.0: `MaxAttempts` zero means three retries
+
+What changed: `ExponentialBackoff(base, max, 0)` and `NewExponentialBackoff` with a `MaxAttempts` of zero (or negative) retry `DefaultMaxAttempts` (3) times. Up to v1.31.0 they retried without limit.
+
+What to do: pass the number you want.
+
+```go
+policy := modbus.NewExponentialBackoff(modbus.ExponentialBackoffConfig{
+	BaseDelay:   100 * time.Millisecond,
+	MaxDelay:    5 * time.Second,
+	MaxAttempts: 20,
+})
+```
+
+## v1.32.0: caps on `Timeout`, `StopTimeout` and `Rand`
+
+What changed: `New` refuses a `Config.Timeout` above `MaxTimeout` (10 min); `NewServer` refuses a `StopTimeout` above `MaxStopTimeout` (10 min), a decision timeout above 1 min or negative, and a server `ConfigureTLS` that sets `Rand` (crypto/tls read it on the connection's reader). Each is a `*ConfigurationError`.
+
+What to do: bound a timeout that comes from a user before passing it on; leave `Rand` unset (crypto/rand is used).
+
+```go
+d := min(flagTimeout, modbus.MaxTimeout)
+client, err := modbus.New(modbus.Config{URL: url, Timeout: d})
+```
+
+## v1.32.0: no goroutine identity
+
+What changed: the library no longer reads goroutine IDs. A request made from a re-dial's `Dialer`, or from a `Dialer` connection's method, with a context of its own (not the dial's) is no longer refused with `ErrReentrantRequest`: it waits within its context, and gets its answer once the request it runs in has ended at its bound. A request with the dial's context still fails at once. A `Stop` or `Shutdown` from a server callback waits until at most one share of the server's goroutines runs, within `StopTimeout`, and counts that one, the calling callback included, in `AbandonedCallbacks` until it returns and in `AbandonedCallbacksTotal`; from a callback of another server or client it does not wait for that server's last share.
+
+What to do:
+
+- Make requests from a `Dialer` with the context it was given, or not at all.
+- After a `Stop` from a handler, expect `AbandonedCallbacks()` to count that handler until it returns.
+
+## v1.32.0: `Close` accounts for the client's lanes
+
+What changed: `ClientConnectionMetrics`, the failure log of `Dialer` connections and `ClientSessionCache.Put` run on lanes that belong to the client, the same across `Open` and `Close`: an observer that blocks is never called again before it returns. `Close` waits for what they have queued, its own closes included, within its bound (twice `Config.Timeout`), and counts a lane still in the application's code in `ClientInfo.AbandonedDeliveries` and `AbandonedDeliveriesTotal`. `EventsDropped` counts a drop when it happens, and the failure log's drops too. A request counted in `AbandonedRequests` now always fails with `ErrClientNotOpen`.
+
+What to do:
+
+- An observer or `Logger` that blocks during `Close` makes `Close` take up to its bound; return quickly, and watch `AbandonedDeliveries`.
+- Totals stay when the gauges fall back: `AbandonedConnsTotal`, `AbandonedDialsTotal`, `AbandonedDeliveriesTotal`, `Server.AbandonedCallbacksTotal`.
+
 ## v1.31.0: `Client.Close` drains, then aborts
 
 What changed: `Close` lets the requests in flight finish within `Config.Timeout`, then closes the connections under the ones still running, which fail with `ErrClientNotOpen` and are counted in `ClientInfo.AbandonedRequests`. Requests waiting for the connection, a slot of the pool or a retry fail at once with `ErrClientNotOpen`, as before. The connections then have another `Config.Timeout` to close, so `Close` returns within twice `Config.Timeout`. The closes are reported to `ClientConnectionMetrics`, and the failures of a `Dialer` connection's methods logged, on goroutines of the library, after `Close` may have returned. Up to v1.30.0 `Close` closed the connections under the requests in flight at once.

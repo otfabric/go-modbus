@@ -77,13 +77,16 @@ by default) bounds all the connections of one source.
   expires or is revoked meanwhile. The application ends a connection it no
   longer accepts with `Server.CloseConnection` (since v1.24.0); nothing does
   it periodically.
-- **No deadline for a decision.** The server sets none for `AllowClient`,
-  `ConnectionAuthorizer` or `Authorizer`, and cannot stop one that ignores its
-  context. A decision that allows after the server stopped or the connection
-  was closed refuses (since v1.24.0), but a blocking one holds what it holds
-  until it returns: the connection's `MaxClients` slot and per-host count
-  (for `AllowClient` since v1.27.0; up to v1.26.0 it held the accept loop,
-  and with it every new connection).
+- **A bounded decision still runs.** Since v1.32.0 the server waits for
+  `AllowClient`, `ConnectionAuthorizer` or `Authorizer` at most its timeout
+  (default 5 s, at most 1 min) and then fails closed, but it cannot stop a
+  call that ignores its context: the call goes on, and its connection keeps
+  its `MaxClients` slot and per-host count until it returns
+  (`Server.DecisionStats`). A decision that allows after the server stopped
+  or the connection was closed refuses (since v1.24.0). Up to v1.31.0 the
+  connection waited for the decision without a bound (for `AllowClient`
+  since v1.27.0; up to v1.26.0 it held the accept loop, and with it every
+  new connection).
 - **TLS configuration within MBAPS.** `ConfigureTLS` (since v1.24.0) can add
   to the `tls.Config` but not remove client-certificate verification on the
   server, server verification on the client, or TLS 1.2 as the minimum, and
@@ -208,9 +211,11 @@ by default) bounds all the connections of one source.
   has let its connection go. An error method that blocks therefore holds its
   request until the bound, never another request.
 - A request the client cannot recognise as made from its own transport code
-  (a context not derived from the `Dialer`'s, on another goroutine the
-  callback waits for) is not refused with `ErrReentrantRequest`: it waits
-  within its own context, and for a re-dial at most `DialTimeout`.
+  (a context not derived from the `Dialer`'s, whatever goroutine it is made
+  on: since v1.32.0 the client does not identify goroutines) is not refused
+  with `ErrReentrantRequest`: it waits within its own context, and the
+  request it runs in ends at its own bound (`DialTimeout`, or the
+  connection's deadline plus 100 ms) and gives the turn up.
 - A re-dial that does not return stays the client's one re-dial until it
   does (`ClientInfo.AbandonedDial`): the requests that need a connection
   meanwhile fail at `DialTimeout`, or at their context's end. A `Dialer` that
@@ -223,7 +228,14 @@ by default) bounds all the connections of one source.
   `ClientInfo.AbandonedRequests`, and gives the connections another
   `Config.Timeout` to close, so it returns within twice `Config.Timeout`.
   A request abandoned this way may still have reached the device. Since
-  v1.31.0.
+  v1.31.0. Within the same bound it waits for the client's delivery lanes
+  and counts a callback still running there (`AbandonedDeliveries`; since
+  v1.32.0).
+- An attempt whose outcome is unknown (`ErrOutcomeUnknown`) is never retried
+  (since v1.32.0); the application decides, after reading back.
+- `Config.Timeout` is at most `MaxTimeout` (10 min), and a decision hook's
+  bound at most `MaxDecisionTimeout` (1 min). An `ExponentialBackoff` with
+  `MaxAttempts` zero retries `DefaultMaxAttempts` (3) times. Since v1.32.0.
 - `tcp+tls` and `Config.ConfigureTLS`: a configuration that would make
   crypto/tls run the application's code while a request reads or writes is
   refused by `New` (`Renegotiation` other than `tls.RenegotiateNever`, `Rand`,
@@ -303,8 +315,13 @@ by default) bounds all the connections of one source.
   waits: after a `Shutdown` whose context ended, nothing waits for the handlers
   that are still running, and `Server.AbandonedCallbacks` counts them (since
   v1.29.0). `Stop`, and `Shutdown` whatever its context, wait at most
-  `ServerConfig.StopTimeout` (default 10 s; since v1.31.0) and then abandon
-  and count what still runs in the same way. The library cannot stop them: each keeps its connection's
+  `ServerConfig.StopTimeout` (default 10 s, at most 10 min; since v1.31.0)
+  and then abandon and count what still runs in the same way. Since v1.32.0
+  a `Stop` or `Shutdown` from a callback cannot tell which callback it runs
+  in (no goroutine identity): it waits until at most one share of the
+  server's goroutines runs and counts that one, the caller's included, in
+  `AbandonedCallbacks` until it returns; from a callback of another server
+  or client it does not wait for that server's last share either. The library cannot stop them: each keeps its connection's
   `MaxClients` slot until it returns, also after the server was started again.
 - The guard on the application's code stops a call that panics. A server
   callback that calls `runtime.Goexit` cannot be stopped: its goroutine ends,

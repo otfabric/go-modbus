@@ -166,7 +166,7 @@ func TestEngine_RedialThatExits(t *testing.T) {
 	if _, err := e.Execute(context.Background(), &adu.Request{}); err != nil {
 		t.Fatalf("request after it: %v", err)
 	}
-	if e.gate.Abandoned() {
+	if e.gate.Abandoned() != 0 {
 		t.Error("the re-dial that exited is still the client's")
 	}
 	_ = e.Close()
@@ -251,12 +251,12 @@ func TestBoundedDial_Stop(t *testing.T) {
 		if err := <-errc; !errors.Is(err, protocol.ErrClientNotOpen) {
 			t.Errorf("boundedDial = %v, want ErrClientNotOpen", err)
 		}
-		if !g.Abandoned() {
+		if g.Abandoned() == 0 {
 			t.Error("the gate does not count the dial nobody waits for")
 		}
 		close(release)
 		synctest.Wait()
-		if g.Abandoned() {
+		if g.Abandoned() != 0 {
 			t.Error("the gate still counts the dial once it returned")
 		}
 		if n := orphaned.Load(); n != 1 {
@@ -416,6 +416,31 @@ func TestEngine_CancelDuringTheRetryDelay(t *testing.T) {
 		}
 		if d := time.Since(start); d != 0 {
 			t.Errorf("the request returned %v after the cancel, want at once", d)
+		}
+	})
+}
+
+// An attempt Drain counted as still running at its bound fails with
+// ErrClientNotOpen, also when it ends with a response before Close has
+// closed the engine: the count Drain returned is exact (since v1.32.0; up
+// to v1.31.0 the request succeeded and the count was one too high).
+func TestEngine_DrainCountIsExact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		tr := blockingExec(entered, release)
+		e := openEngine(t, Config{Dial: func(context.Context) (aduTransport, error) { return tr, nil }})
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Execute(context.Background(), &adu.Request{UnitID: 1, FunctionCode: 3})
+			done <- err
+		}()
+		<-entered
+		if n := e.Drain(time.Second); n != 1 {
+			t.Fatalf("Drain = %d, want 1", n)
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, protocol.ErrClientNotOpen) {
+			t.Fatalf("the attempt Drain counted: %v, want ErrClientNotOpen", err)
 		}
 	})
 }

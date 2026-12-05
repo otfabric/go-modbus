@@ -91,6 +91,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	id := ConnectionID(connid.Next())
 	accepted, perHost, stopping := false, false, false
 	var sc *serverConn
+	var share *runShare
 	var evicted net.Conn
 	var evictedID ConnectionID
 	var evictedCancel context.CancelCauseFunc
@@ -145,7 +146,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 			accepted = true
 			// Registered under the lock: Shutdown clears started under the same lock before
 			// it waits, so this Add can never run concurrently with its Wait.
-			run.wg.Add(1)
+			share = run.wg.newShare()
 		}
 	} else {
 		stopping = true
@@ -153,7 +154,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	ms.lock.Unlock()
 
 	if accepted {
-		go ms.handleTCPClient(run, sock, id, sc)
+		go ms.handleTCPClient(run, share, sock, id, sc)
 	}
 	if evicted != nil {
 		// Its admission fails and its goroutine ends.
@@ -493,10 +494,8 @@ func (ms *Server) dropPendingLocked(sock net.Conn) bool {
 // The connection's goroutines (this one and the reader of serveConn) hold
 // one count of run.wg between them, which a Shutdown called on either gives
 // back (see runShare).
-func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID, sc *serverConn) {
-	share := ms.join(run, nil)
+func (ms *Server) handleTCPClient(run *serverRun, share *runShare, sock net.Conn, id ConnectionID, sc *serverConn) {
 	defer share.done()
-	defer ms.leave(run)
 	// A connection closed to make room for a newer one is counted until its
 	// goroutine ends (see evictPendingTLSLocked).
 	defer func() {
@@ -525,7 +524,10 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 		connCancel(errHandshakeEvicted)
 	}
 	ms.lock.Unlock()
-	st := connState{id: id, localAddr: addrString(sock.LocalAddr()), run: run, share: share, sc: sc}
+	// dec holds the decision calls the connection stopped waiting for: its
+	// slot is given back once they have returned.
+	dec := &connDecisions{}
+	st := connState{id: id, localAddr: addrString(sock.LocalAddr()), run: run, share: share, sc: sc, dec: dec}
 
 	// The socket is closed and the connection's slot given back however this
 	// goroutine ends, also when a callback on it calls runtime.Goexit (see
@@ -536,6 +538,23 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	asking, deciding := false, false
 	var rejected ServerConnectionEvent
 	defer func() {
+		reportAsking := asking && !share.released.Load() && connCtx.Err() == nil
+		if tlsSock != nil {
+			_ = tlsSock.Close()
+		}
+		_ = sock.Close()
+		if reportAsking {
+			ms.reportRejected(share, sock, id, RejectNotAllowed, nil)
+		}
+		if deciding && !share.released.Load() {
+			rejected.Err = &connNotAuthorizedError{cause: fmt.Errorf("%w: %w", errConnectionAuthorizerFailed, ErrCallbackExited)}
+			ms.reportRejectedConn(share, rejected)
+		}
+		// A decision call the connection stopped waiting for still runs:
+		// its context ends now, and the connection keeps its slot, and its
+		// share of the server's cycle, until the call returns.
+		connCancel(ErrConnectionEnded)
+		dec.wait()
 		ms.lock.Lock()
 		ms.endAdmissionLocked(sc)
 		ms.dropPendingLocked(sock)
@@ -545,17 +564,6 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 		}
 		delete(ms.conns, id)
 		ms.lock.Unlock()
-		if tlsSock != nil {
-			_ = tlsSock.Close()
-		}
-		_ = sock.Close()
-		if asking && !share.released.Load() && connCtx.Err() == nil {
-			ms.reportRejected(share, sock, id, RejectNotAllowed)
-		}
-		if deciding && !share.released.Load() {
-			rejected.Err = &connNotAuthorizedError{cause: fmt.Errorf("%w: %w", errConnectionAuthorizerFailed, ErrCallbackExited)}
-			ms.reportRejectedConn(share, rejected)
-		}
 	}()
 
 	if sc.start != nil {
@@ -587,7 +595,7 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	if ms.conf.AllowClient != nil {
 		// Before anything is read, while the connection holds its slot.
 		asking = true
-		allowed := ms.allowClient(sock)
+		allowed, why := ms.allowClient(sock, dec)
 		asking = false
 		if share.released.Load() {
 			// A Shutdown called from AllowClient: no further callback.
@@ -601,9 +609,13 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			return
 		}
 		if !allowed {
-			ms.logger.Warningf("rejecting %v: not allowed", sock.RemoteAddr())
+			if why != nil {
+				ms.logger.Warningf("rejecting %v: not allowed: %v", sock.RemoteAddr(), why)
+			} else {
+				ms.logger.Warningf("rejecting %v: not allowed", sock.RemoteAddr())
+			}
 			_ = sock.Close()
-			ms.reportRejected(share, sock, id, RejectNotAllowed)
+			ms.reportRejected(share, sock, id, RejectNotAllowed, why)
 			return
 		}
 	}
@@ -653,7 +665,7 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 					RejectReason: RejectNotAuthorized,
 				}
 				deciding = true
-				authErr := ms.authorizeConnection(ctx, id, tlsSock, handshakeTime, clientRole, roleErr)
+				authErr := ms.authorizeConnection(ctx, dec, id, tlsSock, handshakeTime, clientRole, roleErr)
 				deciding = false
 				if share.released.Load() {
 					// A Shutdown called from the authorizer: no further
@@ -886,8 +898,6 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	go func() {
 		defer close(readerDone)
 		defer close(queue)
-		ms.join(run, share)
-		defer ms.leave(run)
 		for {
 			req, txnID, err := t.ReadFrame()
 			var lengthErr *inttrans.RequestLengthError

@@ -493,7 +493,7 @@ func TestPool_CloseAllJoinsCloseErrors(t *testing.T) {
 
 func TestExponentialBackoff_NonPositiveMaxDelayDefaults(t *testing.T) {
 	for _, maxDelay := range []time.Duration{0, -time.Second} {
-		policy := ExponentialBackoff(100*time.Millisecond, maxDelay, 0)
+		policy := ExponentialBackoff(100*time.Millisecond, maxDelay, 21)
 		retry, delay := policy.ShouldRetry(20, io.EOF)
 		if !retry || delay != 30*time.Second {
 			t.Errorf("maxDelay=%v: got (%v, %v), want (true, 30s)", maxDelay, retry, delay)

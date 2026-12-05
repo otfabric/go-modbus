@@ -6,8 +6,6 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
-
-	"github.com/otfabric/go-modbus/internal/goid"
 )
 
 // Gate is what the engines of one client share, across Close and Open:
@@ -20,28 +18,31 @@ import (
 //     re-dial until it does: the requests that follow wait for it within
 //     their own bounds instead of starting another, also those of an engine
 //     a later Open made.
-//   - the goroutines that run the client's transport code for a request (the
-//     re-dial's, and the request's own while it holds the turn or a slot of a
-//     client whose connections are the application's), so that a request
-//     such code makes on the same client fails with ErrReentrantRequest
-//     instead of waiting for the turn or slot its caller holds.
+//   - the count of the dials no caller waits for any more (Abandoned,
+//     AbandonedTotal).
+//   - the mark of the contexts it hands to the client's dials (mark), so
+//     that a request made with one fails with ErrReentrantRequest instead of
+//     waiting for the dial its caller is. A request made from the client's
+//     transport code with another context is not recognised (since v1.32.0:
+//     the library does not identify goroutines): it waits within its own
+//     bounds, and the request it would wait for gives its connection, or its
+//     dial, up within the library's (DialBound, the connection's deadline).
 type Gate struct {
 	mu sync.Mutex
 	// cur is the re-dial that is running, nil if none.
 	cur *redial
-	// holders counts, by goroutine id, the registrations of hold.
-	holders map[uint64]int
-	// held is the number of registrations in holders, read without mu to
-	// skip the goroutine id when there are none.
-	held atomic.Int32
 	// orphans counts the dials of boundedDial that no caller waits for any
 	// more and that have not returned yet.
 	orphans atomic.Int32
+	// abandonedTotal counts the dials that a caller stopped waiting for
+	// before they returned: those of boundedDial, and each re-dial once.
+	abandonedTotal atomic.Uint64
 }
 
 func (g *Gate) orphanStarted() {
 	if g != nil {
 		g.orphans.Add(1)
+		g.abandonedTotal.Add(1)
 	}
 }
 
@@ -64,8 +65,25 @@ type redial struct {
 	noConn bool
 	// waiting counts the requests waiting for it.
 	waiting atomic.Int32
-	// gid is the id of the goroutine that dials, set when it starts.
-	gid atomic.Uint64
+	// abandoned is set the first time no request waits for it while it runs
+	// (counted in Gate.abandonedTotal once).
+	abandoned atomic.Bool
+}
+
+// stopWaiting is called by a request that stops waiting for d before it
+// ended: when it was the last, d is abandoned, and counted the first time.
+func (g *Gate) stopWaiting(d *redial) {
+	if d.waiting.Add(-1) > 0 {
+		return
+	}
+	select {
+	case <-d.done:
+		return
+	default:
+	}
+	if d.abandoned.CompareAndSwap(false, true) {
+		g.abandonedTotal.Add(1)
+	}
 }
 
 // startRedial returns the re-dial that is running, or a new one, which the
@@ -89,66 +107,31 @@ func (g *Gate) endRedial(d *redial, err error, noConn bool) {
 	close(d.done)
 }
 
-// Abandoned reports whether a dial is running that nothing waits for: a
-// re-dial of the single connection whose request stopped waiting, or a dial
-// of Open or of a pool connection (see boundedDial), that has not returned
-// yet.
-func (g *Gate) Abandoned() bool {
+// Abandoned returns the number of dials running that nothing waits for: a
+// re-dial of the single connection whose requests stopped waiting, and the
+// dials of Open or of a pool connection (see boundedDial) that have not
+// returned yet.
+func (g *Gate) Abandoned() int {
 	if g == nil {
-		return false
+		return 0
 	}
-	if g.orphans.Load() > 0 {
-		return true
-	}
+	n := int(g.orphans.Load())
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.cur != nil && g.cur.waiting.Load() == 0
-}
-
-// hold registers the goroutine id as one that runs the client's transport
-// code for a request; release undoes it.
-func (g *Gate) hold(id uint64) {
-	g.mu.Lock()
-	if g.holders == nil {
-		g.holders = make(map[uint64]int)
+	if g.cur != nil && g.cur.waiting.Load() == 0 {
+		n++
 	}
-	g.holders[id]++
-	g.mu.Unlock()
-	g.held.Add(1)
+	return n
 }
 
-func (g *Gate) release(id uint64) {
-	g.held.Add(-1)
-	g.mu.Lock()
-	if g.holders[id]--; g.holders[id] <= 0 {
-		delete(g.holders, id)
-	}
-	g.mu.Unlock()
-}
-
-// HoldGoroutine registers the calling goroutine as one that runs only the
-// client's transport code (the goroutines of a Config.Dialer connection), so
-// that a request made on it fails with ErrReentrantRequest; the function it
-// returns undoes it. A nil g registers nothing.
-func (g *Gate) HoldGoroutine() (release func()) {
+// AbandonedTotal returns how many dials a caller stopped waiting for before
+// they returned, since NewGate: a re-dial counts once, however often its
+// requests stop waiting for it.
+func (g *Gate) AbandonedTotal() uint64 {
 	if g == nil {
-		return func() {}
+		return 0
 	}
-	id := goid.ID()
-	g.hold(id)
-	return func() { g.release(id) }
-}
-
-// reentrant reports whether the calling goroutine is one hold registered:
-// a request it makes would wait for itself.
-func (g *Gate) reentrant() bool {
-	if g == nil || g.held.Load() == 0 {
-		return false
-	}
-	id := goid.ID()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.holders[id] > 0
+	return g.abandonedTotal.Load()
 }
 
 type markKey struct{}

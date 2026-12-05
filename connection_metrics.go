@@ -161,24 +161,27 @@ type ServerConnectionEvent struct {
 //
 // The events are delivered in the order they happened, one at a time, with
 // none of the client's locks held and never while a request holds its
-// connection (the turn of the single connection, or its pool slot): the
-// events of a request once it has let the connection go, before it returns,
-// on its goroutine; those of Open and Close on theirs; those of a re-dial the
-// request stopped waiting for on the dial's goroutine, once it has returned.
-// When another goroutine is delivering meanwhile, that one delivers them, in
-// order, after its own: the events of one connection never overtake each
-// other. Since v1.29.0; up to v1.28.0 OnClientConnection ran while the
-// request held its connection.
+// connection (the turn of the single connection, or its pool slot), on one
+// goroutine of the client's: the same across Open and Close, so that an
+// observer that blocks is never called again before it returns (since
+// v1.32.0; from v1.31.0 each Open started a goroutine of its own). No request
+// waits for the delivery. Up to v1.28.0 OnClientConnection ran while the
+// request held its connection; from v1.29.0 to v1.30.0 the request that
+// caused an event delivered it.
 //
 // OnClientConnection may call any method of the client, Close included, and
 // should return at once: while it runs, the events of other requests wait
 // for it (at most 256; the others are dropped and counted in
-// ClientInfo.EventsDropped). The connections a Close closes are reported once
-// that Close has closed them all and no longer counts as closing: a Close
-// called from OnClientConnection then returns at once, and one called
-// concurrently may return before they are reported. One that does not return
-// normally is logged at error level with the stack, and the client goes on as
-// if it had returned.
+// ClientInfo.EventsDropped as they are dropped). The connections a Close
+// closes are reported once that Close has closed them all and no longer
+// counts as closing: a Close called from OnClientConnection then returns at
+// once. Close waits for the events to be delivered until its bound (twice
+// Config.Timeout from its start, see Client.Close); an observer still running
+// then is counted in ClientInfo.AbandonedDeliveries until it returns, and in
+// AbandonedDeliveriesTotal (since v1.32.0). A Close called from a callback of
+// the library does not wait for the delivery, and counts it the same way when
+// it is not done. One that does not return normally is logged at error level
+// with the stack, and the client goes on as if it had returned.
 type ClientConnectionMetrics interface {
 	OnClientConnection(ev ClientConnectionEvent)
 }

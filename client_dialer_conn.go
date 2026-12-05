@@ -325,9 +325,9 @@ func (c *appConn) oneShotLocked(op appOp) appResult {
 // with an error that says so, and the next call of the lane starts a new
 // goroutine.
 func (c *appConn) work(l *appLane) {
-	// A request made from the connection's code on this goroutine would wait
-	// for the request that waits for it: it fails at once.
-	defer c.mc.gate.HoldGoroutine()()
+	// A request made from the connection's code on this goroutine waits for
+	// the request that waits for it, within its own bounds: that request
+	// abandons the connection at its deadline plus dialerConnGrace.
 	op := appOp{}
 	returned := false
 	defer func() {
@@ -424,6 +424,7 @@ func (c *appConn) abandonLocked(closeIt bool) {
 	// liveConns, so that their sum never drops while a dial checks it.
 	if first && c.running > 0 {
 		c.mc.abandonedConns.Add(1)
+		c.mc.abandonedConnsTotal.Add(1)
 		if c.live {
 			c.live = false
 			c.mc.liveConns.Add(-1)

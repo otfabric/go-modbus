@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+
+	"github.com/otfabric/go-modbus/internal/appframe"
 )
 
 // Logger is the logging interface used by internal packages.
@@ -213,7 +215,8 @@ func NewPrefixedLogger(prefix string, l Logger) *PrefixedLogger {
 // normally (or returns nil): the logger then writes formatted lines.
 func (l *PrefixedLogger) with(fl FieldLogger) (field FieldLogger) {
 	defer l.rescue("FieldLogger.With")
-	return fl.With("component", l.prefix)
+	appframe.Call(func() { field = fl.With("component", l.prefix) })
+	return field
 }
 
 // rescue, deferred by every method that calls the application's logger, ends
@@ -230,97 +233,99 @@ func (l *PrefixedLogger) rescue(method string) {
 
 func (l *PrefixedLogger) loggerFailed(method string, r any) {
 	defer func() { _ = recover() }()
-	l.inner.Errorf("%s [error]: Logger.%s did not return normally: %v\n%s", l.prefix, method, r, debug.Stack())
+	appframe.Call(func() {
+		l.inner.Errorf("%s [error]: Logger.%s did not return normally: %v\n%s", l.prefix, method, r, debug.Stack())
+	})
 }
 
 func (l *PrefixedLogger) Debug(msg string) {
 	if l.field != nil {
 		defer l.rescue("DebugKV")
-		l.field.DebugKV(msg)
+		appframe.Call(func() { l.field.DebugKV(msg) })
 		return
 	}
 	defer l.rescue("Debugf")
-	l.inner.Debugf("%s [debug]: %s", l.prefix, msg)
+	appframe.Call(func() { l.inner.Debugf("%s [debug]: %s", l.prefix, msg) })
 }
 
 func (l *PrefixedLogger) Debugf(format string, args ...any) {
 	if l.field != nil {
 		defer l.rescue("DebugKV")
-		l.field.DebugKV(fmt.Sprintf(format, args...))
+		appframe.Call(func() { l.field.DebugKV(fmt.Sprintf(format, args...)) })
 		return
 	}
 	defer l.rescue("Debugf")
-	l.inner.Debugf("%s [debug]: "+format, logPrepend(l.prefix, args)...)
+	appframe.Call(func() { l.inner.Debugf("%s [debug]: "+format, logPrepend(l.prefix, args)...) })
 }
 
 func (l *PrefixedLogger) Info(msg string) {
 	if l.field != nil {
 		defer l.rescue("InfoKV")
-		l.field.InfoKV(msg)
+		appframe.Call(func() { l.field.InfoKV(msg) })
 		return
 	}
 	defer l.rescue("Infof")
-	l.inner.Infof("%s [info]: %s", l.prefix, msg)
+	appframe.Call(func() { l.inner.Infof("%s [info]: %s", l.prefix, msg) })
 }
 
 func (l *PrefixedLogger) Infof(format string, args ...any) {
 	if l.field != nil {
 		defer l.rescue("InfoKV")
-		l.field.InfoKV(fmt.Sprintf(format, args...))
+		appframe.Call(func() { l.field.InfoKV(fmt.Sprintf(format, args...)) })
 		return
 	}
 	defer l.rescue("Infof")
-	l.inner.Infof("%s [info]: "+format, logPrepend(l.prefix, args)...)
+	appframe.Call(func() { l.inner.Infof("%s [info]: "+format, logPrepend(l.prefix, args)...) })
 }
 
 func (l *PrefixedLogger) Warnf(format string, args ...any) {
 	if l.field != nil {
 		defer l.rescue("WarnKV")
-		l.field.WarnKV(fmt.Sprintf(format, args...))
+		appframe.Call(func() { l.field.WarnKV(fmt.Sprintf(format, args...)) })
 		return
 	}
 	defer l.rescue("Warnf")
-	l.inner.Warnf("%s [warn]: "+format, logPrepend(l.prefix, args)...)
+	appframe.Call(func() { l.inner.Warnf("%s [warn]: "+format, logPrepend(l.prefix, args)...) })
 }
 
 func (l *PrefixedLogger) Warning(msg string) {
 	if l.field != nil {
 		defer l.rescue("WarnKV")
-		l.field.WarnKV(msg)
+		appframe.Call(func() { l.field.WarnKV(msg) })
 		return
 	}
 	defer l.rescue("Warnf")
-	l.inner.Warnf("%s [warn]: %s", l.prefix, msg)
+	appframe.Call(func() { l.inner.Warnf("%s [warn]: %s", l.prefix, msg) })
 }
 
 func (l *PrefixedLogger) Warningf(format string, args ...any) {
 	if l.field != nil {
 		defer l.rescue("WarnKV")
-		l.field.WarnKV(fmt.Sprintf(format, args...))
+		appframe.Call(func() { l.field.WarnKV(fmt.Sprintf(format, args...)) })
 		return
 	}
 	defer l.rescue("Warnf")
-	l.inner.Warnf("%s [warn]: "+format, logPrepend(l.prefix, args)...)
+	appframe.Call(func() { l.inner.Warnf("%s [warn]: "+format, logPrepend(l.prefix, args)...) })
 }
 
 func (l *PrefixedLogger) Error(msg string) {
 	if l.field != nil {
 		defer l.rescue("ErrorKV")
-		l.field.ErrorKV(msg)
+		appframe.Call(func() { l.field.ErrorKV(msg) })
 		return
 	}
 	defer l.rescue("Errorf")
-	l.inner.Errorf("%s [error]: %s", l.prefix, msg)
+	appframe.Call(func() { l.inner.Errorf("%s [error]: %s", l.prefix, msg) })
 }
 
 func (l *PrefixedLogger) Errorf(format string, args ...any) {
 	if l.field != nil {
 		defer l.rescue("ErrorKV")
-		l.field.ErrorKV(fmt.Sprintf(format, args...))
+		appframe.Call(func() { l.field.ErrorKV(fmt.Sprintf(format, args...)) })
 		return
 	}
 	defer l.rescue("Errorf")
-	l.inner.Errorf("%s [error]: "+format, logPrepend(l.prefix, args)...)
+	appframe.Call(func() { l.inner.Errorf("%s [error]: "+format, logPrepend(l.prefix, args)...) })
 }
 
 func (l *PrefixedLogger) Fatal(msg string) {

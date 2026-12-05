@@ -36,6 +36,16 @@ func NoRetry() RetryPolicy { return noRetry{} }
 
 type noRetry struct{}
 
+// Builtin reports whether p is a policy of this package (NoRetry, an
+// exponential back-off): the library's code, which returns at once.
+func Builtin(p RetryPolicy) bool {
+	switch p.(type) {
+	case noRetry, *exponentialBackoff:
+		return true
+	}
+	return false
+}
+
 func (noRetry) ShouldRetry(int, error) (bool, time.Duration) { return false, 0 }
 
 // ExponentialBackoffConfig is the full configuration set for exponential back-off.
@@ -48,11 +58,17 @@ type ExponentialBackoffConfig struct {
 	MaxDelay time.Duration
 
 	// MaxAttempts is the maximum number of retries (not counting the original attempt).
-	// Zero means unlimited retries — use with care; always pass a context with a deadline.
+	// Zero (or a negative value) means DefaultMaxAttempts, 3 (since v1.32.0;
+	// up to v1.31.0 zero meant unlimited retries, which a request without a
+	// context deadline could keep doing for as long as the device failed).
+	// There is no unlimited value.
 	MaxAttempts int
 
 	// RetryOnTimeout controls whether ErrRequestTimedOut triggers a retry.
 	// Default false: timed-out requests are NOT retried (the deadline has already elapsed).
+	// A request whose outcome is unknown (ErrOutcomeUnknown: its write may
+	// still be delivered) is never retried, with or without it (since
+	// v1.32.0).
 	RetryOnTimeout bool
 
 	// Jitter spreads the waits, so that clients that fail at the same moment
@@ -78,15 +94,23 @@ const (
 	JitterEqual
 )
 
+// DefaultMaxAttempts is the number of retries of an exponential back-off
+// whose MaxAttempts is zero or negative.
+const DefaultMaxAttempts = 3
+
 // ExponentialBackoff returns an exponential back-off RetryPolicy with common defaults.
 // delay grows as base × 2^attempt, capped at maxDelay; retries stop after MaxAttempts.
-// Passing maxAttempts = 0 means unlimited retries.
+// Passing maxAttempts = 0 (or a negative value) means DefaultMaxAttempts (since
+// v1.32.0; up to v1.31.0, unlimited retries).
 func ExponentialBackoff(base, maxDelay time.Duration, maxAttempts int) RetryPolicy {
 	if base <= 0 {
 		base = 100 * time.Millisecond
 	}
 	if maxDelay <= 0 {
 		maxDelay = 30 * time.Second
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxAttempts
 	}
 
 	return &exponentialBackoff{
@@ -100,13 +124,17 @@ func ExponentialBackoff(base, maxDelay time.Duration, maxAttempts int) RetryPoli
 }
 
 // NewExponentialBackoff constructs an exponential back-off RetryPolicy from a
-// full ExponentialBackoffConfig, allowing control over RetryOnTimeout and unlimited attempts.
+// full ExponentialBackoffConfig, allowing control over RetryOnTimeout and the
+// number of attempts.
 func NewExponentialBackoff(cfg ExponentialBackoffConfig) RetryPolicy {
 	if cfg.BaseDelay <= 0 {
 		cfg.BaseDelay = 100 * time.Millisecond
 	}
 	if cfg.MaxDelay <= 0 {
 		cfg.MaxDelay = 30 * time.Second
+	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
 	}
 
 	return &exponentialBackoff{cfg: cfg, randN: rand.Int64N}
@@ -129,9 +157,12 @@ type exponentialBackoff struct {
 //   - io.EOF / io.ErrUnexpectedEOF (connection dropped)
 //   - net.ErrClosed (connection closed between attempts)
 //   - net.Error (broken pipe, reset, dial transients)
-//   - optionally ErrRequestTimedOut (controlled by retryTimeout flag)
+//   - optionally ErrRequestTimedOut (controlled by retryTimeout flag), unless
+//     the outcome is unknown
 //
 // Not retried (non-transient / semantic errors):
+//   - ErrOutcomeUnknown: the write of the attempt may still be delivered,
+//     after a retry's (since v1.32.0), whatever retryTimeout
 //   - context.Canceled / context.DeadlineExceeded
 //   - ErrClientNotOpen, ErrConfigurationError
 //   - ErrProtocolError, ErrBadCRC, ErrBadLRC, ErrShortFrame
@@ -144,6 +175,9 @@ func IsRetryable(err error, retryTimeout bool) bool {
 		return false
 	}
 
+	if errors.Is(err, protocol.ErrOutcomeUnknown) {
+		return false
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
@@ -181,7 +215,7 @@ func IsRetryable(err error, retryTimeout bool) bool {
 }
 
 func (e *exponentialBackoff) ShouldRetry(attempt int, err error) (bool, time.Duration) {
-	if e.cfg.MaxAttempts > 0 && attempt >= e.cfg.MaxAttempts {
+	if attempt >= e.cfg.MaxAttempts {
 		return false, 0
 	}
 

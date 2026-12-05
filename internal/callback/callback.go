@@ -15,6 +15,8 @@ package callback
 import (
 	"fmt"
 	"runtime/debug"
+
+	"github.com/otfabric/go-modbus/internal/appframe"
 )
 
 // Failure is a call of application code that did not return normally.
@@ -37,6 +39,9 @@ func (f *Failure) Error() string {
 // returns a nil Failure and fn's error. When fn does not return normally, Run
 // returns the Failure twice, as the Failure to log and as the error of the
 // call. Run does not log: the caller does, once it holds no lock.
+//
+// fn runs through appframe.Call, so that a Shutdown it calls knows it runs
+// in a callback (see package appframe).
 func Run(name string, fn func() error) (fail *Failure, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -44,5 +49,6 @@ func Run(name string, fn func() error) (fail *Failure, err error) {
 			err = fail
 		}
 	}()
-	return nil, fn()
+	appframe.Call(func() { err = fn() })
+	return nil, err
 }

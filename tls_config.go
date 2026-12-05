@@ -63,6 +63,10 @@ func newServerTLSConfig(conf *ServerConfig) (*tls.Config, error) {
 		return nil, newConfigurationError("ConfigureTLS", "GetConfigForClient is not supported")
 	case len(c.Certificates) == 0 && c.GetCertificate == nil:
 		return nil, newConfigurationError("ConfigureTLS", "Certificates or GetCertificate must be set")
+	// What crypto/tls calls from Read runs on the connection's reader,
+	// which runs no application code (see ServerConfig.ConfigureTLS).
+	case c.Rand != nil:
+		return nil, newConfigurationError("ConfigureTLS", "Rand must stay nil: crypto/tls reads it on the connection's reader for an alert it sends from Read")
 	}
 	if err := checkTLSVersions(c); err != nil {
 		return nil, err
@@ -141,12 +145,11 @@ func (mc *Client) wrapSessionCache(c *tls.Config) {
 	if c.ClientSessionCache == nil || c.SessionTicketsDisabled {
 		return
 	}
+	mc.sessionLane = lane.New(sessionCacheLimit, &mc.eventsDropped, nil)
 	c.ClientSessionCache = &laneSessionCache{
 		cache: c.ClientSessionCache,
 		mc:    mc,
-		lane: lane.New(sessionCacheLimit, func(n int) {
-			mc.eventsDropped.Add(uint64(n))
-		}),
+		lane:  mc.sessionLane,
 	}
 }
 
