@@ -244,9 +244,11 @@ func TestConnectionMetrics_PanicIsContained(t *testing.T) {
 	e2eEventually(t, "the server log line", func() bool {
 		return slog.has("E ", "ServerConnectionMetrics.OnServerConnection (opened) for", "did not return normally: server connection hook")
 	})
-	if !clog.has("E ", "ClientConnectionMetrics.OnClientConnection did not return normally: client connection hook") {
-		t.Error("the client's panic was not logged")
-	}
+	// The client's connection events are delivered, and their failures
+	// logged, on a lane (since v1.31.0).
+	e2eEventually(t, "the client log line", func() bool {
+		return clog.has("E ", "ClientConnectionMetrics.OnClientConnection did not return normally: client connection hook")
+	})
 }
 
 type panicClientConn struct{ countingServerMetricsClient }

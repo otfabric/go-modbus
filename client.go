@@ -349,10 +349,12 @@ const (
 // wait waits for c to end, at most until its deadline, and reports whether
 // it ended.
 func (c *clientClosing) wait() bool {
+	// done is closed after drained: a close that has ended has drained.
+	<-c.drained
 	select {
 	case <-c.done:
 		return true
-	case <-c.drained:
+	default:
 	}
 	timer := time.NewTimer(time.Until(c.deadline))
 	defer timer.Stop()

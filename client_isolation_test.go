@@ -827,14 +827,21 @@ func TestClientC5_PoolFullOfRequestsWhoseObserversMakeRequests(t *testing.T) {
 
 // C8: the observations of an attempt reach the application in the order the
 // attempt made them, after the attempt: the re-dial, the skipped frame and
-// its warning, then OnAttempt.
+// its warning, then OnAttempt. The re-dial's ClientConnectionMetrics event is
+// delivered by a goroutine of the client's (since v1.31.0), so it is not
+// ordered with the request's own observations; it is delivered once.
 func TestClientC8_ObservationsKeepTheirOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var seen []string
+		dialed := 0
 		add := func(s string) {
 			mu.Lock()
-			seen = append(seen, s)
+			if s == "Dialed" {
+				dialed++
+			} else {
+				seen = append(seen, s)
+			}
 			mu.Unlock()
 		}
 		m := &isoMetrics{
@@ -857,17 +864,22 @@ func TestClientC8_ObservationsKeepTheirOrder(t *testing.T) {
 		d.drop(0)
 		synctest.Wait()
 		_, _ = isoRead(c)
+		synctest.Wait() // the connection events are delivered on a lane
 		mu.Lock()
-		seen = nil
+		seen, dialed = nil, 0
 		mu.Unlock()
 		if _, err := isoRead(c); err != nil {
 			t.Fatalf("request: %v", err)
 		}
+		synctest.Wait()
 		mu.Lock()
 		defer mu.Unlock()
-		want := []string{"Dialed", "OnRetryDial", "Warnf", "OnResponseAnomaly", "OnAttempt"}
+		want := []string{"OnRetryDial", "Warnf", "OnResponseAnomaly", "OnAttempt"}
 		if strings.Join(seen, ",") != strings.Join(want, ",") {
 			t.Errorf("observations %v, want %v", seen, want)
+		}
+		if dialed != 1 {
+			t.Errorf("re-dial reported %d times to ClientConnectionMetrics, want 1", dialed)
 		}
 	})
 }
