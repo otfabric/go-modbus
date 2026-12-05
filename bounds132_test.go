@@ -821,7 +821,7 @@ func TestDecisionHook_NotCalledAtTheLimit(t *testing.T) {
 		called := false
 		c, err := h.decide(func() { called = true })
 		if c != nil || called || !errors.Is(err, ErrDecisionTimedOut) ||
-			err.Error() != "modbus: Hook was not called: a call of it that did not return within 1s still runs" {
+			err.Error() != "modbus: Hook was not called: the most calls of it that run at once (1) still run" {
 			t.Fatalf("at the limit: call %v, called %v, %v; want not called", c, called, err)
 		}
 		want := DecisionStats{Running: 1, Abandoned: 1, AbandonedTotal: 1, NotCalled: 1}

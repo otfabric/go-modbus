@@ -234,7 +234,9 @@ by default) bounds all the connections of one source.
 - An attempt whose outcome is unknown (`ErrOutcomeUnknown`) is never retried
   (since v1.32.0); the application decides, after reading back.
 - `Config.Timeout` is at most `MaxTimeout` (10 min), and a decision hook's
-  bound at most `MaxDecisionTimeout` (1 min). An `ExponentialBackoff` with
+  bound at most `MaxDecisionTimeout` (1 min). `Config.DialTimeout` and
+  `ServerConfig.TLSHandshakeTimeout` are at most `MaxTimeout` too (since
+  v1.33.0). An `ExponentialBackoff` with
   `MaxAttempts` zero retries `DefaultMaxAttempts` (3) times. Since v1.32.0.
 - `tcp+tls` and `Config.ConfigureTLS`: a configuration that would make
   crypto/tls run the application's code while a request reads or writes is

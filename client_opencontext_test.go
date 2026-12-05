@@ -48,7 +48,7 @@ func (g *gatedDialer) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 
 func newGatedClient(t *testing.T, g *gatedDialer, mut func(*Config)) *Client {
 	t.Helper()
-	conf := Config{URL: "tcp://192.0.2.1:502", Timeout: time.Minute, DialTimeout: time.Hour, Dialer: g.dial}
+	conf := Config{URL: "tcp://192.0.2.1:502", Timeout: time.Minute, DialTimeout: MaxTimeout, Dialer: g.dial}
 	if mut != nil {
 		mut(&conf)
 	}

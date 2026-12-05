@@ -1,5 +1,47 @@
 # go-modbus Releases
 
+## v1.33.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.32.0
+
+Minor release with the findings of the independent review of v1.32.0: the limit of concurrent `RetryPolicy.ShouldRetry` calls holds when requests fail at the same time, a `Config.Dialer` connection stops counting against the client's connections as soon as its `Close` returns, `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout` are capped, and a server TLS handshake that runs past its timeout is counted. Nothing changes on the wire. The behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `Server.TLSHandshakesPastDeadline` and `TLSHandshakesPastDeadlineTotal`: the TLS handshakes still running more than `TLSHandshakeTimeout` plus 100 ms after they began, which only the application's code (a verification callback of `ConfigureTLS`, the key of `TLSServerCert`) can keep running.
+- `Server.AbandonedCloses` and `ClientInfo.AbandonedCloses`: the closes a `Shutdown` gave up on, and the `Close` calls that returned with the connections still closing. Counted since v1.31.0, exposed now.
+
+### Changed
+
+- `MaxTimeout` (10 min) is also the largest `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout`.
+- `DecisionStats.Abandoned` never reads below zero while a call returns at its bound.
+
+### Fixed
+
+- At most MaxConns+1 calls of an application's `ShouldRetry` run at once, as `Config.RetryDecisionTimeout` documents. Requests that failed at the same time could each start a call, because the limit counted only the calls already abandoned; it now counts every call that runs.
+- A `Config.Dialer` connection no longer counts against the client's MaxConns+1 connections once its `Close` has returned. Before, it counted until its idle goroutines had ended, and a dial made at that moment could fail with `ErrRequestTimedOut` ("0 Config.Dialer connections were abandoned").
+
+### Breaking
+
+Behaviour changes in a minor, as fixes of findings of the independent review of v1.32.0. No option restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- **Caps on `DialTimeout` and `TLSHandshakeTimeout`.** Before: any positive value. Now: above `MaxTimeout` (10 min) is a configuration error from `New`, `NewServer` and the `Validate` functions. Who notices: an application that gives a dial or a TLS handshake more than 10 minutes, or passes a user's value through unchecked.
+- **`ShouldRetry` concurrency.** Before: requests that failed at the same time could each call the application's `ShouldRetry`. Now: while MaxConns+1 calls of it run (2 for a single connection), a further request is not retried and fails closed with `ErrDecisionTimedOut`, counted in `RetryDecisions.NotCalled`. Who notices: a client with a `ShouldRetry` that takes time and many concurrent failing requests.
+
+**Consumer assessment.** The otfabric modules that require go-modbus (go-modbus-identity and `cmd/modbusid`, go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop `own/go-sunspec`, sunspecctl) set no `RetryPolicy` of the application, and none sets `TLSHandshakeTimeout`. Their `DialTimeout` values are fixed or bounded below 10 minutes (modbusctl at most 65.5 s, sunspecctl 5 s, sunspec-explorer at most 60 s), except the modbus-interop `own/go-modbus` adapter, whose `--connect-timeout-ms` (like its `--timeout-ms`, capped since v1.32.0) accepts up to one hour: a value above 10 minutes now fails there as `connect-failed`; the harness passes at most 5 s. Searched in each at its default branch on 2026-12-05. No consumer needs a change.
+
+### Tests
+
+Each test below fails at v1.32.0 by its logic, unless it says it is a guard; they were run against v1.32.0 with inert stubs for the new identifiers, and the output is kept with the PR.
+
+- `bounds133_test.go`: `TestClientC1_RetryDecisionLimitUnderConcurrency` (8 requests failing at once on a single connection: at most 2 `ShouldRetry` calls, the others not called; at v1.32.0, 3 to 8 calls in 20 runs); `TestBudgets_DialAndHandshakeCapped`; `TestDialerConn_CloseLeavesLiveConns`; `TestServerC1_TLSVerifyPastTheHandshakeDeadline`, with the guard `TestServerTLSHandshakeInTimeNotCounted`; `TestDecisionError_AtTheLimit` (new error text, no port).
+- The tests that read the two close counters read `ClientInfo.AbandonedCloses` and `Server.AbandonedCloses`; the `Open` context tests (`client_opencontext_test.go`) use `DialTimeout` `MaxTimeout` (was 1 h).
+- The new concurrency tests were run 50 times at `-cpu 2` and `-cpu 4`, with and without `-race`.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists them in rows C1 and C5.
+
+---
+
 ## v1.32.0
 
 **Date:** 2026-12-05

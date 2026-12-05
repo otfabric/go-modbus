@@ -214,7 +214,10 @@ type ServerConfig struct {
 	// handshake, on the connection's goroutine.
 	ConfigureTLS TLSConfigurer
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
-	// from accept. Defaults to 10 s.
+	// from accept. Defaults to 10 s. A value above MaxTimeout (10 min) is a
+	// configuration error (since v1.33.0). A handshake that the application's
+	// code (a verification callback, the private key) keeps running past it
+	// is counted in TLSHandshakesPastDeadline.
 	TLSHandshakeTimeout time.Duration
 	// StopTimeout bounds Stop and Shutdown: the graceful drain of a stop
 	// waits for the handlers and the other callbacks still running, and for
@@ -624,6 +627,11 @@ type Server struct {
 	// close_notify had not been written, whose sockets it then closed.
 	abandonedCloses atomic.Uint64
 
+	// tlsPastDeadline and tlsPastDeadlineTotal count the TLS handshakes
+	// still running past TLSHandshakeTimeout (see TLSHandshakesPastDeadline).
+	tlsPastDeadline      atomic.Int64
+	tlsPastDeadlineTotal atomic.Uint64
+
 	// abandonedCallbacks counts the shares of stopped cycles whose callbacks
 	// still ran when a Shutdown gave up on them, until they end (see
 	// AbandonedCallbacks).
@@ -734,6 +742,9 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	}
 	if ms.conf.StopTimeout > MaxStopTimeout {
 		return nil, newConfigurationError("StopTimeout", fmt.Sprintf("must not exceed MaxStopTimeout (%v)", MaxStopTimeout))
+	}
+	if ms.conf.TLSHandshakeTimeout > MaxTimeout {
+		return nil, newConfigurationError("TLSHandshakeTimeout", fmt.Sprintf("must not exceed MaxTimeout (%v)", MaxTimeout))
 	}
 	for _, h := range []struct {
 		hook  *decisionHook
@@ -1012,6 +1023,35 @@ func (ms *Server) AbandonedCallbacks() int {
 // v1.32.0.
 func (ms *Server) AbandonedCallbacksTotal() uint64 {
 	return ms.abandonedCallbacksTotal.Load()
+}
+
+// TLSHandshakesPastDeadline returns the number of TLS handshakes of tcp+tls
+// connections that are still running more than ServerConfig.TLSHandshakeTimeout
+// plus 100 ms after they began. At the timeout the server closes the
+// connection's socket, so what keeps such a handshake running is the
+// application's code it calls: a verification callback of ConfigureTLS
+// (VerifyPeerCertificate, VerifyConnection) or the private key of
+// TLSServerCert. Such a handshake authorizes nothing (the connection is
+// refused once it returns) and keeps the connection's slot until it
+// returns. Since v1.33.0.
+func (ms *Server) TLSHandshakesPastDeadline() int {
+	return int(ms.tlsPastDeadline.Load())
+}
+
+// TLSHandshakesPastDeadlineTotal returns how many TLS handshakes have run
+// past their deadline, as TLSHandshakesPastDeadline counts them, since
+// NewServer, whether or not they have returned since. It never decreases.
+// Since v1.33.0.
+func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64 {
+	return ms.tlsPastDeadlineTotal.Load()
+}
+
+// AbandonedCloses returns how many closes of client connections a Shutdown
+// gave up on when its context ended, since NewServer: TLS connections whose
+// close_notify had not been written, whose sockets it then closed. It never
+// decreases. Since v1.33.0 (counted, not exposed, since v1.31.0).
+func (ms *Server) AbandonedCloses() uint64 {
+	return ms.abandonedCloses.Load()
 }
 
 // clientsClosing is the close of the client sockets Shutdown found.

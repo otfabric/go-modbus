@@ -86,7 +86,7 @@ func TestClientL10_DialerConnCloseCallsClose(t *testing.T) {
 		if nested != nil {
 			t.Errorf("nested Close = %v, want nil", nested)
 		}
-		if abandoned := c.abandonedCloses.Load(); (err != nil) != (abandoned == 1) || abandoned > 1 {
+		if abandoned := c.Info().AbandonedCloses; (err != nil) != (abandoned == 1) || abandoned > 1 {
 			t.Errorf("Close = %v with %d abandoned closes", err, abandoned)
 		}
 		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -137,7 +137,7 @@ func TestClientClose_DialerConnCloseThatBlocks(t *testing.T) {
 		if d := time.Since(start); d != closeBoundTimeout {
 			t.Errorf("Close returned after %v, want %v", d, closeBoundTimeout)
 		}
-		if n := c.abandonedCloses.Load(); n != 1 {
+		if n := c.Info().AbandonedCloses; n != 1 {
 			t.Errorf("abandoned closes = %d, want 1", n)
 		}
 		if n := clientClosesReported(rec); n != 0 {
@@ -160,7 +160,7 @@ func TestClientClose_DialerConnCloseThatBlocks(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close of the new connection: %v", err)
 		}
-		if n := c.abandonedCloses.Load(); n != 1 {
+		if n := c.Info().AbandonedCloses; n != 1 {
 			t.Errorf("abandoned closes = %d, want 1", n)
 		}
 	})

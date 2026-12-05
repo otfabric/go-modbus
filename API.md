@@ -106,7 +106,8 @@ type Config struct {
 
     // DialTimeout is the maximum time to establish a connection (TCP dial, TLS
     // handshake, UDP dial). 0 uses a sensible default: 5 s for TCP/UDP, 15 s for TLS.
-    // Does not apply to serial (rtu, ascii) transports.
+    // Does not apply to serial (rtu, ascii) transports. Above MaxTimeout
+    // (10 min) is a configuration error (since v1.33.0).
     DialTimeout time.Duration
 
     // Dialer opens the network connections of the client. Nil (default) uses
@@ -149,9 +150,11 @@ type Config struct {
     // RetryDecisionTimeout bounds each call of the ShouldRetry of a
     // RetryPolicy of the application: past it the request is not retried and
     // fails with its attempt's error and ErrDecisionTimedOut; the call is
-    // counted in ClientInfo.RetryDecisions. 0 means DefaultDecisionTimeout
-    // (5 s); above MaxDecisionTimeout (1 min) or negative is a configuration
-    // error. Since v1.32.0.
+    // counted in ClientInfo.RetryDecisions. At most MaxConns+1 calls run at
+    // once, abandoned or not (since v1.33.0); a request that would start one
+    // more fails closed without calling it (NotCalled). 0 means
+    // DefaultDecisionTimeout (5 s); above MaxDecisionTimeout (1 min) or
+    // negative is a configuration error. Since v1.32.0.
     RetryDecisionTimeout time.Duration
 
     // Metrics receives callbacks for every request outcome.
@@ -467,6 +470,10 @@ type ClientInfo struct {
     // of Close ended, whose connections Close closed under them, since New.
     // Since v1.31.0.
     AbandonedRequests uint64
+    // AbandonedCloses: the Close calls that returned with an error matching
+    // os.ErrDeadlineExceeded, the connections still closing, since New.
+    // Since v1.33.0.
+    AbandonedCloses uint64
     // AbandonedDeliveries: the client's delivery goroutines
     // (ClientConnectionMetrics, the failure log, ClientSessionCache.Put) a
     // Close left in the application's code; AbandonedDeliveriesTotal: their
@@ -1421,7 +1428,9 @@ type ServerConfig struct {
     ConfigureTLS TLSConfigurer
 
     // TLSHandshakeTimeout is the maximum time for the TLS handshake, from
-    // accept. Default: 10 s.
+    // accept. Default: 10 s. Above MaxTimeout (10 min) is a configuration
+    // error (since v1.33.0). A handshake the application's code keeps running
+    // past it is counted in TLSHandshakesPastDeadline.
     TLSHandshakeTimeout time.Duration
 
     // StopTimeout bounds Stop and Shutdown: the drain of a stop waits at most
@@ -1498,6 +1507,9 @@ func (ms *Server) AbandonedCallbacks() int                         // since v1.2
 func (ms *Server) EventsDropped() uint64                            // since v1.30.0
 func (ms *Server) AbandonedCallbacksTotal() uint64                  // since v1.32.0
 func (ms *Server) DecisionStats() ServerDecisionStats               // since v1.32.0
+func (ms *Server) TLSHandshakesPastDeadline() int                   // since v1.33.0
+func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64           // since v1.33.0
+func (ms *Server) AbandonedCloses() uint64                          // since v1.33.0
 ```
 
 `NewServer` validates the configuration and handler (handler must be non-nil).
@@ -1517,7 +1529,15 @@ return, also after the server was started again (since v1.29.0), and
 `AbandonedCallbacksTotal` counts every one ever abandoned (since v1.32.0).
 `EventsDropped` counts the log entries and reports the server dropped because
 their goroutine was still in a callback: of the accept loop beyond 64 waiting,
-of a connection's reader beyond 256 (since v1.30.0). `Stop()` is equivalent to `Shutdown(context.Background())`.
+of a connection's reader beyond 256 (since v1.30.0).
+`TLSHandshakesPastDeadline` counts the TLS handshakes still running more than
+`TLSHandshakeTimeout` plus 100 ms after they began, which only the
+application's code (a verification callback of `ConfigureTLS`, the key of
+`TLSServerCert`) can keep running once the server has closed their socket;
+such a handshake authorizes nothing and keeps its connection's slot until it
+returns. `TLSHandshakesPastDeadlineTotal` counts every one (since v1.33.0).
+`AbandonedCloses` counts the closes of client connections a `Shutdown` gave up
+on when its context ended (since v1.33.0). `Stop()` is equivalent to `Shutdown(context.Background())`.
 Whatever its context, `Shutdown` waits at most `ServerConfig.StopTimeout`
 (default 10 s): the drain then ends, what still runs is abandoned and counted
 in `AbandonedCallbacks` as above, and the call returns an error matching

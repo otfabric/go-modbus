@@ -1435,6 +1435,11 @@ func (ms *Server) dispatchRequest(ctx context.Context, req *adu.Request, txnID u
 // TLSHandshakeTimeout: it ends when the server stops, when the connection is
 // closed to make room for a newer one, or by CloseConnection, and at the
 // timeout.
+// tlsHandshakeGrace is how long past ServerConfig.TLSHandshakeTimeout a
+// handshake still runs before it is counted in TLSHandshakesPastDeadline: the
+// time it takes to return once its socket is closed at the deadline.
+const tlsHandshakeGrace = 100 * time.Millisecond
+
 func (ms *Server) startTLS(ctx context.Context, tcpSock net.Conn) (
 	tlsSock *tls.Conn, clientRole string, roleErr error, err error) {
 
@@ -1452,6 +1457,34 @@ func (ms *Server) startTLS(ctx context.Context, tcpSock net.Conn) (
 	defer cancel()
 
 	tlsSock = tls.Server(tcpSock, ms.tlsConfig)
+
+	// At the deadline the socket is closed, so only the application's code
+	// (a verification callback, the signer) keeps the handshake running past
+	// it: such a handshake is counted while it runs (see
+	// TLSHandshakesPastDeadline).
+	var (
+		pastMu         sync.Mutex
+		returned, past bool
+	)
+	timer := time.AfterFunc(ms.conf.TLSHandshakeTimeout+tlsHandshakeGrace, func() {
+		pastMu.Lock()
+		if !returned {
+			past = true
+			ms.tlsPastDeadline.Add(1)
+			ms.tlsPastDeadlineTotal.Add(1)
+		}
+		pastMu.Unlock()
+	})
+	// Deferred, so that it also runs when a callback ends the goroutine.
+	defer func() {
+		timer.Stop()
+		pastMu.Lock()
+		returned = true
+		if past {
+			ms.tlsPastDeadline.Add(-1)
+		}
+		pastMu.Unlock()
+	}()
 
 	// The handshake signs with the private key of TLSServerCert, which may be
 	// the application's own crypto.Signer, and runs the callbacks

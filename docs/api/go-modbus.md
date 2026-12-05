@@ -120,7 +120,7 @@ MaxStopTimeout is the largest ServerConfig.StopTimeout a server takes: a larger 
 const MaxTimeout = 10 * time.Minute
 ```
 
-MaxTimeout is the largest Config.Timeout a client takes: a larger one is a configuration error. Config.Timeout bounds every request, and Close within twice it. Since v1.32.0.
+MaxTimeout is the largest Config.Timeout a client takes: a larger one is a configuration error. Config.Timeout bounds every request, and Close within twice it. Since v1.32.0. Since v1.33.0 it is also the largest Config.DialTimeout and ServerConfig.TLSHandshakeTimeout.
 
 ```go
 const UnlimitedPendingPerHost = ^uint(0)
@@ -1188,6 +1188,11 @@ type ClientInfo struct {
 	// ErrClientNotOpen. Since v1.31.0. It is cumulative: a request counted
 	// has ended by the time Close returns, and needs no gauge.
 	AbandonedRequests uint64
+	// AbandonedCloses counts, since New, the Close calls that returned with
+	// an error matching os.ErrDeadlineExceeded because the connections they
+	// closed had not finished closing within Close's bound (see Close). It never decreases. Since v1.33.0 (counted, not exposed,
+	// since v1.31.0).
+	AbandonedCloses uint64
 	// AbandonedDeliveries is the number of the client's delivery goroutines
 	// that a Close left in the application's code, until they return: the
 	// one that calls ClientConnectionMetrics, the one that writes the
@@ -1484,7 +1489,9 @@ type Config struct {
 	Timeout time.Duration
 	// DialTimeout sets the maximum time for establishing a connection (TCP dial,
 	// TLS handshake, UDP dial). Zero uses a sensible default (5s for TCP/UDP,
-	// 15s for TLS). Does not apply to serial (rtu, ascii) transports.
+	// 15s for TLS). Does not apply to serial (rtu, ascii) transports. A
+	// value above MaxTimeout (10 min) is a configuration error (since
+	// v1.33.0).
 	DialTimeout time.Duration
 	// Dialer opens the network connections of the client (see Dialer), for
 	// example to apply an address allowlist, to dial through a proxy or to use
@@ -1547,15 +1554,19 @@ type Config struct {
 	// called directly): the call runs on a goroutine of the library's, and
 	// the request waits for it at most this long. A call that has not
 	// returned by then, that ends its goroutine, or that is not made
-	// because MaxConns+1 calls (2 for a single connection) the client
-	// stopped waiting for still run, fails closed: the request is not
-	// retried and returns the error of its attempt joined with the reason
-	// (ErrDecisionTimedOut, or ErrCallbackExited). The decision of a call
-	// that returns later is discarded. ClientInfo.RetryDecisions counts
-	// them. Zero means DefaultDecisionTimeout (5 s); a negative value, or one
-	// above MaxDecisionTimeout (1 min), is a configuration error. Since
-	// v1.32.0; up to v1.31.0 a ShouldRetry that did not return held its
-	// request without a bound.
+	// because MaxConns+1 calls of it (2 for a single connection) still run,
+	// those the client stopped waiting for included, fails closed: the
+	// request is not retried and returns the error of its attempt joined
+	// with the reason (ErrDecisionTimedOut, or ErrCallbackExited). At most
+	// MaxConns+1 calls run at once, however many requests fail at the same
+	// time. The decision of a call that returns later is discarded.
+	// ClientInfo.RetryDecisions counts them. Zero means
+	// DefaultDecisionTimeout (5 s); a negative value, or one above
+	// MaxDecisionTimeout (1 min), is a configuration error. Since v1.32.0;
+	// up to v1.31.0 a ShouldRetry that did not return held its request
+	// without a bound. Since v1.33.0 the limit counts every call that runs;
+	// in v1.32.0 it counted only the calls the client had stopped waiting
+	// for, so requests that failed at the same time could each start one.
 	RetryDecisionTimeout time.Duration
 
 	// Metrics receives callbacks for every request outcome.
@@ -1768,8 +1779,9 @@ type DecisionStats struct {
 	// waiting for them: their decision was discarded.
 	Late uint64
 	// NotCalled counts the decisions made without calling the hook,
-	// because as many calls as it may leave running were abandoned and
-	// still ran: they failed closed.
+	// because as many calls of it as may run at once still ran (for
+	// RetryPolicy.ShouldRetry, MaxConns+1 calls, abandoned or not; for the
+	// Authorizer, a call the connection abandoned): they failed closed.
 	NotCalled uint64
 }
 ```
@@ -3101,6 +3113,9 @@ type Server struct {
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
 
+	// tlsPastDeadline and tlsPastDeadlineTotal count the TLS handshakes
+	// still running past TLSHandshakeTimeout (see TLSHandshakesPastDeadline).
+
 	// abandonedCallbacks counts the shares of stopped cycles whose callbacks
 	// still ran when a Shutdown gave up on them, until they end (see
 	// AbandonedCallbacks).
@@ -3141,6 +3156,14 @@ func (ms *Server) AbandonedCallbacksTotal() uint64
 ```
 
 AbandonedCallbacksTotal returns how many callbacks a Shutdown or Stop stopped waiting for since NewServer, as AbandonedCallbacks counts them, whether or not they have returned since. It never decreases. Since v1.32.0.
+
+#### func (Server) AbandonedCloses
+
+```go
+func (ms *Server) AbandonedCloses() uint64
+```
+
+AbandonedCloses returns how many closes of client connections a Shutdown gave up on when its context ended, since NewServer: TLS connections whose close\_notify had not been written, whose sockets it then closed. It never decreases. Since v1.33.0 (counted, not exposed, since v1.31.0).
 
 #### func (Server) Addr
 
@@ -3219,6 +3242,22 @@ func (ms *Server) Stop() error
 Stop stops the server and blocks until all handler goroutines have exited, at most ServerConfig.StopTimeout: it then abandons the callbacks still running, counts them in AbandonedCallbacks, and returns an error matching context.DeadlineExceeded. It is equivalent to Shutdown(context.Background()), and like Shutdown it waits only when it is the first such call of a Start..Stop cycle: a Stop after a Shutdown whose context ended, or while another Stop is waiting, returns nil at once.
 
 Called from a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer or the Logger, Stop returns once at most one connection, or the goroutine that reports the events of the accept loop, still runs: the one it was called on, which it leaves running, counted in AbandonedCallbacks (see RequestHandler, "Stopping the server from a handler").
+
+#### func (Server) TLSHandshakesPastDeadline
+
+```go
+func (ms *Server) TLSHandshakesPastDeadline() int
+```
+
+TLSHandshakesPastDeadline returns the number of TLS handshakes of tcp+tls connections that are still running more than ServerConfig.TLSHandshakeTimeout plus 100 ms after they began. At the timeout the server closes the connection's socket, so what keeps such a handshake running is the application's code it calls: a verification callback of ConfigureTLS (VerifyPeerCertificate, VerifyConnection) or the private key of TLSServerCert. Such a handshake authorizes nothing (the connection is refused once it returns) and keeps the connection's slot until it returns. Since v1.33.0.
+
+#### func (Server) TLSHandshakesPastDeadlineTotal
+
+```go
+func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64
+```
+
+TLSHandshakesPastDeadlineTotal returns how many TLS handshakes have run past their deadline, as TLSHandshakesPastDeadline counts them, since NewServer, whether or not they have returned since. It never decreases. Since v1.33.0.
 
 ### type ServerConfig
 
@@ -3377,7 +3416,10 @@ type ServerConfig struct {
 	// handshake, on the connection's goroutine.
 	ConfigureTLS TLSConfigurer
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
-	// from accept. Defaults to 10 s.
+	// from accept. Defaults to 10 s. A value above MaxTimeout (10 min) is a
+	// configuration error (since v1.33.0). A handshake that the application's
+	// code (a verification callback, the private key) keeps running past it
+	// is counted in TLSHandshakesPastDeadline.
 	TLSHandshakeTimeout time.Duration
 	// StopTimeout bounds Stop and Shutdown: the graceful drain of a stop
 	// waits for the handlers and the other callbacks still running, and for
