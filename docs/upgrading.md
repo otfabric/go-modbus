@@ -2,6 +2,25 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.33.0: caps on `DialTimeout` and `TLSHandshakeTimeout`
+
+What changed: `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout` above `MaxTimeout` (10 min) are configuration errors: `New`, `NewServer` and the `Validate` functions return a `*ConfigurationError` naming the field. Up to v1.32.0 they took any value.
+
+What to do: nothing, unless a dial or a TLS handshake is given more than 10 minutes. A value passed through from a user or a file needs a check:
+
+```go
+if d > modbus.MaxTimeout {
+	return fmt.Errorf("dial timeout %v: at most %v", d, modbus.MaxTimeout)
+}
+conf.DialTimeout = d
+```
+
+## v1.33.0: at most MaxConns+1 `ShouldRetry` calls run at once
+
+What changed: the limit of `RetryPolicy.ShouldRetry` calls of the application counts every call that runs, abandoned or not. When MaxConns+1 calls (2 for a single connection) still run, a request whose attempt failed does not call it: it fails closed with its attempt's error and `ErrDecisionTimedOut`, counted in `ClientInfo.RetryDecisions.NotCalled`. Up to v1.32.0 only the calls already abandoned counted, so requests that failed at the same time could each start one.
+
+What to do: nothing for a `ShouldRetry` that returns at once. One that takes a while, under many concurrent requests: expect `NotCalled` to grow, and those requests not to be retried; return a delay instead of waiting in `ShouldRetry`.
+
 ## v1.32.0: decision hooks run with a bound and fail closed
 
 What changed: `ServerConfig.AllowClient`, `Authorizer` and `ConnectionAuthorizer`, and the `ShouldRetry` of a `RetryPolicy` of the application, run on a goroutine of the library's. The connection or the request waits for each call at most its timeout (`AllowClientTimeout`, `AuthorizerTimeout`, `ConnectionAuthorizerTimeout`, `Config.RetryDecisionTimeout`; default `DefaultDecisionTimeout`, 5 s, at most `MaxDecisionTimeout`, 1 min). A call that does not return in time, that panics or exits, or that is not made because an earlier call of it still runs, fails closed: the connection is refused, the request answered with Server Device Failure, or the request not retried, with an error matching `ErrDecisionTimedOut`. The call goes on; its late decision is discarded and counted (`Server.DecisionStats`, `ClientInfo.RetryDecisions`). A server connection keeps its slot until the call returns.

@@ -120,7 +120,8 @@ type appConn struct {
 	abandoned bool
 	running   int
 	// live: the connection is counted in Client.liveConns, from its dial
-	// until it is abandoned, or closed with none of its goroutines left.
+	// until it is abandoned, or closed: once its Close has returned, or once
+	// none of its goroutines is left.
 	live bool
 }
 
@@ -439,9 +440,11 @@ func (c *appConn) startClose() <-chan error {
 	done := make(chan error, 1)
 	c.running++
 	go func() {
-		defer c.ended()
 		err := exitedError(opClose)
 		defer func() { done <- err }()
+		// Ended before done is signalled: the Close that waits for done
+		// returns with this goroutine no longer counted.
+		defer c.ended()
 		err = c.run(appOp{kind: opClose}).err
 	}()
 	return done
@@ -466,6 +469,16 @@ func (c *appConn) Close() error {
 	defer t.Stop()
 	select {
 	case err := <-done:
+		// The connection's Close has returned and no method was running:
+		// none of the application's code runs for it any more, whether or
+		// not its idle lanes have ended yet. It leaves liveConns now, so that
+		// a dial made as soon as Close returns is not refused for it.
+		c.mu.Lock()
+		if c.live {
+			c.live = false
+			c.mc.liveConns.Add(-1)
+		}
+		c.mu.Unlock()
 		return err
 	case <-t.C:
 		c.mu.Lock()

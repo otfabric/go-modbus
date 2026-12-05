@@ -34,11 +34,15 @@ type decisionError struct {
 	hook  string
 	bound time.Duration
 	// notCalled: the hook was not called, as a call that outlived its bound
-	// still ran.
+	// still ran, or (limit > 0) as limit calls of it still ran.
 	notCalled bool
+	limit     int64
 }
 
 func (e *decisionError) Error() string {
+	if e.notCalled && e.limit > 0 {
+		return fmt.Sprintf("modbus: %s was not called: the most calls of it that run at once (%d) still run", e.hook, e.limit)
+	}
 	if e.notCalled {
 		return fmt.Sprintf("modbus: %s was not called: a call of it that did not return within %v still runs", e.hook, e.bound)
 	}
@@ -64,8 +68,9 @@ type DecisionStats struct {
 	// waiting for them: their decision was discarded.
 	Late uint64
 	// NotCalled counts the decisions made without calling the hook,
-	// because as many calls as it may leave running were abandoned and
-	// still ran: they failed closed.
+	// because as many calls of it as may run at once still ran (for
+	// RetryPolicy.ShouldRetry, MaxConns+1 calls, abandoned or not; for the
+	// Authorizer, a call the connection abandoned): they failed closed.
 	NotCalled uint64
 }
 
@@ -73,9 +78,11 @@ type DecisionStats struct {
 // the library's: each call runs on a goroutine of its own, and the caller
 // waits for it at most bound. A call that has not returned by then is
 // abandoned, counted, and its decision discarded when it returns. At most
-// limit abandoned calls run at once (zero: no limit of its own, the caller
-// holds its capacity, for example a connection's slot, until they return);
-// beyond, the hook is not called.
+// limit calls run at once, those abandoned included: a call takes its place
+// before it starts and gives it back when it returns, so concurrent callers
+// cannot start more (zero: no limit of its own, the caller holds its
+// capacity, for example a connection's slot, until they return); beyond, the
+// hook is not called.
 type decisionHook struct {
 	name  string
 	bound time.Duration
@@ -126,12 +133,11 @@ type decisionCall struct {
 // call.done to hold its capacity until it returns). With a nil error, fn
 // returned or ended its goroutine (call.exited).
 func (h *decisionHook) decide(fn func()) (*decisionCall, error) {
-	if h.limit > 0 && h.abandoned.Load() >= h.limit {
+	if !h.reserve() {
 		h.notCalled.Add(1)
-		return nil, &decisionError{hook: h.name, bound: h.bound, notCalled: true}
+		return nil, &decisionError{hook: h.name, bound: h.bound, notCalled: true, limit: h.limit}
 	}
 	c := &decisionCall{h: h, done: make(chan struct{})}
-	h.running.Add(1)
 	go c.run(fn)
 	t := time.NewTimer(h.bound)
 	defer t.Stop()
@@ -143,14 +149,36 @@ func (h *decisionHook) decide(fn func()) (*decisionCall, error) {
 	if h.afterBound != nil {
 		h.afterBound()
 	}
+	// Counted before the call can see itself abandoned, so that the gauge
+	// it lowers when it returns late never reads below zero.
+	h.abandoned.Add(1)
 	if !c.state.CompareAndSwap(decisionWaiting, decisionAbandoned) {
 		// It returned as the bound passed.
+		h.abandoned.Add(-1)
 		<-c.done
 		return c, nil
 	}
-	h.abandoned.Add(1)
 	h.abandonedTotal.Add(1)
 	return c, &decisionError{hook: h.name, bound: h.bound}
+}
+
+// reserve takes the place of one call in running, unless limit calls run
+// already. The check and the reservation are one step, so callers that
+// decide at the same time cannot start more calls than limit.
+func (h *decisionHook) reserve() bool {
+	if h.limit <= 0 {
+		h.running.Add(1)
+		return true
+	}
+	for {
+		n := h.running.Load()
+		if n >= h.limit {
+			return false
+		}
+		if h.running.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
 }
 
 func (c *decisionCall) run(fn func()) {

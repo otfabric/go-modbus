@@ -180,7 +180,7 @@ func TestServerL15_ShutdownWithTLSPeersThatDoNotRead(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Shutdown = %v, want context.DeadlineExceeded", err)
 		}
-		if got := p.server.abandonedCloses.Load(); got != peers {
+		if got := p.server.AbandonedCloses(); got != peers {
 			t.Errorf("abandoned closes = %d, want %d", got, peers)
 		}
 
@@ -214,7 +214,7 @@ func TestServerL15_StopClosesTLSPeersConcurrently(t *testing.T) {
 		if d := time.Since(start); d != closeNotifyTimeout {
 			t.Errorf("Stop returned after %v, want %v (one close_notify bound)", d, closeNotifyTimeout)
 		}
-		if got := p.server.abandonedCloses.Load(); got != 0 {
+		if got := p.server.AbandonedCloses(); got != 0 {
 			t.Errorf("abandoned closes = %d, want 0", got)
 		}
 	})
@@ -252,7 +252,7 @@ func TestServerShutdown_TLSPeersReceiveCloseNotify(t *testing.T) {
 				t.Errorf("peer read = %v, want io.EOF (close_notify)", err)
 			}
 		}
-		if got := p.server.abandonedCloses.Load(); got != 0 {
+		if got := p.server.AbandonedCloses(); got != 0 {
 			t.Errorf("abandoned closes = %d, want 0", got)
 		}
 	})

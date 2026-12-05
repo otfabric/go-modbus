@@ -242,6 +242,9 @@ and counts them in `ClientInfo.AbandonedRequests` (each of them fails with
 `ErrClientNotOpen`, since v1.32.0 also one whose response arrived before its
 connection was closed); requests waiting for the connection fail at once. A value above zero means requests were cut off by
 `Close`, and their effect on the device is unknown.
+`ClientInfo.AbandonedCloses` counts the `Close` calls that returned with
+`os.ErrDeadlineExceeded` because their connections were still closing (since
+v1.33.0).
 
 ### When the server calls your code (since v1.29.0)
 
@@ -263,7 +266,7 @@ reader's `Logger` entries are written.
 | Your code | Goroutine | Calls overlap? | Context |
 |---|---|---|---|
 | `ServerConfig.AllowClient` | a goroutine of the library's that the connection waits for at most `AllowClientTimeout` (since v1.32.0; up to v1.31.0 the connection's), before anything is read, holding its `MaxClients` slot | across connections; at most `MaxPendingPerHost` per source | none: it gets the remote address |
-| TLS: the callbacks `ConfigureTLS` installs, the key of `TLSServerCert` | the connection's, during the handshake | across connections | `tls.ClientHelloInfo.Context()`: the connection's, bounded by `TLSHandshakeTimeout` |
+| TLS: the callbacks `ConfigureTLS` installs, the key of `TLSServerCert` | the connection's, during the handshake | across connections | `tls.ClientHelloInfo.Context()`: the connection's, bounded by `TLSHandshakeTimeout`; a handshake one of them keeps running more than 100 ms past it is counted in `TLSHandshakesPastDeadline` (and its total) until it returns, since v1.33.0 |
 | `ServerConfig.ConnectionAuthorizer` | a goroutine of the library's that the connection waits for at most `ConnectionAuthorizerTimeout` (since v1.32.0; up to v1.31.0 the connection's), after the handshake | across connections | the connection's |
 | `TLSHandshakeMetrics` | the connection's, after the handshake | across connections | the connection's |
 | `ConnectionLifecycleMetrics`, `ConnectionCloseMetrics`, `ServerConnectionMetrics` for a served connection | the connection's, at its start and end | across connections | none |

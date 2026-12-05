@@ -48,7 +48,8 @@ const (
 
 // MaxTimeout is the largest Config.Timeout a client takes: a larger one is a
 // configuration error. Config.Timeout bounds every request, and Close
-// within twice it. Since v1.32.0.
+// within twice it. Since v1.32.0. Since v1.33.0 it is also the largest
+// Config.DialTimeout and ServerConfig.TLSHandshakeTimeout.
 const MaxTimeout = 10 * time.Minute
 
 // Modbus client configuration object.
@@ -103,7 +104,9 @@ type Config struct {
 	Timeout time.Duration
 	// DialTimeout sets the maximum time for establishing a connection (TCP dial,
 	// TLS handshake, UDP dial). Zero uses a sensible default (5s for TCP/UDP,
-	// 15s for TLS). Does not apply to serial (rtu, ascii) transports.
+	// 15s for TLS). Does not apply to serial (rtu, ascii) transports. A
+	// value above MaxTimeout (10 min) is a configuration error (since
+	// v1.33.0).
 	DialTimeout time.Duration
 	// Dialer opens the network connections of the client (see Dialer), for
 	// example to apply an address allowlist, to dial through a proxy or to use
@@ -166,15 +169,19 @@ type Config struct {
 	// called directly): the call runs on a goroutine of the library's, and
 	// the request waits for it at most this long. A call that has not
 	// returned by then, that ends its goroutine, or that is not made
-	// because MaxConns+1 calls (2 for a single connection) the client
-	// stopped waiting for still run, fails closed: the request is not
-	// retried and returns the error of its attempt joined with the reason
-	// (ErrDecisionTimedOut, or ErrCallbackExited). The decision of a call
-	// that returns later is discarded. ClientInfo.RetryDecisions counts
-	// them. Zero means DefaultDecisionTimeout (5 s); a negative value, or one
-	// above MaxDecisionTimeout (1 min), is a configuration error. Since
-	// v1.32.0; up to v1.31.0 a ShouldRetry that did not return held its
-	// request without a bound.
+	// because MaxConns+1 calls of it (2 for a single connection) still run,
+	// those the client stopped waiting for included, fails closed: the
+	// request is not retried and returns the error of its attempt joined
+	// with the reason (ErrDecisionTimedOut, or ErrCallbackExited). At most
+	// MaxConns+1 calls run at once, however many requests fail at the same
+	// time. The decision of a call that returns later is discarded.
+	// ClientInfo.RetryDecisions counts them. Zero means
+	// DefaultDecisionTimeout (5 s); a negative value, or one above
+	// MaxDecisionTimeout (1 min), is a configuration error. Since v1.32.0;
+	// up to v1.31.0 a ShouldRetry that did not return held its request
+	// without a bound. Since v1.33.0 the limit counts every call that runs;
+	// in v1.32.0 it counted only the calls the client had stopped waiting
+	// for, so requests that failed at the same time could each start one.
 	RetryDecisionTimeout time.Duration
 
 	// Metrics receives callbacks for every request outcome.
@@ -645,6 +652,9 @@ func New(conf Config) (mc *Client, err error) {
 
 	if mc.conf.Timeout > MaxTimeout {
 		return nil, newConfigurationError("Timeout", fmt.Sprintf("must not exceed MaxTimeout (%v)", MaxTimeout))
+	}
+	if mc.conf.DialTimeout > MaxTimeout {
+		return nil, newConfigurationError("DialTimeout", fmt.Sprintf("must not exceed MaxTimeout (%v)", MaxTimeout))
 	}
 
 	if mc.conf.ConfigureTLS != nil && mc.transportType != modbusTCPOverTLS {
@@ -1408,6 +1418,11 @@ type ClientInfo struct {
 	// ErrClientNotOpen. Since v1.31.0. It is cumulative: a request counted
 	// has ended by the time Close returns, and needs no gauge.
 	AbandonedRequests uint64
+	// AbandonedCloses counts, since New, the Close calls that returned with
+	// an error matching os.ErrDeadlineExceeded because the connections they
+	// closed had not finished closing within Close's bound (see Close). It never decreases. Since v1.33.0 (counted, not exposed,
+	// since v1.31.0).
+	AbandonedCloses uint64
 	// AbandonedDeliveries is the number of the client's delivery goroutines
 	// that a Close left in the application's code, until they return: the
 	// one that calls ClientConnectionMetrics, the one that writes the
@@ -1452,6 +1467,7 @@ func (mc *Client) Info() ClientInfo {
 		AbandonedConnsTotal: mc.abandonedConnsTotal.Load(),
 
 		AbandonedRequests: mc.abandonedRequests.Load(),
+		AbandonedCloses:   mc.abandonedCloses.Load(),
 
 		AbandonedDeliveries:      int(mc.abandonedDeliveries.Load()),
 		AbandonedDeliveriesTotal: mc.abandonedDeliveriesTotal.Load(),
