@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/otfabric/go-modbus/internal/goid"
 	"github.com/otfabric/go-modbus/internal/protocol"
@@ -42,6 +43,12 @@ type Pool[Req any, Res any] struct {
 	// Config.AppTransport).
 	gate  *Gate
 	track bool
+	// dialBound bounds how long a caller waits for a dial (see boundedDial),
+	// besides its context; zero: no bound of its own.
+	dialBound time.Duration
+	// stop, when closed, fails the callers waiting for a slot: the engine's
+	// Close drains (see Engine.Drain). Nil for a pool of its own.
+	stop <-chan struct{}
 }
 
 // idleConn is an idle connection of the pool.
@@ -72,6 +79,14 @@ func NewPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial
 // observe: the dials (pre-warm ones with OriginOpen, those of acquire with
 // OriginOnDemand), the discards and the closes.
 func newPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial func(ctx context.Context) (Transport[Req, Res], error), observe observer) (*Pool[Req, Res], error) {
+	return newBoundedPool(ctx, minConns, maxConns, dial, observe, nil, 0)
+}
+
+// newBoundedPool is newPool for an engine: the pool shares the client's gate,
+// and each pre-warm dial is waited for at most dialBound (see boundedDial). A
+// pre-warm dial that has not returned by then fails the pool; the connection
+// it brings later is closed and reported closed.
+func newBoundedPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial func(ctx context.Context) (Transport[Req, Res], error), observe observer, gate *Gate, dialBound time.Duration) (*Pool[Req, Res], error) {
 	if maxConns <= 0 {
 		maxConns = 1
 	}
@@ -83,12 +98,14 @@ func newPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial
 	}
 
 	p := &Pool[Req, Res]{
-		done:     make(chan struct{}),
-		slots:    make(chan struct{}, maxConns),
-		inUse:    make(map[Transport[Req, Res]]*connUse),
-		maxConns: maxConns,
-		dial:     dial,
-		observe:  observe,
+		done:      make(chan struct{}),
+		slots:     make(chan struct{}, maxConns),
+		inUse:     make(map[Transport[Req, Res]]*connUse),
+		maxConns:  maxConns,
+		dial:      dial,
+		observe:   observe,
+		gate:      gate,
+		dialBound: dialBound,
 	}
 	for i := 0; i < maxConns; i++ {
 		p.slots <- struct{}{}
@@ -96,7 +113,10 @@ func newPool[Req any, Res any](ctx context.Context, minConns, maxConns int, dial
 
 	// pre-warm MinConns connections
 	for i := 0; i < minConns; i++ {
-		t, meta, err := dialConn(ctx, dial, observe, OriginOpen, true)
+		r, err := boundedDial(ctx, gate, dialBound, nil, dial, observe, OriginOpen, true, func(r dialOutcome[Req, Res]) {
+			closeOrphan(r, observe, true)
+		})
+		t, meta := r.t, r.meta
 		if err == nil && t == nil {
 			err = protocol.ErrClientNotOpen
 		}
@@ -152,10 +172,16 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 		if p.gate.reentrant() {
 			return nil, 0, nil, protocol.ErrReentrantRequest
 		}
-		// pool is at capacity — wait for a slot, shutdown, or ctx cancellation
+		// The pool is at capacity: wait for a slot, the pool's close, the
+		// start of the engine's Close, or the end of ctx. A slot is held by
+		// a request for at most its exchange, which the transport bounds,
+		// or by a dial for at most dialBound: a dial no request waits for
+		// any more gives its slot back (see acquireHeld below).
 		select {
 		case <-p.slots:
 		case <-p.done:
+			return nil, 0, nil, errPoolClosed
+		case <-p.stop:
 			return nil, 0, nil, errPoolClosed
 		case <-ctx.Done():
 			return nil, 0, nil, ctx.Err()
@@ -189,17 +215,25 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 	p.mu.Unlock()
 
 	// The slot is held while dialling, so the pool never exceeds maxConns.
-	dctx := ctx
-	if p.gate != nil {
-		dctx = p.gate.mark(ctx)
+	// The dial runs on a goroutine of its own, waited for at most dialBound:
+	// one this request stops waiting for gives the slot back at once, so that
+	// no other request waits for it, and the connection it may bring later
+	// is closed (closeOrphan). The client bounds how many such dials run at
+	// once (its Dialer's connections are counted from the dial on).
+	// The request stops waiting once Close begins (p.stop), as it does for a
+	// slot: it has sent nothing yet.
+	var stop <-chan struct{} = p.done
+	if p.stop != nil {
+		stop = p.stop
 	}
-	t, meta, err := dialConn(dctx, p.dial, p.observe, OriginOnDemand, true)
-	if err == nil && t == nil {
-		// A dial function that reports success without a transport.
-		err = protocol.ErrClientNotOpen
-	}
+	r, err := boundedDial(ctx, p.gate, p.dialBound, stop, p.dial, p.observe, OriginOnDemand, true, p.closeOrphan)
 	if err != nil {
-		return fail(mapDialTimeout(err))
+		return fail(err)
+	}
+	t, meta := r.t, r.meta
+	if t == nil {
+		// A dial function that reports success without a transport.
+		return fail(protocol.ErrClientNotOpen)
 	}
 
 	p.mu.Lock()
@@ -213,6 +247,23 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 	p.inUse[t] = &connUse{meta: meta}
 	p.mu.Unlock()
 	return t, meta.id, unhold, nil
+}
+
+// closeOrphan closes what a dial no request waits for any more brought, on
+// the dial's goroutine: its slot was given back when the request stopped
+// waiting.
+func (p *Pool[Req, Res]) closeOrphan(r dialOutcome[Req, Res]) {
+	closeOrphan(r, p.observe, true)
+}
+
+// closeOrphan closes the connection a dial nothing waits for any more
+// brought, if any, and reports it closed.
+func closeOrphan[Req, Res any](r dialOutcome[Req, Res], o observer, pooled bool) {
+	if r.err != nil || r.t == nil {
+		return
+	}
+	_ = r.t.Close()
+	o.closed(context.Background(), r.meta, pooled)
 }
 
 // nop is the unhold of acquireHeld without track: a function literal there

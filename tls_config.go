@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+
+	"github.com/otfabric/go-modbus/internal/lane"
 )
 
 // The TLS configuration hooks (ServerConfig.ConfigureTLS, Config.ConfigureTLS)
@@ -100,11 +102,65 @@ func newClientTLSConfig(conf *Config, endpoint string) (*tls.Config, error) {
 		return nil, newConfigurationError("ConfigureTLS", "ServerName must not be empty")
 	case len(c.Certificates) == 0 && c.GetClientCertificate == nil:
 		return nil, newConfigurationError("ConfigureTLS", "Certificates or GetClientCertificate must be set")
+	// What crypto/tls calls while a request reads or writes, and so while it
+	// holds its connection: no configuration may run the application's code
+	// there (see Config.ConfigureTLS).
+	case c.Renegotiation != tls.RenegotiateNever:
+		return nil, newConfigurationError("ConfigureTLS", "Renegotiation must stay tls.RenegotiateNever: a renegotiation runs the handshake's callbacks while a request reads")
+	case c.Rand != nil:
+		return nil, newConfigurationError("ConfigureTLS", "Rand must stay nil: crypto/tls reads it while a request writes")
+	case c.Time != nil && c.ClientSessionCache != nil && !c.SessionTicketsDisabled:
+		return nil, newConfigurationError("ConfigureTLS", "Time must stay nil with a ClientSessionCache: crypto/tls calls it for a session ticket while a request reads")
 	}
 	if err := checkTLSVersions(c); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// sessionCacheLimit is how many sessions a laneSessionCache keeps waiting for
+// ClientSessionCache.Put: beyond it, a new one is dropped.
+const sessionCacheLimit = 16
+
+// laneSessionCache is the ClientSessionCache of Config.ConfigureTLS as the
+// client gives it to crypto/tls: crypto/tls calls Put for a session ticket
+// that arrives while a request reads, so Put runs on a goroutine of the
+// library's (a lane, in order, at most sessionCacheLimit waiting: the ones
+// beyond are dropped and counted in ClientInfo.EventsDropped), and the
+// request does not wait for it. Get runs during the handshake, on the dial's
+// goroutine, and is passed through.
+type laneSessionCache struct {
+	cache tls.ClientSessionCache
+	mc    *Client
+	lane  *lane.Lane
+}
+
+// wrapSessionCache returns c with its ClientSessionCache, if any, put on a
+// lane of mc.
+func (mc *Client) wrapSessionCache(c *tls.Config) {
+	if c.ClientSessionCache == nil || c.SessionTicketsDisabled {
+		return
+	}
+	c.ClientSessionCache = &laneSessionCache{
+		cache: c.ClientSessionCache,
+		mc:    mc,
+		lane: lane.New(sessionCacheLimit, func(n int) {
+			mc.eventsDropped.Add(uint64(n))
+		}),
+	}
+}
+
+func (l *laneSessionCache) Get(key string) (*tls.ClientSessionState, bool) {
+	return l.cache.Get(key)
+}
+
+func (l *laneSessionCache) Put(key string, cs *tls.ClientSessionState) {
+	l.lane.Do(func() {
+		_ = l.mc.call("tls.Config.ClientSessionCache.Put", func() error {
+			l.cache.Put(key, cs)
+			return nil
+		})
+	})
 }
 
 // checkTLSVersions refuses a configuration that allows a version below TLS

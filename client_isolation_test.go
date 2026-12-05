@@ -15,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/otfabric/go-modbus/internal/lane"
 )
 
 // The client's callbacks and the connection a request holds: rows C1, C2, C3,
@@ -231,6 +233,16 @@ func isoRead(c *Client) (time.Duration, error) {
 	return time.Since(start), err
 }
 
+// waitLanes waits, for up to 10s of the clock it runs on, until no lane of
+// the library delivers anything (connection events, the failure log, TLS
+// sessions): they are delivered on goroutines of the library's. Inside a
+// synctest bubble, synctest.Wait does the same.
+func waitLanes() {
+	for deadline := time.Now().Add(10 * time.Second); !lane.Idle() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // isoGo runs fn on a goroutine and returns its error on a channel.
 func isoGo(fn func() error) <-chan error {
 	done := make(chan error, 1)
@@ -248,7 +260,7 @@ func wantNotDone(t *testing.T, what string, done <-chan error) {
 }
 
 // C1, C8: an observer, the Logger or the RetryPolicy that blocks holds only
-// its own request. Another request on the same single connection is served
+// its own request (ClientConnectionMetrics, since v1.31.0, not even that). Another request on the same single connection is served
 // at once; the blocked one completes with its outcome unchanged once the
 // callback returns. Up to v1.28.0 the other request waited for the
 // connection until its context ended.
@@ -321,6 +333,16 @@ func TestClientC1_BlockingCallbackDoesNotHoldTheConnection(t *testing.T) {
 				took, err := isoRead(c)
 				if err != nil || took != 0 {
 					t.Errorf("another request while %s blocks: %v after %v, want served at once", name, err, took)
+				}
+				if name == "ClientConnectionMetrics" {
+					// Since v1.31.0 the connection events are delivered on a
+					// goroutine of the client's: the request does not wait
+					// for them at all.
+					if err := <-blocked; err != nil {
+						t.Errorf("the request whose %s blocks: %v, want served", name, err)
+					}
+					close(b.release)
+					return
 				}
 				wantNotDone(t, "the request whose "+name+" blocks", blocked)
 

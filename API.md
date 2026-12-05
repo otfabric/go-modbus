@@ -127,7 +127,11 @@ type Config struct {
     // VerifyPeerCertificate, VerifyConnection, another ServerName). A result
     // with InsecureSkipVerify, nil RootCAs, an empty ServerName, no
     // certificate or below TLS 1.2 is a configuration error; so is setting
-    // it on another scheme. Since v1.24.0.
+    // it on another scheme. Since v1.24.0. Since v1.31.0 so is one that would
+    // run the application's code while a request reads or writes
+    // (Renegotiation other than tls.RenegotiateNever, Rand, Time with a
+    // ClientSessionCache); a ClientSessionCache's Put runs on a goroutine of
+    // the client's, a ticket beyond 16 waiting is dropped (EventsDropped).
     ConfigureTLS TLSConfigurer
 
     // Logger is the sink for log output. If nil (default), logging is disabled
@@ -322,14 +326,26 @@ for CLIs and config-driven systems. `NewConfig` builds a `Config` from grouped
 sub-configurations — a convenience alternative to the flat struct literal.
 Call `Open` to establish the transport. `Open` is idempotent — calling it on an
 already-open client is a no-op. `Close` closes all connections, including the
-ones requests are running on: requests in flight, callers waiting for a
-connection and requests sleeping between two retry attempts return promptly with
-`ErrClientNotOpen`.
+ones requests are running on.
+
+**`Close` drains, then aborts (since v1.31.0).** Modbus has no release service,
+so `Close` is an abort with a bounded graceful drain. Callers waiting for the
+connection or a slot of the pool, and requests sleeping between two retry
+attempts, return at once with `ErrClientNotOpen`, and no new attempt starts.
+The requests in flight are let finish within `Config.Timeout`: one that ends
+then returns its own outcome (a failure also matching `ErrClientNotOpen`).
+The connections are then closed, under the requests still running: those fail
+with `ErrClientNotOpen` and are counted in `ClientInfo.AbandonedRequests`.
+Closing the connections has another `Config.Timeout` (below), so `Close`
+returns within twice `Config.Timeout`. Up to v1.30.0 `Close` closed the
+connections under the requests in flight at once.
 
 **`Close` is bounded (since v1.26.0).** The client is closed as soon as `Close` is
-called; its connections are then closed on a goroutine of the library, because the
+called; once the drain has ended, its connections are closed on a goroutine of the library, because the
 `Close` of a `Config.Dialer` connection is the application's code. `Close` waits for
-that at most `Config.Timeout`. When the connections are still closing then, it
+that at most `Config.Timeout`. The closes are reported to `ClientConnectionMetrics`,
+and the failures of the connections' methods logged, on goroutines of the library
+(since v1.31.0): an observer or a `Logger` that blocks does not hold `Close`. When the connections are still closing then, it
 returns an error matching `os.ErrDeadlineExceeded`; the close goes on, and the
 closes it ends are reported to `ClientConnectionMetrics` from that goroutine once it
 has. A `Close` called while another one is closing (also one that the `Close` of a
@@ -425,6 +441,10 @@ type ClientInfo struct {
     // connection) a request that needs a new connection fails at once with
     // ErrRequestTimedOut. Since v1.30.0.
     AbandonedConns int
+    // AbandonedRequests: requests still in flight when the graceful drain
+    // of Close ended, whose connections Close closed under them, since New.
+    // Since v1.31.0.
+    AbandonedRequests uint64
 }
 ```
 
@@ -1369,6 +1389,12 @@ type ServerConfig struct {
     // accept. Default: 10 s.
     TLSHandshakeTimeout time.Duration
 
+    // StopTimeout bounds Stop and Shutdown: the drain of a stop waits at most
+    // this long for the callbacks still running and the closes of the
+    // connections, then abandons what is left (AbandonedCallbacks). Default:
+    // 10 s; negative is a configuration error. Since v1.31.0.
+    StopTimeout time.Duration
+
     // Logger is the sink for log output. If nil (default), logging is disabled (no-op logger).
     Logger Logger
 
@@ -1441,8 +1467,12 @@ connection, one for the delivery of the accept loop's events) until they
 return, also after the server was started again (since v1.29.0).
 `EventsDropped` counts the log entries and reports the server dropped because
 their goroutine was still in a callback: of the accept loop beyond 64 waiting,
-of a connection's reader beyond 256 (since v1.30.0). `Stop()` is equivalent to `Shutdown(context.Background())` — it
-blocks indefinitely. Since v1.26.0 the client sockets are closed outside the
+of a connection's reader beyond 256 (since v1.30.0). `Stop()` is equivalent to `Shutdown(context.Background())`.
+Whatever its context, `Shutdown` waits at most `ServerConfig.StopTimeout`
+(default 10 s): the drain then ends, what still runs is abandoned and counted
+in `AbandonedCallbacks` as above, and the call returns an error matching
+`context.DeadlineExceeded` (since v1.31.0; up to v1.30.0 `Stop` blocked
+without a bound for a callback that ignored the stop). Since v1.26.0 the client sockets are closed outside the
 server's lock and concurrently: a `tcp+tls` connection sends `close_notify`
 first, which a peer that does not read holds for up to the 5 s write deadline
 of `crypto/tls`, and several such peers cost one such wait, not one each. When
@@ -1486,7 +1516,7 @@ that delivers those events). Up to v1.15.3 a `Stop` called there never returned.
 
 | Called from a callback | Outcome |
 |---|---|
-| `Stop()` | returns nil once every other goroutine of the server has ended: the handlers running for other connections are waited for |
+| `Stop()` | returns nil once every other goroutine of the server has ended: the handlers running for other connections are waited for, at most `ServerConfig.StopTimeout` (since v1.31.0), after which it returns an error matching `context.DeadlineExceeded` and they are counted in `AbandonedCallbacks` |
 | `Shutdown(ctx)`, `ctx` not done | the same; it returns `ctx.Err()` if `ctx` ends first |
 | `Shutdown(ctx)` with the `ctx` the handler received | returns `context.Canceled` at once after the listener and the connections are closed (the shutdown cancels that context, and a `ctx` that is done is not waited on) |
 | `go srv.Stop()` | waits for every goroutine, so it completes once the handler that started it has returned |
@@ -2194,6 +2224,7 @@ var (
     ErrFunctionCodeNotAllowed  // function code not in Config.AllowedFunctionCodes; nothing was sent
     ErrRequestTimedOut         // request exceeded deadline or configured timeout
     ErrReentrantRequest        // request made from the client's own Dialer, its connection or a TLS callback, while the client waits for it (v1.29.0)
+    ErrOutcomeUnknown          // the request was abandoned while its write still ran: it may still be delivered, after later requests; also matches ErrRequestTimedOut (v1.31.0)
     ErrIllegalFunction         // Modbus exception 0x01
     ErrIllegalDataAddress      // Modbus exception 0x02
     ErrIllegalDataValue        // Modbus exception 0x03
@@ -3233,8 +3264,14 @@ client.Open()
   pool is closed.
 - Failed connections are discarded; a goroutine waiting for a connection, or the
   next request, dials the replacement.
-- `Close()` closes all pool connections, idle and in use, and wakes any goroutines
-  blocked waiting for a connection; requests in flight return `ErrClientNotOpen`.
+- `Close()` wakes any goroutines blocked waiting for a connection
+  (`ErrClientNotOpen`), lets the requests in flight finish within
+  `Config.Timeout`, then closes all pool connections, idle and in use; the
+  requests still running fail with `ErrClientNotOpen` and are counted in
+  `ClientInfo.AbandonedRequests` (since v1.31.0).
+- A dial of the pool is waited for at most `DialTimeout` (since v1.31.0): a
+  request that stops waiting gives its slot back at once, and the connection
+  the dial brings later is closed.
 
 ---
 

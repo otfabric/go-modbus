@@ -8,6 +8,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/otfabric/go-modbus/internal/apperr"
 )
 
 // dialerConnGrace is how long after its bound a method of a Config.Dialer
@@ -21,15 +23,32 @@ var errDialerConnClosed = fmt.Errorf("modbus: the Config.Dialer connection is cl
 
 // abandonedIOError is the error of a method of a Config.Dialer connection that
 // did not return within its bound. It is a timeout (os.IsTimeout, errors.Is
-// os.ErrDeadlineExceeded): the request fails with ErrRequestTimedOut.
-type abandonedIOError struct{ name string }
+// os.ErrDeadlineExceeded): the request fails with ErrRequestTimedOut. For a
+// Write (write) it also matches ErrOutcomeUnknown: the write may still be
+// delivered.
+type abandonedIOError struct {
+	name  string
+	write bool
+}
 
 func (e *abandonedIOError) Error() string {
+	if e.write {
+		return fmt.Sprintf("modbus: %s did not return within %v of its bound: the connection is abandoned, and the write may still be delivered", e.name, dialerConnGrace)
+	}
 	return fmt.Sprintf("modbus: %s did not return within %v of its bound: the connection is abandoned", e.name, dialerConnGrace)
 }
 
 func (e *abandonedIOError) Timeout() bool { return true }
-func (e *abandonedIOError) Unwrap() error { return os.ErrDeadlineExceeded }
+func (e *abandonedIOError) Unwrap() []error {
+	if e.write {
+		return []error{os.ErrDeadlineExceeded, ErrOutcomeUnknown}
+	}
+	return []error{os.ErrDeadlineExceeded}
+}
+
+// errWriteClosed is the error of a Write of a Config.Dialer connection that
+// the client closed while the Write ran: it may still be delivered.
+var errWriteClosed = fmt.Errorf("modbus: the Config.Dialer connection was closed while its Write ran: %w: %w", net.ErrClosed, ErrOutcomeUnknown)
 
 // appOpKind is a method of a Config.Dialer connection.
 type appOpKind uint8
@@ -100,6 +119,9 @@ type appConn struct {
 	// application's code.
 	abandoned bool
 	running   int
+	// live: the connection is counted in Client.liveConns, from its dial
+	// until it is abandoned, or closed with none of its goroutines left.
+	live bool
 }
 
 // appLane is a goroutine of an appConn and what its callers share.
@@ -119,8 +141,19 @@ type appLane struct {
 	timer    *time.Timer
 }
 
+// newAppConn wraps conn, which dialApp counted in liveConns (see
+// reserveDialerConn).
 func newAppConn(conn net.Conn, mc *Client) *appConn {
-	return &appConn{conn: conn, mc: mc}
+	return &appConn{conn: conn, mc: mc, live: true}
+}
+
+// leaveLocked takes the connection out of liveConns once it is closed with
+// none of its goroutines left. c.mu is held.
+func (c *appConn) leaveLocked() {
+	if c.live && c.closed && c.running == 0 {
+		c.live = false
+		c.mc.liveConns.Add(-1)
+	}
 }
 
 func (c *appConn) Read(b []byte) (int, error) {
@@ -243,11 +276,14 @@ func (c *appConn) do(l *appLane, op appOp) appResult {
 			}
 			if c.closed {
 				err = errDialerConnClosed
+				if op.kind == opWrite {
+					err = errWriteClosed
+				}
 			}
 		case <-expired:
 			c.mu.Lock()
 			c.abandonLocked(true)
-			err = &abandonedIOError{name: appOpNames[op.kind]}
+			err = &abandonedIOError{name: appOpNames[op.kind], write: op.kind == opWrite}
 		}
 		if err != nil {
 			l.busy = false
@@ -338,7 +374,9 @@ func (c *appConn) run(op appOp) (r appResult) {
 		default:
 			err = c.conn.Close()
 		}
-		return err
+		// The methods of the error are the application's code too: they
+		// run here, not under the request's turn or slot (see apperr).
+		return apperr.Classify(err)
 	})
 	return r
 }
@@ -349,6 +387,7 @@ func (c *appConn) ended() {
 	c.mu.Lock()
 	c.running--
 	last := c.abandoned && c.running == 0
+	c.leaveLocked()
 	c.mu.Unlock()
 	if last {
 		c.mc.abandonedConns.Add(-1)
@@ -366,6 +405,7 @@ func (c *appConn) closeLocked() {
 		}
 		l.notify()
 	}
+	c.leaveLocked()
 }
 
 // abandonLocked abandons the connection: every method fails at once, the
@@ -380,9 +420,14 @@ func (c *appConn) abandonLocked(closeIt bool) {
 		c.startClose()
 	}
 	// A connection none of whose goroutines still runs is not counted: no
-	// ended call would take it back.
+	// ended call would take it back. Counted as abandoned before it leaves
+	// liveConns, so that their sum never drops while a dial checks it.
 	if first && c.running > 0 {
 		c.mc.abandonedConns.Add(1)
+		if c.live {
+			c.live = false
+			c.mc.liveConns.Add(-1)
+		}
 	}
 	c.closeLocked()
 }
@@ -443,9 +488,27 @@ func (mc *Client) errAbandonedConns(n int64) error {
 		n, ErrRequestTimedOut)
 }
 
-// abandonedConnLimit is how many abandoned Config.Dialer connections the
-// client keeps: one more than it holds at once, so that the connection after
-// an abandoned one is dialled.
+// reserveDialerConn counts a Config.Dialer connection about to be dialled in
+// liveConns, unless the connections in use and the abandoned ones would then
+// be more than abandonedConnLimit: abandoning a connection moves it from one
+// count to the other, so the abandoned ones never exceed the limit. It
+// returns the number of abandoned connections when it refuses.
+func (mc *Client) reserveDialerConn() (abandoned int64, ok bool) {
+	limit := mc.abandonedConnLimit()
+	for {
+		live, n := mc.liveConns.Load(), mc.abandonedConns.Load()
+		if live+n+1 > limit {
+			return n, false
+		}
+		if mc.liveConns.CompareAndSwap(live, live+1) {
+			return 0, true
+		}
+	}
+}
+
+// abandonedConnLimit is how many Config.Dialer connections the client keeps,
+// in use or abandoned: one more than it holds at once, so that the
+// connection after an abandoned one is dialled.
 func (mc *Client) abandonedConnLimit() int64 {
 	return int64(max(1, mc.conf.MaxConns)) + 1
 }

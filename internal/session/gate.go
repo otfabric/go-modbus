@@ -34,6 +34,21 @@ type Gate struct {
 	// held is the number of registrations in holders, read without mu to
 	// skip the goroutine id when there are none.
 	held atomic.Int32
+	// orphans counts the dials of boundedDial that no caller waits for any
+	// more and that have not returned yet.
+	orphans atomic.Int32
+}
+
+func (g *Gate) orphanStarted() {
+	if g != nil {
+		g.orphans.Add(1)
+	}
+}
+
+func (g *Gate) orphanEnded() {
+	if g != nil {
+		g.orphans.Add(-1)
+	}
 }
 
 // NewGate returns a Gate for the engines of one client.
@@ -74,11 +89,16 @@ func (g *Gate) endRedial(d *redial, err error, noConn bool) {
 	close(d.done)
 }
 
-// Abandoned reports whether a re-dial is running that no request waits for:
-// the request it was for stopped waiting, and it has not returned yet.
+// Abandoned reports whether a dial is running that nothing waits for: a
+// re-dial of the single connection whose request stopped waiting, or a dial
+// of Open or of a pool connection (see boundedDial), that has not returned
+// yet.
 func (g *Gate) Abandoned() bool {
 	if g == nil {
 		return false
+	}
+	if g.orphans.Load() > 0 {
+		return true
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()

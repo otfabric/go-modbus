@@ -661,8 +661,10 @@ func TestHostileClient_CancelWhileTrickled(t *testing.T) {
 	chaosLeakCheck(t, baseline)
 }
 
-// TestHostileClient_CloseWhileTrickled: Close while a request is being
-// trickled ends that request promptly with ErrClientNotOpen.
+// TestHostileClient_CloseWhileTrickled: Close while requests are being
+// trickled ends the ones waiting for a connection at once, and lets the ones
+// in flight run until the peer ends them (1.25 s, within the drain's bound of
+// Config.Timeout); all of them fail with ErrClientNotOpen.
 func TestHostileClient_CloseWhileTrickled(t *testing.T) {
 	baseline := chaosGoroutines()
 	peer := hostileStartPeer(t, func(conn net.Conn, ex hostileExchange) bool {
@@ -706,7 +708,7 @@ func TestHostileClient_CloseWhileTrickled(t *testing.T) {
 			t.Fatal("a request outlived Close by 2 s")
 		}
 	}
-	if d := time.Since(start); d > time.Second {
+	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("Close took %v to end the requests", d)
 	}
 	peer.stop()

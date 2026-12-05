@@ -104,10 +104,23 @@ func (l *failureLog) add(f *callback.Failure) {
 	l.mu.Unlock()
 }
 
-// logTransportFailures logs the failures transportFailures holds. It is called
-// by a request once Execute has returned, and by Open and Close, with none of
-// the client's locks and no connection held.
+// logTransportFailures has the failures transportFailures holds logged on
+// the client's failure lane, a goroutine of the library's: the Logger is the
+// application's code, and neither a request (whose failures may be another's)
+// nor Close waits for it. It is called by a request once Execute has
+// returned, and by Open and Close. Since v1.31.0: up to v1.30.0 they were
+// logged on the goroutine that called it.
 func (mc *Client) logTransportFailures() {
+	if !mc.transportFailures.pending.Load() {
+		return
+	}
+	// One flush waiting is enough: it logs what is held when it runs.
+	mc.failureLane.Do(mc.flushTransportFailures)
+}
+
+// flushTransportFailures logs the failures transportFailures holds, on the
+// failure lane.
+func (mc *Client) flushTransportFailures() {
 	l := &mc.transportFailures
 	if !l.pending.Load() {
 		return
@@ -148,10 +161,10 @@ func (mc *Client) observationsDropped(n int) {
 		"it made more than %d before it let its connection go", n, deferred.Limit)
 }
 
-// dialBound is how long a request waits for a re-dial of the single
-// connection (session.Config.DialBound): the dial timeout of the network
-// transports. A serial port is opened by the library alone: no bound but the
-// request's context.
+// dialBound is how long Open, the pool's dials and a request wait for a dial
+// (session.Config.DialBound): the dial timeout of the network transports. A
+// serial port is opened by the library alone: no bound but the request's
+// context.
 func (mc *Client) dialBound() time.Duration {
 	switch mc.transportType {
 	case modbusRTU, modbusASCII:
@@ -235,9 +248,18 @@ func (mc *Client) retryPolicy() RetryPolicy {
 // dialApp calls Config.Dialer through call and returns its connection wrapped
 // in an appConn. A dialer that does not return normally fails the dial.
 func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net.Conn, error) {
-	if n := mc.abandonedConns.Load(); n >= mc.abandonedConnLimit() {
+	n, ok := mc.reserveDialerConn()
+	if !ok {
 		return nil, mc.errAbandonedConns(n)
 	}
+	// The reservation is the connection's from here on; a dial without one
+	// (or one that ends its goroutine) gives it back.
+	kept := false
+	defer func() {
+		if !kept {
+			mc.liveConns.Add(-1)
+		}
+	}()
 	var conn net.Conn
 	err := mc.callIn(ctx, "Config.Dialer", func() error {
 		c, err := dial(ctx, network, mc.endpoint)
@@ -245,7 +267,7 @@ func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net
 		return err
 	})
 	if conn != nil {
-		conn = newAppConn(conn, mc)
+		conn, kept = newAppConn(conn, mc), true
 	}
 	return conn, err
 }

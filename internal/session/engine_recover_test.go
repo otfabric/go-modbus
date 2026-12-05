@@ -467,7 +467,9 @@ func TestPool_WaitersWokenOnDiscardAndDialFailure(t *testing.T) {
 }
 
 // CloseAll closes connections in use, and a connection whose dial completes
-// after CloseAll.
+// after CloseAll. The acquire dialling during CloseAll returns at once (since
+// v1.31.0 it does not wait for its dial); the late connection is closed on
+// the dial's goroutine when the dial returns.
 func TestPool_CloseAllClosesBusyAndLateConnections(t *testing.T) {
 	var dials atomic.Int32
 	dialling := make(chan struct{})
@@ -503,12 +505,14 @@ func TestPool_CloseAllClosesBusyAndLateConnections(t *testing.T) {
 	busy.mu.Lock()
 	busyClosed := busy.closed
 	busy.mu.Unlock()
-	late.mu.Lock()
-	lateClosed := late.closed
-	late.mu.Unlock()
-	if !busyClosed || !lateClosed {
-		t.Fatalf("busy closed=%v, late closed=%v; want both closed", busyClosed, lateClosed)
+	if !busyClosed {
+		t.Fatal("the busy connection was not closed by CloseAll")
 	}
+	waitFor(t, func() bool {
+		late.mu.Lock()
+		defer late.mu.Unlock()
+		return late.closed
+	})
 	// Releasing a connection twice, or one the pool never handed out, must not
 	// corrupt the slot count.
 	p.release(busy)

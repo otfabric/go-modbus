@@ -193,14 +193,57 @@ func TestClientL5_OpenContextEndsAfterTheDial(t *testing.T) {
 	}
 }
 
+// endsCtx is a context that ends, by its Err, when ended is set; its Done
+// never closes, so nothing wakes on it: the context ends exactly as the dial
+// returns, after the client stopped watching it for the dial.
+type endsCtx struct {
+	context.Context
+	ended atomic.Bool
+}
+
+func (c *endsCtx) Err() error {
+	if c.ended.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// L5. A context found ended once the dial has returned its connection: the
+// connection is closed, OpenContext returns the context's error and the
+// client stays closed.
+func TestClientL5_OpenContextEndsAsTheDialReturns(t *testing.T) {
+	ctx := &endsCtx{Context: context.Background()}
+	var peer net.Conn
+	c, err := New(Config{URL: "tcp://192.0.2.1:502", Dialer: func(context.Context, string, string) (net.Conn, error) {
+		cli, p := net.Pipe()
+		peer = p
+		ctx.ended.Store(true)
+		return cli, nil
+	}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := c.OpenContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("OpenContext: %v, want context.Canceled", err)
+	}
+	if c.Info().IsOpen {
+		t.Error("the client is open")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(e2eWait))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("peer read: %v, want io.EOF: the connection was not closed", err)
+	}
+}
+
 // L5. A dial that fails with an error of its own while the context ends gives
-// an error that matches both.
+// an error that matches both. The context's end is seen only through Err, so
+// OpenContext has the dial's error before it finds ctx done.
 func TestClientL5_OpenContextDialErrorWhileCancelled(t *testing.T) {
 	errDial := errors.New("dial failed")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := &endsCtx{Context: context.Background()}
 	c, err := New(Config{URL: "tcp://192.0.2.1:502", Dialer: func(context.Context, string, string) (net.Conn, error) {
-		cancel()
+		ctx.ended.Store(true)
 		return nil, errDial
 	}})
 	if err != nil {
@@ -209,6 +252,31 @@ func TestClientL5_OpenContextDialErrorWhileCancelled(t *testing.T) {
 	err = c.OpenContext(ctx)
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, errDial) {
 		t.Errorf("OpenContext: %v, want an error that matches context.Canceled and the dial's error", err)
+	}
+}
+
+// L5. A context that ends while the dial still runs ends OpenContext at once
+// with the context's error, whatever the dial does after: OpenContext does not
+// wait for it, and leaves the client closed.
+func TestClientL5_OpenContextCancelledWhileTheDialRuns(t *testing.T) {
+	errDial := errors.New("dial failed")
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	c, err := New(Config{URL: "tcp://192.0.2.1:502", Dialer: func(context.Context, string, string) (net.Conn, error) {
+		cancel()
+		<-release
+		return nil, errDial
+	}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer close(release)
+	err = mustReturn(t, "OpenContext", func() error { return c.OpenContext(ctx) })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenContext: %v, want context.Canceled", err)
+	}
+	if c.Info().IsOpen {
+		t.Error("the client is open")
 	}
 }
 

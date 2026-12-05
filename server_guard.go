@@ -4,7 +4,6 @@ package modbus
 
 import (
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"runtime/debug"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/callback"
+	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
 // The server calls application code in these places, each through call, on
@@ -76,8 +76,9 @@ func (ms *Server) call(name string, line func() string, fn func() error) error {
 //
 // On the client, it is the error of a method of a Config.Dialer connection
 // that called runtime.Goexit on the goroutine the client runs it on, and of
-// the request that used it (since v1.30.0).
-var ErrCallbackExited = errors.New("modbus: a callback of the application called runtime.Goexit")
+// the request that used it (since v1.30.0), and of a Config.Dialer that
+// called it during the re-dial of the single connection (since v1.31.0).
+var ErrCallbackExited = protocol.ErrCallbackExited
 
 // reportRejected reports sock, the connection id closed for reason, to
 // ConnectionMetrics.OnConnectionRejected and then, unless a Shutdown was

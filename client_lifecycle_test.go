@@ -50,11 +50,14 @@ func (c *writeSignalConn) Write(p []byte) (int, error) {
 }
 
 // L4. Close while a request is being written: the peer does not read, so the
-// write cannot complete. The request returns with ErrClientNotOpen, and the
-// peer finds the connection closed without a byte of the request.
+// write cannot complete. Close lets the request in flight run to its
+// Config.Timeout (the bound of its drain), then closes the connection: the
+// request returns with ErrClientNotOpen, and the peer finds the connection
+// closed without a byte of the request.
 func TestClientL4_CloseDuringWrite(t *testing.T) {
+	const timeout = 300 * time.Millisecond
 	writing := make(chan struct{})
-	c, peer := pipeClient(t, time.Minute, func(conn net.Conn) net.Conn {
+	c, peer := pipeClient(t, timeout, func(conn net.Conn) net.Conn {
 		return &writeSignalConn{Conn: conn, writing: writing}
 	})
 	if err := c.Open(); err != nil {
@@ -66,8 +69,12 @@ func TestClientL4_CloseDuringWrite(t *testing.T) {
 		done <- err
 	}()
 	<-writing
+	start := time.Now()
 	if err := mustReturn(t, "Close during a write", c.Close); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+	if d := time.Since(start); d > 2*timeout+e2eWait/10 {
+		t.Errorf("Close returned after %v, want at most twice Config.Timeout (%v)", d, timeout)
 	}
 	select {
 	case err := <-done:

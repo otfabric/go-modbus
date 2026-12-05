@@ -471,8 +471,12 @@ A `*Client` is safe for concurrent use by multiple goroutines.
 
 - `Open()` is idempotent — calling it on an already-open client is a no-op.
 - `Close()` is safe to call multiple times — subsequent calls are no-ops.
-- If `Close()` is called while requests are in flight, those requests return promptly
-  with `ErrClientNotOpen`. There is no graceful drain.
+- If `Close()` is called while requests are in flight, it lets them finish within
+  `Config.Timeout` (a bounded graceful drain), then closes the connections under the
+  ones still running, which return `ErrClientNotOpen` and are counted in
+  `ClientInfo.AbandonedRequests`. Requests still waiting for a connection return
+  `ErrClientNotOpen` at once. `Close()` returns within twice `Config.Timeout`.
+  Since v1.31.0; up to v1.30.0 there was no drain.
 - `Close()` does not end an `Open()` that is still dialling: it returns nil, and that
   `Open()` then leaves the client open. Call `Close()` after `Open()` has returned.
 - `OpenContext(ctx)` is `Open()` with a context that ends its dials: when `ctx` ends
@@ -503,7 +507,10 @@ handler did not return. See [API.md § 3.2](API.md#32-lifecycle).
 **Graceful shutdown:** `Shutdown(ctx)` stops accepting connections, cancels all
 per-connection contexts, closes sockets, and waits for handlers to exit — or returns
 `ctx.Err()` if the context expires first. `Stop()` is equivalent to
-`Shutdown(context.Background())` (waits indefinitely). Only the first `Shutdown` or
+`Shutdown(context.Background())`. Either waits at most `ServerConfig.StopTimeout`
+(default 10 s; since v1.31.0), then returns an error matching
+`context.DeadlineExceeded` and counts the handlers still running in
+`AbandonedCallbacks`. Only the first `Shutdown` or
 `Stop` waits: a second call, made while the first is waiting or after its context
 ended, returns nil at once, even if handlers are still running.
 

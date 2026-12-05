@@ -26,7 +26,7 @@ import (
 // at once.
 
 // newGoroutines returns the stacks of the goroutines that are not in before,
-// keyed by id, except those listed in allowed.
+// keyed by id, except those listed in allowed and the runtime's own.
 func newGoroutines(before map[string]string, allowed ...uint64) map[string]string {
 	out := make(map[string]string)
 	skip := make(map[string]bool)
@@ -34,11 +34,27 @@ func newGoroutines(before map[string]string, allowed ...uint64) map[string]strin
 		skip[fmt.Sprint(id)] = true
 	}
 	for id, stack := range chaosGoroutines() {
-		if _, ok := before[id]; !ok && !skip[id] {
+		if _, ok := before[id]; !ok && !skip[id] && !runtimeGoroutine(stack) {
 			out[id] = stack
 		}
 	}
 	return out
+}
+
+// runtimeGoroutine reports whether stack is that of a goroutine the runtime
+// started for itself, such as the one that runs cleanups (runtime.AddCleanup,
+// which crypto/tls uses): the runtime starts it when the first cleanup is
+// due, whatever the test does. Its entry function, the last frame, is in
+// package runtime.
+func runtimeGoroutine(stack string) bool {
+	entry := ""
+	for line := range strings.SplitSeq(stack, "\n") {
+		if line == "" || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(line, "goroutine ") || strings.HasPrefix(line, "created by ") {
+			continue
+		}
+		entry = line
+	}
+	return strings.HasPrefix(entry, "runtime.")
 }
 
 // startPipeServer is startAdmissionServer with the handler h.
@@ -157,4 +173,29 @@ func TestServerC11_ShutdownLeavesOnlyTheAbandonedObserver(t *testing.T) {
 			t.Errorf("%d goroutines once the observer returned:\n%s", len(left), leakReport(left))
 		}
 	})
+}
+
+// The goroutine the runtime starts to run cleanups is the runtime's; one of
+// the library, or one the runtime started for it, is not.
+func TestRuntimeGoroutine(t *testing.T) {
+	for _, tc := range []struct {
+		stack string
+		want  bool
+	}{
+		{"goroutine 35 [runnable]:\n" +
+			"sync/atomic.(*Pointer[...]).Load(0x1014c05c0?)\n\t/go/src/sync/atomic/type.go:58 +0x50\n" +
+			"crypto/tls.(*weakCertCache).newCert.func1({0x0?, 0xc00008f000?})\n\t/go/src/crypto/tls/cache.go:33 +0x78\n" +
+			"runtime.runCleanups()\n\t/go/src/runtime/mcleanup.go:745 +0x154", true},
+		{"goroutine 7 [chan receive]:\n" +
+			"github.com/otfabric/go-modbus.(*Server).serve(0xc000100000)\n\t/src/server.go:10 +0x10\n" +
+			"created by github.com/otfabric/go-modbus.(*Server).Start in goroutine 1\n\t/src/server.go:5 +0x20", false},
+		{"goroutine 9 [select]:\n" +
+			"runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)\n\t/go/src/runtime/proc.go:1 +0x1\n" +
+			"github.com/otfabric/go-modbus.(*Client).run(0xc000100000)\n\t/src/client.go:10 +0x10\n" +
+			"created by runtime.goexit in goroutine 1\n\t/go/src/runtime/asm.s:1 +0x1", false},
+	} {
+		if got := runtimeGoroutine(tc.stack); got != tc.want {
+			t.Errorf("runtimeGoroutine(%.40q) = %v, want %v", tc.stack, got, tc.want)
+		}
+	}
 }

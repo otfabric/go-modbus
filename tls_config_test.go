@@ -4,10 +4,16 @@ package modbus
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // ServerConfig.ConfigureTLS and Config.ConfigureTLS: a hook may add to the TLS
@@ -110,6 +116,14 @@ func TestClientConfigureTLS_Refused(t *testing.T) {
 		{"no certificate", func(c *tls.Config) error { c.Certificates = nil; return nil }, ErrConfigurationError},
 		{"TLS 1.1", func(c *tls.Config) error { c.MinVersion = tls.VersionTLS11; return nil }, ErrConfigurationError},
 		{"hook error", func(*tls.Config) error { return hookErr }, hookErr},
+		// What crypto/tls calls while a request reads or writes (C1).
+		{"renegotiation", func(c *tls.Config) error { c.Renegotiation = tls.RenegotiateOnceAsClient; return nil }, ErrConfigurationError},
+		{"rand", func(c *tls.Config) error { c.Rand = rand.Reader; return nil }, ErrConfigurationError},
+		{"time with a session cache", func(c *tls.Config) error {
+			c.Time = time.Now
+			c.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+			return nil
+		}, ErrConfigurationError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := e2eClientConfig(t, "tcp+tls", "127.0.0.1:5020")
@@ -126,6 +140,121 @@ func TestClientConfigureTLS_Refused(t *testing.T) {
 			t.Fatalf("New: %v, want ErrConfigurationError", err)
 		}
 	})
+}
+
+// Time is refused only where crypto/tls would call it inside Read: with a
+// ClientSessionCache whose tickets are not disabled.
+func TestClientConfigureTLS_TimeWithoutSessionTickets(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(*tls.Config)
+	}{
+		{"no session cache", func(c *tls.Config) { c.Time = time.Now }},
+		{"session tickets disabled", func(c *tls.Config) {
+			c.Time = time.Now
+			c.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+			c.SessionTicketsDisabled = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := e2eClientConfig(t, "tcp+tls", "127.0.0.1:5020")
+			conf.ConfigureTLS = TLSConfigurerFunc(func(c *tls.Config) error { tc.fn(c); return nil })
+			if _, err := New(conf); err != nil {
+				t.Fatalf("New: %v", err)
+			}
+		})
+	}
+}
+
+// The ClientSessionCache of the hook gets its sessions on a goroutine of the
+// client's (C1): Put never runs on the goroutine that reads, a Put that
+// blocks holds at most 16 more waiting, the ones beyond are dropped and
+// counted in ClientInfo.EventsDropped, and a Put that panics is logged and
+// the next one still runs. Get is passed through.
+func TestClientSessionCache_PutOnALane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logged := make(chan string, 4)
+		inner := &recordingSessionCache{block: make(chan struct{}), panicAt: 1}
+		conf := e2eClientConfig(t, "tcp+tls", "127.0.0.1:5020")
+		conf.Logger = &chanLogger{errorf: logged}
+		conf.ConfigureTLS = TLSConfigurerFunc(func(c *tls.Config) error {
+			c.ClientSessionCache = inner
+			return nil
+		})
+		c, err := New(conf)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		cache := c.tlsConfig().ClientSessionCache
+		if _, ok := cache.(*laneSessionCache); !ok {
+			t.Fatalf("ClientSessionCache is %T, want the client's lane", cache)
+		}
+		if _, ok := cache.Get("key"); ok || inner.gets.Load() != 1 {
+			t.Errorf("Get was not passed through (%d calls)", inner.gets.Load())
+		}
+
+		const extra = 3
+		cache.Put("first", nil)
+		synctest.Wait()
+		for i := range sessionCacheLimit + extra {
+			cache.Put(strconv.Itoa(i), nil) // returns at once although Put blocks
+		}
+		if n := inner.puts.Load(); n != 1 {
+			t.Fatalf("%d Puts running while the first blocks, want 1", n)
+		}
+		close(inner.block)
+		synctest.Wait()
+		if n := inner.puts.Load(); n != 1+sessionCacheLimit {
+			t.Errorf("%d Puts ran, want %d", n, 1+sessionCacheLimit)
+		}
+		if n := c.Info().EventsDropped; n != extra {
+			t.Errorf("EventsDropped = %d, want %d", n, extra)
+		}
+		select {
+		case msg := <-logged:
+			if !strings.Contains(msg, "ClientSessionCache.Put") {
+				t.Errorf("logged %q, want the Put that panicked", msg)
+			}
+		default:
+			t.Error("the Put that panicked was not logged")
+		}
+	})
+}
+
+// recordingSessionCache counts its calls; the first Put blocks until block
+// is closed, and the Put numbered panicAt (from 0) panics.
+type recordingSessionCache struct {
+	gets, puts atomic.Int32
+	block      chan struct{}
+	panicAt    int32
+}
+
+func (r *recordingSessionCache) Get(string) (*tls.ClientSessionState, bool) {
+	r.gets.Add(1)
+	return nil, false
+}
+
+func (r *recordingSessionCache) Put(string, *tls.ClientSessionState) {
+	n := r.puts.Add(1) - 1
+	if n == 0 {
+		<-r.block
+	}
+	if n == r.panicAt {
+		panic("session cache")
+	}
+}
+
+// chanLogger sends what is logged at error level to errorf.
+type chanLogger struct{ errorf chan<- string }
+
+func (*chanLogger) Debugf(string, ...any) {}
+func (*chanLogger) Infof(string, ...any)  {}
+func (*chanLogger) Warnf(string, ...any)  {}
+func (l *chanLogger) Errorf(format string, args ...any) {
+	select {
+	case l.errorf <- fmt.Sprintf(format, args...):
+	default:
+	}
 }
 
 // The client uses the configuration the hook returns: a ServerName the

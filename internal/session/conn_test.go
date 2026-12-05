@@ -14,6 +14,7 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/connid"
+	"github.com/otfabric/go-modbus/internal/lane"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -29,10 +30,20 @@ func (r *connRecorder) observe(ev ConnEvent) {
 	r.events = append(r.events, ev)
 }
 
+// snapshot returns the events delivered so far, once the lanes that deliver
+// them are idle: the events are delivered on a goroutine of the reporter's.
 func (r *connRecorder) snapshot() []ConnEvent {
+	waitLanes()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]ConnEvent(nil), r.events...)
+}
+
+// waitLanes waits, for up to 10s, until no lane delivers anything.
+func waitLanes() {
+	for deadline := time.Now().Add(10 * time.Second); !lane.Idle() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // checkLifecycles checks the invariants of a finished event stream: every
@@ -481,6 +492,9 @@ func TestConnEvents_ConcurrentFailuresAndCloseRace(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		_ = e.Close()
 		wg.Wait()
+		// A dial whose request stopped waiting when Close began goes on;
+		// what it brings is closed, and reported, when it returns.
+		waitFor(t, func() bool { return !e.gate.Abandoned() && !e.observe().busy() })
 		evs := rec.snapshot()
 		if ok := checkLifecycles(t, evs, true); ok == 0 {
 			t.Fatalf("pooled=%v: no dials", pooled)
@@ -553,6 +567,9 @@ func TestConnEvents_DialAfterClose(t *testing.T) {
 	if err := <-errc; !errors.Is(err, protocol.ErrClientNotOpen) {
 		t.Fatalf("Open = %v, want ErrClientNotOpen", err)
 	}
+	// Open does not wait for its dial once Close has begun (since v1.31.0):
+	// the dial's goroutine closes and reports the late connection.
+	waitFor(t, func() bool { return len(rec.snapshot()) == 2 })
 	evs := rec.snapshot()
 	checkLifecycles(t, evs, true)
 	if len(evs) != 2 || evs[1].Kind != ConnClosed {

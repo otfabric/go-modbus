@@ -139,16 +139,25 @@ var (
 	// cannot recognise waits within its own context, and for a re-dial at
 	// most Config.DialTimeout. Since v1.29.0.
 	ErrReentrantRequest = protocol.ErrReentrantRequest
+	// ErrOutcomeUnknown is matched (errors.Is) by the error of a request
+	// whose write the client abandoned while it was still in flight: a
+	// Config.Dialer connection whose Write had not returned within the
+	// request's deadline plus 100 ms, or that Close closed while its Write
+	// ran. The request also matches ErrRequestTimedOut (or, after Close,
+	// ErrClientNotOpen). The client no longer waits for that Write, but it
+	// may still be delivered, after the requests that follow: whether the
+	// device received it, and when, is unknown. Since v1.31.0.
+	ErrOutcomeUnknown = protocol.ErrOutcomeUnknown
 )
 ```
 
 ```go
-var ErrCallbackExited = errors.New("modbus: a callback of the application called runtime.Goexit")
+var ErrCallbackExited = protocol.ErrCallbackExited
 ```
 
 ErrCallbackExited is the error of what ends when a callback of the server (a handler method, an authorizer, ServerConfig.AllowClient, a method of ServerConfig.Metrics, the Logger, ServerConfig.PDUTap) calls runtime.Goexit: it ends the goroutine the server called it on, which nothing can prevent. The server then releases what that goroutine held and reports the outcome with this error: ConnectionCloseMetrics and ServerConnectionMetrics report the connection closed with CloseCallbackExited, AuthorizationDecisionMetrics a decision that Failed, ServerMetrics.OnError the request in progress. Since v1.24.0.
 
-On the client, it is the error of a method of a Config.Dialer connection that called runtime.Goexit on the goroutine the client runs it on, and of the request that used it (since v1.30.0).
+On the client, it is the error of a method of a Config.Dialer connection that called runtime.Goexit on the goroutine the client runs it on, and of the request that used it (since v1.30.0), and of a Config.Dialer that called it during the re-dial of the single connection (since v1.31.0).
 
 ```go
 var ErrConnectionClosed = errors.New("modbus: connection closed by the application")
@@ -425,8 +434,14 @@ type Client struct {
 	// abandonedCloses counts the Close calls that returned while the
 	// connections they closed were still closing (see Close).
 
+	// abandonedRequests counts the attempts in flight that a Close's drain
+	// did not see finish within Config.Timeout (see Close).
+
 	// abandonedConns counts the Config.Dialer connections abandoned with a
 	// Read, Write or Close still running (see appConn).
+
+	// liveConns counts the Config.Dialer connections dialled and not yet
+	// abandoned or closed (see reserveDialerConn).
 
 	// gate is shared by the session engines of every Open (see
 	// session.Gate): the one re-dial of the single connection, and the
@@ -437,6 +452,8 @@ type Client struct {
 
 	// transportFailures holds the failures of the methods of Config.Dialer
 	// connections until they can be logged (see callTransport).
+
+	// failureLane logs transportFailures (see logTransportFailures).
 
 }
 ```
@@ -467,11 +484,11 @@ func (mc *Client) Close() error
 
 Close closes the underlying transport (or connection pool). It is safe to call Close multiple times; subsequent calls are no-ops.
 
-There is no graceful drain: every connection is closed immediately, including the ones requests are running on. Requests in flight, callers waiting for a connection and requests waiting between two retry attempts return promptly with ErrClientNotOpen. After Close returns, the client can be re-opened by calling Open again.
+Modbus has no release service, so Close is an abort with a bounded, graceful drain (since v1.31.0). The client stops taking requests as soon as Close is called: new requests, callers waiting for a connection (or for a dial) and requests waiting between two retry attempts return promptly with ErrClientNotOpen. The requests already exchanging with the device are given until Config.Timeout to finish, and keep their outcome. Those still running then are abandoned: the connections are closed under them, they fail with ErrClientNotOpen, and they are counted in ClientInfo.AbandonedRequests. Up to v1.30.0 Close closed the connections at once, under every request in flight. After Close returns, the client can be re-opened by calling Open again.
 
 Close acts on what Open has established. Called while an Open (or an OpenContext) is still dialling it closes nothing and returns nil; that Open then succeeds and the client is open (see Open).
 
-The client is closed as soon as Close is called; the connections are then closed on a goroutine of the library, since closing a connection of Config.Dialer runs the application's code. Close waits for that at most Config.Timeout: when the connections are still closing then, it returns an error matching os.ErrDeadlineExceeded, the close goes on, and the closes it ends are reported to ClientConnectionMetrics when it does. A Close called while another one is closing the connections returns once that one's connections are closed, or at the same deadline, with nil; so does a Close that the Close of a Dialer connection makes. Since v1.26.0: up to v1.25.0 Close waited for the connections without a bound, and a Close made from the Close of a Dialer connection never returned.
+The connections are closed on a goroutine of the library, since closing a connection of Config.Dialer runs the application's code. Close waits for that at most Config.Timeout more: when the connections are still closing then, it returns an error matching os.ErrDeadlineExceeded and the close goes on. Close therefore returns within twice Config.Timeout. The closes are reported to ClientConnectionMetrics, and the failures of the connection's methods logged, on goroutines of the library: Close never waits for them (since v1.31.0). A Close called while another one is closing returns once that one has, or at the same deadline, with nil; so does a Close that the Close of a Dialer connection makes.
 
 #### func (Client) DiagnosticBusCharacterOverrunCount
 
@@ -643,7 +660,7 @@ Open takes no context, and Close does not end an Open that is in progress: a Clo
 func (mc *Client) OpenContext(ctx context.Context) error
 ```
 
-OpenContext is Open bounded by ctx: it returns the same results as Open (nil, or the error of the dial that failed), and ctx ends the dials it makes. On a client that is not open, a ctx that is already done returns ctx.Err() before anything is dialled. When ctx ends while OpenContext dials, the dial fails and OpenContext returns an error that matches ctx.Err() (errors.Is), closes what it had dialled and leaves the client closed; the same holds when ctx is done once the dials have succeeded. The dials are bounded by DialTimeout (or its default) as well. A Config.Dialer ends a dial when its ctx ends only if it honours ctx, as Dialer asks. The serial transports (rtu, ascii) open their device without a context: ctx is checked before and after.
+OpenContext is Open bounded by ctx: it returns the same results as Open (nil, or the error of the dial that failed), and ctx ends the dials it makes. On a client that is not open, a ctx that is already done returns ctx.Err() before anything is dialled. When ctx ends while OpenContext dials, the dial fails and OpenContext returns an error that matches ctx.Err() (errors.Is), closes what it had dialled and leaves the client closed; the same holds when ctx is done once the dials have succeeded. The dials are bounded by DialTimeout (or its default) as well. OpenContext does not wait for a Config.Dialer that ignores its ctx: it returns when ctx ends or DialTimeout passes, and closes the connection such a dial returns later. When the dial has already failed by the time ctx is found done, the error matches the dial's error as well. The serial transports (rtu, ascii) open their device without a context: ctx is checked before and after.
 
 Close does not end an OpenContext in progress, as it does not end an Open: it finds nothing to close and returns nil, and OpenContext then completes as if Close had not been called. To end an OpenContext, cancel its context.
 
@@ -1071,6 +1088,10 @@ type ClientInfo struct {
 	// connection: the events of a request are delivered once it has let its
 	// connection go (see Config.Metrics), and kept until then up to that
 	// bound. Each such loss is also logged at warning level. Since v1.29.0.
+	// Since v1.31.0 it also counts the connection events that
+	// ClientConnectionMetrics was too busy to take (256 wait at most; each
+	// such loss is logged too), and the TLS session tickets the
+	// ClientSessionCache of Config.ConfigureTLS was too busy to take.
 	EventsDropped uint64
 	// AbandonedDial is true while a re-dial of the single connection runs
 	// that no request waits for any more: the request that started it stopped
@@ -1087,6 +1108,12 @@ type ClientInfo struct {
 	// request that needs a new connection fails at once with
 	// ErrRequestTimedOut instead of dialling. Since v1.30.0.
 	AbandonedConns int
+	// AbandonedRequests is the number of requests a Close abandoned: they
+	// were exchanging with the device (or dialling for it) when Close began,
+	// and had not finished when its drain ended, Config.Timeout later; Close
+	// then closed the connections under them, and they failed with
+	// ErrClientNotOpen. Since v1.31.0.
+	AbandonedRequests uint64
 }
 ```
 
@@ -1390,6 +1417,18 @@ type Config struct {
 	// it returns is wrapped in the configuration error. The client keeps the
 	// configuration: it must not be changed after New returns. Setting it on
 	// another scheme is a configuration error. Since v1.24.0.
+	//
+	// What crypto/tls calls while a request reads or writes its connection
+	// does not run the application's code under that request (since
+	// v1.31.0): New also returns a configuration error when the result sets
+	// Renegotiation to anything but tls.RenegotiateNever (a renegotiation
+	// runs the handshake's callbacks inside Read), sets Rand (read for every
+	// record written with a CBC cipher suite), or sets Time together with a
+	// ClientSessionCache (called for a session ticket that arrives inside
+	// Read). A ClientSessionCache is kept, but its Put runs on a goroutine of
+	// the library's, in order: a ticket that arrives while 16 wait for Put is
+	// dropped and counted in ClientInfo.EventsDropped. Its Get runs during
+	// the handshake, as before.
 	ConfigureTLS TLSConfigurer
 	// Logger provides a custom sink for log messages.
 	// If nil (default), logging is disabled (no-op logger).
@@ -2944,7 +2983,7 @@ NewServer returns a new modbus server for conf and reqHandler, or a \*Configurat
 func (ms *Server) AbandonedCallbacks() int
 ```
 
-AbandonedCallbacks returns how many of the application's callbacks are still running that a Shutdown stopped waiting for because its context ended: those of a connection (its RequestHandler, ServerMetrics, Authorizer, AllowClient, a Logger entry, …) count one per connection, and the delivery of the accept loop's events (ConnectionMetrics, AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is taken off when it returns, also after the server was started again. No goroutine of the library runs beside them: each runs on its connection's goroutine, or on the goroutine that delivered the event. Since v1.29.0.
+AbandonedCallbacks returns how many of the application's callbacks are still running that a Shutdown or Stop stopped waiting for because its context ended or ServerConfig.StopTimeout passed (since v1.31.0): those of a connection (its RequestHandler, ServerMetrics, Authorizer, AllowClient, a Logger entry, …) count one per connection, and the delivery of the accept loop's events (ConnectionMetrics, AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is taken off when it returns, also after the server was started again. No goroutine of the library runs beside them: each runs on its connection's goroutine, or on the goroutine that delivered the event. Since v1.29.0.
 
 #### func (Server) Addr
 
@@ -2988,9 +3027,9 @@ MetricsExtensions returns the optional extensions of ServerMetrics the server fo
 func (ms *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown gracefully shuts down the server. It stops accepting new connections, cancels all per-connection contexts, closes client sockets, and waits for the accept loop and the in-flight handler goroutines to exit. A request a client sent ahead and the server had read but not yet dispatched is not dispatched after the stop, and a decision that returns after it refuses (see ErrDecisionEnded). If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Use Stop() as a convenience wrapper that waits indefinitely.
+Shutdown gracefully shuts down the server. It stops accepting new connections, cancels all per-connection contexts, closes client sockets, and waits for the accept loop and the in-flight handler goroutines to exit. A request a client sent ahead and the server had read but not yet dispatched is not dispatched after the stop, and a decision that returns after it refuses (see ErrDecisionEnded). If ctx expires before all handlers finish, Shutdown returns ctx.Err(). Whatever ctx, Shutdown waits at most ServerConfig.StopTimeout: it then returns an error matching context.DeadlineExceeded, as if ctx had ended (since v1.31.0; up to v1.30.0 a Shutdown whose context did not end, and Stop, waited without a bound for a callback that ignored the stop).
 
-A Shutdown that returned because ctx ended leaves only the application's callbacks that ignored the stop, each on its own goroutine (a connection's, or the one that delivers the accept loop's events): no goroutine of the library waits for them, and the connection's reader ends even when the request queue is full. They are counted in AbandonedCallbacks until they return. Since v1.29.0; up to v1.28.0 a goroutine waited for them on Shutdown's behalf, and a reader with a full queue waited for its callback.
+A Shutdown that returned because ctx ended, or StopTimeout passed, leaves only the application's callbacks that ignored the stop, each on its own goroutine (a connection's, or the one that delivers the accept loop's events): no goroutine of the library waits for them, and the connection's reader ends even when the request queue is full. They are counted in AbandonedCallbacks until they return. Since v1.29.0; up to v1.28.0 a goroutine waited for them on Shutdown's behalf, and a reader with a full queue waited for its callback.
 
 The client sockets are closed without the server's lock and concurrently: the close of a tcp+tls connection first sends close\_notify, which a peer that does not read holds for up to the 5 s write deadline crypto/tls sets, and n such peers cost one such wait, not n. When ctx ends first, Shutdown closes the sockets under the TLS connections whose close\_notify has not been sent, and returns ctx.Err(); the peer then sees the connection end without close\_notify.
 
@@ -3012,7 +3051,7 @@ Start begins accepting client connections. It is safe to call multiple times; su
 func (ms *Server) Stop() error
 ```
 
-Stop stops the server and blocks until all handler goroutines have exited. It is equivalent to Shutdown(context.Background()), and like Shutdown it waits only when it is the first such call of a Start..Stop cycle: a Stop after a Shutdown whose context ended, or while another Stop is waiting, returns nil at once.
+Stop stops the server and blocks until all handler goroutines have exited, at most ServerConfig.StopTimeout: it then abandons the callbacks still running, counts them in AbandonedCallbacks, and returns an error matching context.DeadlineExceeded. It is equivalent to Shutdown(context.Background()), and like Shutdown it waits only when it is the first such call of a Start..Stop cycle: a Stop after a Shutdown whose context ended, or while another Stop is waiting, returns nil at once.
 
 Called from a RequestHandler method, a method of ServerConfig.Metrics (ServerMetrics or one of its optional extensions), ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer, ServerConfig.ConnectionAuthorizer or the Logger, Stop returns once every other goroutine of the server has ended; it does not wait for the connection, or the goroutine that reports the events of the accept loop, it was called on (see RequestHandler).
 
@@ -3161,8 +3200,16 @@ type ServerConfig struct {
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
 	// from accept. Defaults to 10 s.
 	TLSHandshakeTimeout time.Duration
-	Logger              Logger
-	Metrics             ServerMetrics
+	// StopTimeout bounds Stop and Shutdown: the graceful drain of a stop
+	// waits for the handlers and the other callbacks still running, and for
+	// the closes of the client connections, at most this long, then
+	// abandons what is left and counts it (AbandonedCallbacks). Shutdown
+	// waits until its context ends or StopTimeout passes, whichever comes
+	// first. Defaults to 10 s; a negative value is a configuration error.
+	// Since v1.31.0.
+	StopTimeout time.Duration
+	Logger      Logger
+	Metrics     ServerMetrics
 	// PDUTap, when set, receives the raw request and response PDUs of every
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.

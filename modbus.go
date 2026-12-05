@@ -132,6 +132,15 @@ var (
 	// cannot recognise waits within its own context, and for a re-dial at
 	// most Config.DialTimeout. Since v1.29.0.
 	ErrReentrantRequest = protocol.ErrReentrantRequest
+	// ErrOutcomeUnknown is matched (errors.Is) by the error of a request
+	// whose write the client abandoned while it was still in flight: a
+	// Config.Dialer connection whose Write had not returned within the
+	// request's deadline plus 100 ms, or that Close closed while its Write
+	// ran. The request also matches ErrRequestTimedOut (or, after Close,
+	// ErrClientNotOpen). The client no longer waits for that Write, but it
+	// may still be delivered, after the requests that follow: whether the
+	// device received it, and when, is unknown. Since v1.31.0.
+	ErrOutcomeUnknown = protocol.ErrOutcomeUnknown
 )
 
 //
