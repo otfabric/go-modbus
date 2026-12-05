@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -358,6 +359,9 @@ func TestAppConn_OtherMethodsThatDoNotReturn(t *testing.T) {
 				if !os.IsTimeout(err) || time.Since(start) != isoTimeout+dialerConnGrace {
 					t.Fatalf("%s: %v after %v, want a timeout after %v", method, err, time.Since(start), isoTimeout+dialerConnGrace)
 				}
+				if want := "did not return within 100ms of its bound"; !strings.Contains(err.Error(), want) {
+					t.Errorf("%q, want it to contain %q", err, want)
+				}
 				if n := c.Info().AbandonedConns; n != 1 {
 					t.Fatalf("AbandonedConns = %d, want 1", n)
 				}
@@ -440,4 +444,40 @@ func TestAppConn_MethodsThatExit(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A SetDeadline called while another of the connection's other methods runs
+// does not wait for it: it runs on a goroutine of its own, and is bound by
+// Config.Timeout plus the grace as well, abandoning the connection.
+func TestAppConn_ConcurrentSetDeadlineThatDoesNotReturn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(Config{URL: "tcp://device:502", Timeout: isoTimeout})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipe, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		stuck := &stuckConn{Conn: pipe, release: make(chan struct{})}
+		stuck.armed.Store(true)
+		conn := newAppConn(stuck, c)
+		first := make(chan error, 1)
+		go func() { first <- conn.SetDeadline(time.Now().Add(time.Hour)) }()
+		synctest.Wait()
+		start := time.Now()
+		err = conn.SetDeadline(time.Now().Add(time.Hour))
+		if !os.IsTimeout(err) || time.Since(start) != isoTimeout+dialerConnGrace {
+			t.Fatalf("concurrent SetDeadline: %v after %v, want a timeout after %v", err, time.Since(start), isoTimeout+dialerConnGrace)
+		}
+		if err := <-first; !os.IsTimeout(err) {
+			t.Fatalf("first SetDeadline: %v, want a timeout", err)
+		}
+		if n := c.Info().AbandonedConns; n != 1 {
+			t.Fatalf("AbandonedConns = %d, want 1", n)
+		}
+		close(stuck.release)
+		synctest.Wait()
+		if n := c.Info().AbandonedConns; n != 0 {
+			t.Fatalf("AbandonedConns = %d once the calls returned, want 0", n)
+		}
+	})
 }

@@ -174,11 +174,10 @@ func (c *appConn) setDeadline(t time.Time, read, write bool) {
 
 // notify wakes the call waiting in l, if there is one. c.mu is held.
 func (l *appLane) notify() {
-	if l.busy {
-		select {
-		case l.wake <- struct{}{}:
-		default:
-		}
+	// Only notify sends on l.wake, with c.mu held: a send when it is empty
+	// does not block, and one wake pending is enough.
+	if l.busy && len(l.wake) == 0 {
+		l.wake <- struct{}{}
 	}
 }
 

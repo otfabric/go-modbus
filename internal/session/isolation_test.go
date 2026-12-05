@@ -506,6 +506,27 @@ func TestGate_NilAndUnmarked(t *testing.T) {
 	}
 }
 
+// HoldGoroutine marks the calling goroutine as a holder until the function it
+// returns is called; on a nil Gate it marks nothing.
+func TestGate_HoldGoroutine(t *testing.T) {
+	var none *Gate
+	none.HoldGoroutine()()
+	g := NewGate()
+	release := g.HoldGoroutine()
+	if !g.reentrant() {
+		t.Error("the holding goroutine is not reentrant")
+	}
+	done := make(chan bool)
+	go func() { done <- g.reentrant() }()
+	if <-done {
+		t.Error("another goroutine is reentrant")
+	}
+	release()
+	if g.reentrant() {
+		t.Error("still reentrant after release")
+	}
+}
+
 // The connection events are delivered in the order they happened, whichever
 // goroutine delivers them: an event a request queued while it held the turn
 // is not overtaken by one Close reports at once; one reported from the

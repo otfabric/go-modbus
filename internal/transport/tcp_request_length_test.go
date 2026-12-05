@@ -94,3 +94,24 @@ func TestTCPReadFrame_RequestPDULengthReadErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestTCPReadFrame_ReadLogger: with ReadLogger set, the entries ReadFrame
+// makes go to it, not to the transport's Logger (the server keeps the
+// entries of its reader for the connection's goroutine).
+func TestTCPReadFrame_ReadLogger(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	own, read := &callLog{}, &callLog{}
+	tt := NewTCP(server, time.Second, own)
+	tt.ReadLogger = read
+	go func() { _, _ = client.Write([]byte{0, 1, 0, 0, 0, 6, 0x21, 0x03, 0, 0, 0, 1}) }()
+	if _, _, err := tt.ReadFrame(); err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if got := own.snapshot(); len(got) != 0 {
+		t.Errorf("the transport's Logger got %q, want nothing", got)
+	}
+	if got := read.snapshot(); len(got) == 0 {
+		t.Error("ReadLogger got no entry")
+	}
+}
