@@ -54,6 +54,9 @@ func TestNopLogger(t *testing.T) {
 	l.Infof("should not panic")
 	l.Warnf("should not panic")
 	l.Errorf("should not panic")
+	if !IsNop(l) || IsNop(NewPrefixedLogger("x", nil)) {
+		t.Fatal("IsNop does not tell NopLogger from another Logger")
+	}
 }
 
 func TestPrefixedLogger_NilInner(t *testing.T) {

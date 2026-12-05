@@ -148,6 +148,8 @@ var ErrCallbackExited = errors.New("modbus: a callback of the application called
 
 ErrCallbackExited is the error of what ends when a callback of the server (a handler method, an authorizer, ServerConfig.AllowClient, a method of ServerConfig.Metrics, the Logger, ServerConfig.PDUTap) calls runtime.Goexit: it ends the goroutine the server called it on, which nothing can prevent. The server then releases what that goroutine held and reports the outcome with this error: ConnectionCloseMetrics and ServerConnectionMetrics report the connection closed with CloseCallbackExited, AuthorizationDecisionMetrics a decision that Failed, ServerMetrics.OnError the request in progress. Since v1.24.0.
 
+On the client, it is the error of a method of a Config.Dialer connection that called runtime.Goexit on the goroutine the client runs it on, and of the request that used it (since v1.30.0).
+
 ```go
 var ErrConnectionClosed = errors.New("modbus: connection closed by the application")
 ```
@@ -422,6 +424,9 @@ type Client struct {
 
 	// abandonedCloses counts the Close calls that returned while the
 	// connections they closed were still closing (see Close).
+
+	// abandonedConns counts the Config.Dialer connections abandoned with a
+	// Read, Write or Close still running (see appConn).
 
 	// gate is shared by the session engines of every Open (see
 	// session.Gate): the one re-dial of the single connection, and the
@@ -1074,6 +1079,14 @@ type ClientInfo struct {
 	// a connection waits for it, within its own bounds, instead of starting
 	// another (see Config.Dialer). Since v1.29.0.
 	AbandonedDial bool
+	// AbandonedConns is the number of Config.Dialer connections the client
+	// abandoned whose Read, Write or Close has not returned: one whose Read
+	// or Write did not return within 100 ms of the deadline the request set
+	// (Config.Timeout, or its context), or that was closed while one ran.
+	// While MaxConns+1 of them (2 for a single connection) still run, a
+	// request that needs a new connection fails at once with
+	// ErrRequestTimedOut instead of dialling. Since v1.30.0.
+	AbandonedConns int
 }
 ```
 
@@ -1807,7 +1820,9 @@ For udp and rtuoverudp, each Read of the connection must return one datagram and
 
 A Dialer, or a method of a connection it returned, that does not return normally is stopped there and logged at error level with its stack, through Config.Logger, and fails as if it had returned an error that describes it: the dial fails, or the request using the connection does and the connection is not used again. The errors a Dialer or its connections return are not guarded: errors.Is and errors.As call their methods on the goroutine that called the client.
 
-Where it runs (since v1.29.0): for Open, on Open's goroutine; for a connection of a pool, on the goroutine of the request that needs it, which holds its pool slot meanwhile; for a re-dial of the single connection, on a goroutine of its own, without the connection's turn. The request that needs the re-dial waits for it within its context and Config.DialTimeout; one that stopped waiting leaves it running as the client's one re-dial, which later requests wait for, within their own bounds, rather than start another (see ClientInfo.AbandonedDial). Close cancels ctx and does not wait for it; a connection it returns after Close is closed. The methods of the connection run on the goroutine of the request using it, while it holds the connection. A request made on the same client from any of these with ctx (or a context derived from it), or on the same goroutine, fails at once with ErrReentrantRequest. Up to v1.28.0 a re-dial ran on the request's goroutine while it held the turn, and such a request waited for its context to end.
+Where it runs (since v1.29.0): for Open, on Open's goroutine; for a connection of a pool, on the goroutine of the request that needs it, which holds its pool slot meanwhile; for a re-dial of the single connection, on a goroutine of its own, without the connection's turn. The request that needs the re-dial waits for it within its context and Config.DialTimeout; one that stopped waiting leaves it running as the client's one re-dial, which later requests wait for, within their own bounds, rather than start another (see ClientInfo.AbandonedDial). Close cancels ctx and does not wait for it; a connection it returns after Close is closed. A request made on the same client from any of these with ctx (or a context derived from it), or on their goroutine, fails at once with ErrReentrantRequest. Up to v1.28.0 a re-dial ran on the request's goroutine while it held the turn, and such a request waited for its context to end.
+
+The connection's I/O (since v1.30.0): Read and Write run on a goroutine of the connection's own, one per direction, while the request using the connection holds it and waits for them. The request passes its deadline (Config.Timeout, or its context's) to SetDeadline, and waits at most until that deadline plus 100 ms: a connection that does not honour its deadlines is abandoned then. The request fails with ErrRequestTimedOut, the connection's Close runs on a goroutine of its own, and the next request dials a new connection. The client counts the abandoned connections whose Read, Write or Close has not returned in ClientInfo.AbandonedConns; while MaxConns+1 of them (2 for a single connection) remain, a request that needs a new connection fails at once with ErrRequestTimedOut instead of dialling. A Close while a Read or Write runs makes its caller stop waiting at once. A Read or Write that calls runtime.Goexit fails the request with ErrCallbackExited. Up to v1.29.0 they ran on the request's goroutine, which waited for them however long they took.
 
 ### type DiscardReason
 
@@ -2898,6 +2913,9 @@ type Server struct {
 	// connections, failed accepts) dropped while the application was busy
 	// or after the run stopped (see acceptLog).
 
+	// readerLogDropped counts the log entries the readers of connections
+	// dropped (see serveConn).
+
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
@@ -2947,6 +2965,14 @@ CloseConnection closes the connection id, which the server is serving or whose T
 The connection's context is cancelled and its socket closed at once; the request in progress, if any, is not answered, and no request of the connection that the server already read is dispatched after it. A decision that is still being made for the connection refuses it, whatever it returns (see ErrDecisionEnded). A connection that was being served is reported closed with CloseByApplication and ErrConnectionClosed; one that was not yet served is reported as the handshake or the authorizer ends: a failed handshake, or RejectNotAuthorized.
 
 id is the ConnectionID of TLSHandshakeInfo, AuthorizationRequest, ServerConnectionEvent and the other reports. CloseConnection may be called from any goroutine, the server's callbacks included: a RequestAuthorizer can close the connection of a request it refuses. It returns false for a connection that has already ended, was refused, or was never accepted. Since v1.24.0.
+
+#### func (Server) EventsDropped
+
+```go
+func (ms *Server) EventsDropped() uint64
+```
+
+EventsDropped returns how many log entries and reports the server dropped since NewServer, because a bounded queue was full while the application's code was slow: the events of the accept loop beyond the 64 waiting for delivery (ConnectionMetrics.OnConnectionRejected, AcceptErrorMetrics, ServerConnectionMetrics for a refusal, and their log entries), and the log entries of a connection's reader beyond 256 waiting for the connection's goroutine. Each loss is also logged at warning level once delivery goes on. Since v1.30.0.
 
 #### func (Server) MetricsExtensions
 

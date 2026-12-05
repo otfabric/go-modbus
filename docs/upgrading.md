@@ -2,6 +2,27 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.30.0: the server's reader no longer writes `Logger` entries
+
+What changed: the entries the goroutine reading a connection's requests used to write itself (each received frame at debug level, the warnings for a header it could not frame) are kept, at most 256, and written by the connection's goroutine, in order, before the request they precede is served and when the connection ends. A `Logger` that blocks no longer stops the reader, so a client that leaves cancels the handler's context at once. A `Logger` that calls `runtime.Goexit` on such an entry now closes the connection with `CloseCallbackExited` and `ErrCallbackExited`; up to v1.29.0 the connection was reported closed with `CloseReason(0)`. Entries beyond 256 waiting are dropped and counted in `Server.EventsDropped`.
+
+What to do:
+
+- Nothing, for a `Logger` that writes to a stream and returns. The `RX` entry of a pipelined request now appears after the previous request's handler returned, not while it ran.
+- A `Logger` that may block for long: watch `Server.EventsDropped`, and make the sink asynchronous.
+- There is no option that restores the v1.29.0 behaviour.
+
+## v1.30.0: the client bounds the methods of a `Dialer` connection
+
+What changed: the methods of a `Config.Dialer` connection run on goroutines of the connection's own. The request passes its deadline (`Config.Timeout`, or its context's) to `SetDeadline` and waits for `Read` and `Write` at most until that deadline plus 100 ms; the other methods, at most `Config.Timeout` plus 100 ms. A connection that has not returned by then is abandoned: the request fails with `ErrRequestTimedOut`, the connection's `Close` runs on a goroutine of its own, and the next request dials a new connection. `ClientInfo.AbandonedConns` counts the abandoned connections still in a method; while `MaxConns`+1 of them (2 for a single connection) remain, a request that needs a new connection fails at once with `ErrRequestTimedOut`. A method that calls `runtime.Goexit` fails with `ErrCallbackExited` instead of ending the caller's goroutine.
+
+What to do:
+
+- Nothing, for a `Dialer` that returns connections honouring their deadlines (a `net.Dialer`'s, a TLS or SOCKS5 connection over one): their requests end at the same deadline as before.
+- A connection that ignored its deadlines and relied on the request's context to end the call: the client now ends the request; watch `Info().AbandonedConns` for connections that never return, and fix the connection.
+- A connection that keeps state per goroutine, or expects its methods on the goroutine that called the client: it no longer gets that goroutine.
+- There is no option that restores the v1.29.0 behaviour.
+
 ## v1.29.0: the client runs no callback while a request holds its connection
 
 What changed: the client's observers (`AttemptMetrics`, `ResponseAnomalyMetrics`, `ClientConnectionMetrics`, `TLSHandshakeMetrics`), its `Logger` and its `RetryPolicy` no longer run while a request holds its connection (the single connection's turn, or its pool slot). What a request reports meanwhile is kept, in order, and delivered on its goroutine once it has let the connection go, before it returns; at most 256 events between two deliveries, the rest dropped and counted in `ClientInfo.EventsDropped`. A retried request holds the single connection for one attempt at a time. The re-dial of the single connection runs on a goroutine of its own: the request waits for it within its context and `DialTimeout`, one that stops waiting leaves it running as the client's one re-dial (`ClientInfo.AbandonedDial`), and `Close` cancels it without waiting for it. A request made from the client's own `Dialer`, its connection or `GetClientCertificate` fails at once with `ErrReentrantRequest`.

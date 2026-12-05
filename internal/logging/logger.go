@@ -161,6 +161,13 @@ func NopLogger() Logger {
 
 type nopLogger struct{}
 
+// IsNop reports whether l is the Logger NopLogger returns, which writes
+// nothing.
+func IsNop(l Logger) bool {
+	_, ok := l.(*nopLogger)
+	return ok
+}
+
 func (*nopLogger) Debugf(string, ...any) {}
 func (*nopLogger) Infof(string, ...any)  {}
 func (*nopLogger) Warnf(string, ...any)  {}

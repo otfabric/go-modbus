@@ -551,6 +551,10 @@ type Server struct {
 	// or after the run stopped (see acceptLog).
 	acceptLogDropped atomic.Uint64
 
+	// readerLogDropped counts the log entries the readers of connections
+	// dropped (see serveConn).
+	readerLogDropped atomic.Uint64
+
 	// abandonedCloses counts the closes of client connections that a
 	// Shutdown gave up on when its context ended: TLS connections whose
 	// close_notify had not been written, whose sockets it then closed.
@@ -877,6 +881,18 @@ func (ms *Server) abandon(run *serverRun, closing *clientsClosing) {
 	run.abandoned.Store(true)
 	run.wg.abandon(&ms.abandonedCallbacks)
 	ms.abandonCloses(closing)
+}
+
+// EventsDropped returns how many log entries and reports the server dropped
+// since NewServer, because a bounded queue was full while the application's
+// code was slow: the events of the accept loop beyond the 64 waiting for
+// delivery (ConnectionMetrics.OnConnectionRejected, AcceptErrorMetrics,
+// ServerConnectionMetrics for a refusal, and their log entries), and the log
+// entries of a connection's reader beyond 256 waiting for the connection's
+// goroutine. Each loss is also logged at warning level once delivery goes on.
+// Since v1.30.0.
+func (ms *Server) EventsDropped() uint64 {
+	return ms.acceptLogDropped.Load() + ms.readerLogDropped.Load()
 }
 
 // AbandonedCallbacks returns how many of the application's callbacks are

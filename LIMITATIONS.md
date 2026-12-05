@@ -169,11 +169,19 @@ by default) bounds all the connections of one source.
   connection, such as most proxies give, will not frame Modbus/UDP correctly.
 - `modbus-cli` has no option for a dialer or a proxy.
 - The methods of a `Dialer` connection (`Read`, `Write`, `SetDeadline`, …) run
-  while the request holds the connection: they are the connection. One that
-  ignores its deadline holds the single connection's turn, or its pool slot,
-  until it returns; the other requests wait for it within their own context,
-  and `Close` within `Config.Timeout`. Give such a connection deadlines that
-  hold.
+  on goroutines of the connection's own while the request holds the
+  connection (since v1.30.0). The library bounds them: the request sets its
+  deadline (`Config.Timeout`, or its context's) with `SetDeadline` and waits
+  at most until that deadline plus 100 ms. A connection whose `Read` or
+  `Write` has not returned then is abandoned: the request fails with
+  `ErrRequestTimedOut`, the connection's `Close` runs on a goroutine of its
+  own, and the next request dials a new connection. The library cannot stop
+  the abandoned call: it keeps its goroutine until it returns, counted in
+  `ClientInfo.AbandonedConns`. While `MaxConns`+1 of them (2 for a single
+  connection) still run, a request that needs a new connection fails at once
+  with `ErrRequestTimedOut` instead of dialling, so a connection that never
+  returns holds at most a few goroutines, not one per request. Up to v1.29.0
+  such a connection held the turn or slot until it returned.
 - A request the client cannot recognise as made from its own transport code
   (a context not derived from the `Dialer`'s, on another goroutine the
   callback waits for) is not refused with `ErrReentrantRequest`: it waits
@@ -259,7 +267,9 @@ by default) bounds all the connections of one source.
   callback that calls `runtime.Goexit` cannot be stopped: its goroutine ends,
   and the server releases what it held and reports it (`CloseCallbackExited`,
   `ErrCallbackExited`; since v1.24.0). On the client, `runtime.Goexit` in a
-  callback ends the caller's goroutine. The methods
+  callback ends the caller's goroutine, except in the methods of a
+  `Config.Dialer` connection, which run on goroutines of their own: the
+  method fails with `ErrCallbackExited` (since v1.30.0). The methods
   of errors a `Config.Dialer` or its connections return, and the interfaces of
   `batch`, `sunspec` and `codec`, run on the caller's goroutine unguarded
   ([OBSERVABILITY.md](OBSERVABILITY.md#callbacks-that-do-not-return-normally)).

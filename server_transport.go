@@ -18,6 +18,8 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/connid"
+	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/logging"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -731,6 +733,15 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// rejected as soon as its function code is read (see
 	// malformedRequestError).
 	t.RequestPDULength = requestPDULength
+	// readLog: the reader never runs the application's Logger. It records
+	// its entries here, at most deferred.Limit of them, dropping and counting
+	// the others, and this goroutine writes them before it dispatches the
+	// next request and when the connection ends.
+	var readLog *deferred.Recorder
+	if ms.conf.Logger != nil && !logging.IsNop(ms.conf.Logger) {
+		readLog = deferred.New(ms.readLogDropped)
+		t.ReadLogger = deferred.Logger(readLog, t.Logger)
+	}
 	queue := make(chan inbound, serverPipelineDepth)
 	quit := make(chan struct{})
 	readerDone := make(chan struct{})
@@ -933,6 +944,9 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 			close(quit)
 			_ = t.Close()
 			<-readerDone
+			// A goroutine that is ending runs no more of the application's
+			// code: the reader's entries left are dropped and counted.
+			ms.readerLogDropped.Add(uint64(readLog.Discard()))
 		}
 	}()
 
@@ -942,6 +956,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// seq numbers the requests of the connection, in the order read.
 	var seq uint64
 	for in := range queue {
+		readLog.Flush()
 		if share.released.Load() {
 			break
 		}
@@ -1027,6 +1042,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	}
 	_ = t.Close()
 	<-readerDone
+	readLog.Flush()
 	exited = false
 }
 
@@ -1623,4 +1639,12 @@ func (ms *Server) handleCommEventLog(ctx context.Context, req *adu.Request, txnI
 	payload = append(payload, uint16ToBytes(BigEndian, cl.MessageCount)...)
 	payload = append(payload, cl.Events...)
 	return newSuccessResponse(req, txnID, payload), nil
+}
+
+// readLogDropped counts the log entries of a connection's reader dropped
+// because the connection's goroutine had not written the ones before (see
+// serveConn), and logs their number on that goroutine.
+func (ms *Server) readLogDropped(n int) {
+	ms.readerLogDropped.Add(uint64(n))
+	ms.logger.Warningf("%d log entries of the connection's reader were dropped: the connection's goroutine was still in a callback", n)
 }

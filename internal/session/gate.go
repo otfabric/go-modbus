@@ -106,6 +106,19 @@ func (g *Gate) release(id uint64) {
 	g.mu.Unlock()
 }
 
+// HoldGoroutine registers the calling goroutine as one that runs only the
+// client's transport code (the goroutines of a Config.Dialer connection), so
+// that a request made on it fails with ErrReentrantRequest; the function it
+// returns undoes it. A nil g registers nothing.
+func (g *Gate) HoldGoroutine() (release func()) {
+	if g == nil {
+		return func() {}
+	}
+	id := goid.ID()
+	g.hold(id)
+	return func() { g.release(id) }
+}
+
 // reentrant reports whether the calling goroutine is one hold registered:
 // a request it makes would wait for itself.
 func (g *Gate) reentrant() bool {

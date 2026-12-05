@@ -214,13 +214,27 @@ type Config struct {
 // that stopped waiting leaves it running as the client's one re-dial, which
 // later requests wait for, within their own bounds, rather than start another
 // (see ClientInfo.AbandonedDial). Close cancels ctx and does not wait for it;
-// a connection it returns after Close is closed. The methods of the
-// connection run on the goroutine of the request using it, while it holds
-// the connection. A request made on the same client from any of these with
-// ctx (or a context derived from it), or on the same goroutine, fails at once
-// with ErrReentrantRequest. Up to v1.28.0 a re-dial ran on the request's
-// goroutine while it held the turn, and such a request waited for its
-// context to end.
+// a connection it returns after Close is closed. A request made on the same
+// client from any of these with ctx (or a context derived from it), or on
+// their goroutine, fails at once with ErrReentrantRequest. Up to v1.28.0 a
+// re-dial ran on the request's goroutine while it held the turn, and such a
+// request waited for its context to end.
+//
+// The connection's I/O (since v1.30.0): Read and Write run on a goroutine of
+// the connection's own, one per direction, while the request using the
+// connection holds it and waits for them. The request passes its deadline
+// (Config.Timeout, or its context's) to SetDeadline, and waits at most until
+// that deadline plus 100 ms: a connection that does not honour its deadlines
+// is abandoned then. The request fails with ErrRequestTimedOut, the
+// connection's Close runs on a goroutine of its own, and the next request
+// dials a new connection. The client counts the abandoned connections whose
+// Read, Write or Close has not returned in ClientInfo.AbandonedConns; while
+// MaxConns+1 of them (2 for a single connection) remain, a request that needs
+// a new connection fails at once with ErrRequestTimedOut instead of dialling.
+// A Close while a Read or Write runs makes its caller stop waiting at once. A
+// Read or Write that calls runtime.Goexit fails the request with
+// ErrCallbackExited. Up to v1.29.0 they ran on the request's goroutine, which
+// waited for them however long they took.
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // TransportConfig groups transport-related settings. Use with NewConfig
@@ -358,6 +372,9 @@ type Client struct {
 	// abandonedCloses counts the Close calls that returned while the
 	// connections they closed were still closing (see Close).
 	abandonedCloses atomic.Uint64
+	// abandonedConns counts the Config.Dialer connections abandoned with a
+	// Read, Write or Close still running (see appConn).
+	abandonedConns atomic.Int64
 	// gate is shared by the session engines of every Open (see
 	// session.Gate): the one re-dial of the single connection, and the
 	// goroutines that run the client's transport code for a request.
@@ -1171,6 +1188,14 @@ type ClientInfo struct {
 	// a connection waits for it, within its own bounds, instead of starting
 	// another (see Config.Dialer). Since v1.29.0.
 	AbandonedDial bool
+	// AbandonedConns is the number of Config.Dialer connections the client
+	// abandoned whose Read, Write or Close has not returned: one whose Read
+	// or Write did not return within 100 ms of the deadline the request set
+	// (Config.Timeout, or its context), or that was closed while one ran.
+	// While MaxConns+1 of them (2 for a single connection) still run, a
+	// request that needs a new connection fails at once with
+	// ErrRequestTimedOut instead of dialling. Since v1.30.0.
+	AbandonedConns int
 }
 
 // Info returns a snapshot of the client's current diagnostic state.
@@ -1187,8 +1212,9 @@ func (mc *Client) Info() ClientInfo {
 
 		MetricsExtensions: mc.metricsExtensions(),
 
-		EventsDropped: mc.eventsDropped.Load(),
-		AbandonedDial: mc.gate.Abandoned(),
+		EventsDropped:  mc.eventsDropped.Load(),
+		AbandonedDial:  mc.gate.Abandoned(),
+		AbandonedConns: int(mc.abandonedConns.Load()),
 	}
 }
 

@@ -1,5 +1,69 @@
 # go-modbus Releases
 
+## v1.30.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.29.0
+
+Minor release for otfabric/engineering policy 1.10 (CONC-R01, CONC-R02). The server's `Logger` no longer runs on the goroutine that reads a connection's requests, and the client bounds the methods of a `Config.Dialer` connection itself instead of relying on the connection to honour its deadlines. Nothing changes on the wire. Two identifiers are added (`Server.EventsDropped`, `ClientInfo.AbandonedConns`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Server reader.** Up to v1.29.0 the goroutine that reads a connection's requests wrote its own `Logger` entries (each received frame at debug level, the warnings for a header it could not frame). A `Logger` that blocked on one of them stopped the reader: when the client then left, nothing noticed, and the context of the handler serving that connection was not cancelled until the `Logger` returned. Now the reader keeps its entries, at most 256, and the connection's goroutine writes them, in order, before the request they precede is served and when the connection ends. The reader runs no application code.
+- **Client `Dialer` connection.** Up to v1.29.0 a request ran the methods of a `Config.Dialer` connection on its own goroutine and waited for them: a connection that ignored its deadlines held the request, and the single connection's turn or the pool slot with it, until it returned. Now they run on goroutines of the connection's own, the request passes its deadline to `SetDeadline`, and it waits at most until that deadline plus 100 ms. A connection that has not returned by then is abandoned: the request fails with `ErrRequestTimedOut`, the connection's `Close` runs on a goroutine of its own, and the next request dials a new connection. At most `MaxConns`+1 abandoned connections (2 for a single connection) are kept running; beyond that a request that needs a new connection fails at once instead of dialling.
+- The repository's policy pin is not moved by this release.
+
+### Added
+
+- `Server.EventsDropped`: the log entries and reports the server dropped because the goroutine that delivers them was still in a callback: the accept loop's events beyond the 64 that wait (counted before, but not exposed), and a connection's reader entries beyond the 256 that wait for the connection's goroutine. Each loss of reader entries is logged at warning level.
+- `ClientInfo.AbandonedConns`: the `Config.Dialer` connections the client abandoned whose `Read`, `Write` or `Close` has not returned yet.
+
+### Changed
+
+- The `Logger` entries of a connection's reader are written on the connection's goroutine, in the order the reader made them, each before the request it was made for is dispatched; those left when the connection ends are written then. A server without a `Logger`, or with `NopLogger`, keeps nothing and makes no allocation more.
+- The methods of a `Config.Dialer` connection run on goroutines of the connection's own: one for `Read`, one for `Write`, one for the others (`SetDeadline`, `SetReadDeadline`, `SetWriteDeadline`, `LocalAddr`, `RemoteAddr`), started at the first call and ended when the connection is closed. A request made from any of them fails at once with `ErrReentrantRequest`, as from the request's goroutine before.
+- A `Config.Dialer` connection's `Read` or `Write` that has not returned 100 ms after the deadline its request set, or another method that has not returned within `Config.Timeout` plus 100 ms, abandons the connection, as above. `Close` of a connection while its `Read` or `Write` runs makes the request waiting for it stop at once; the connection's own `Close` is waited for within `Config.Timeout` plus 100 ms.
+
+### Fixed
+
+- A server `Logger` that called `runtime.Goexit` on an entry of the connection's reader (a received frame, a malformed header) ended the reader, and the connection was reported closed with `CloseReason(0)` and no error. The reader no longer runs the `Logger`: such a `Logger` now ends the connection's goroutine, and the connection is closed with `CloseCallbackExited` and `ErrCallbackExited`, as for every other callback of a connection.
+- A method of a `Config.Dialer` connection that called `runtime.Goexit` ended the goroutine of the request's caller. It now ends a goroutine of the connection's own: the method, and the request, fail with `ErrCallbackExited`, and the next request dials a new connection.
+
+### Breaking
+
+Behaviour changes in a minor, as the fix of a demonstrated defect (ADR-0021 of otfabric/engineering): a server `Logger` that blocked kept the handler's context alive after its client left, and a `Dialer` connection that ignored its deadlines held a request, and the connection's turn or slot, without bound. There is no option that restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- Server: the entries of a connection's reader are written later than before, on the connection's goroutine rather than as the frame arrives. Their order within the connection is unchanged. A `Logger` that relied on the reader's goroutine, or on an `RX` entry being written while the previous request's handler still ran, sees them after that handler has returned. Beyond 256 waiting entries of one connection, the rest are dropped and counted.
+- Client: the methods of a `Config.Dialer` connection run on goroutines of the library's, not on the goroutine that called the client. A connection that keeps per-goroutine state, or expects its methods on the caller's goroutine, sees other goroutines.
+- Client: a request on a `Config.Dialer` connection that does not honour its deadlines returns `ErrRequestTimedOut` at its deadline plus 100 ms; up to v1.29.0 it waited for the connection. The abandoned connection's method keeps its goroutine until it returns, and while `MaxConns`+1 such connections (2 for a single connection) remain, requests that need a new connection fail at once with `ErrRequestTimedOut`.
+- Client: a `Config.Dialer` connection method that calls `runtime.Goexit` returns `ErrCallbackExited` to the request instead of ending the caller's goroutine.
+
+**Consumer assessment.** Every otfabric repository whose `go.mod` requires go-modbus was read at its default branch on 2026-12-04. Server `Logger`: modbus-simulator sets `NopLogger` or a `StdLogger`, modbusctl (`internal/modbus/server.go`) a logger with `--debug`, sunspecctl (`serve`) a logger to stderr, modbus-interop `own/go-modbus` a `StdLogger`, sunspec-interop `own/go-sunspec` `NopLogger`; go-sunspec and the modbus-gateway test server set none. All of them write to a stream and return; none depends on the goroutine an entry is written on or on its timing relative to a handler, so the later writing of the reader's entries changes nothing they observe beyond their timestamps. `Config.Dialer`: modbusctl and sunspecctl (`internal/netdial`) set one for `--proxy` and `--source-addr`, which returns a `net.Dialer` connection or a SOCKS5 connection over one. Both honour their deadlines, so their requests end at the same deadline as before, and neither keeps per-goroutine state or calls the client from a connection method. No other consumer sets a `Dialer`. No consumer needs a change; none is moved to v1.30.0 by this release.
+
+**Migration examples.**
+
+```go
+// A Dialer connection that ignored its deadlines and relied on the caller's
+// context to end the request: the client now bounds it. Watch the abandoned
+// ones instead of counting goroutines:
+if n := client.Info().AbandonedConns; n > 0 {
+	log.Printf("%d proxy connections still stuck", n)
+}
+
+// A server Logger whose entries must not be lost under a slow sink: watch
+// the count, and make the sink fast (or asynchronous) rather than blocking.
+if n := srv.EventsDropped(); n > 0 {
+	log.Printf("modbus server dropped %d log entries", n)
+}
+```
+
+### Tests
+
+- `server_reader_log_test.go`, under `testing/synctest` on in-memory connections: `TestServerC1_LoggerThatBlocksDoesNotHoldTheReader` has the connection's `Logger` block on the `RX` entry of a request pipelined behind one whose handler waits for its context, then disconnects the client: the handler's context ends at once. It fails at v1.29.0 ("the handler's context did not end when the client left: the reader is held by the Logger"). `TestServerC10_LoggerThatExitsOnARequestEntry` calls `runtime.Goexit` from the `Logger` on an `RX` entry: the connection is closed with `CloseCallbackExited` and `ErrCallbackExited`. It fails at v1.29.0, which reported `CloseReason(0)` with no error. `TestServerReaderLog_WrittenBeforeTheRequestIsDispatched`, `_WrittenWhenTheConnectionEnds` and `TestServerEventsDropped` cover the order, the entries left at the end and the drop count.
+- `client_dialer_conn_test.go`, under `testing/synctest`: `TestClientC1_DialerConnThatIgnoresDeadlines` (a `Dialer` connection that ignores its deadlines and its `Close`: the request fails with `ErrRequestTimedOut` within `Config.Timeout` plus 100 ms, and the next request dials), `TestClientC6_DialerConnsThatIgnoreDeadlinesStayBounded` (six requests on such connections dial twice and then fail at once; `AbandonedConns` and the goroutines left stay at that bound; the client serves again once they return) and `TestClientC10_DialerConnThatExits` (a `Read` that calls `runtime.Goexit`: `ErrCallbackExited`, then a new dial) fail at v1.29.0 ("the request has not returned after 10s"). `TestAppConn_CloseWhileReading`, `_DeadlineMovedWhileReading`, `_OtherMethodsThatDoNotReturn`, `_ConcurrentSetDeadlineThatDoesNotReturn` and `_MethodsThatExit` cover `Close` during a `Read`, a deadline moved while a `Read` waits, a `SetDeadline` or `Close` that does not return (also two at once), and `Write`, `SetDeadline` and `Close` that call `runtime.Goexit`. `internal/session` covers `Gate.HoldGoroutine`, and `internal/transport` the reader's own logger (`TCP.ReadLogger`).
+- `internal/deferred` covers `Discard` and a delivery whose event does not return (the events not yet delivered are kept); `internal/logging` covers `IsNop`.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists the new tests in rows C1, C5, C6, C7, C10 and C11.
+
+---
+
 ## v1.29.0
 
 **Date:** 2026-12-04
