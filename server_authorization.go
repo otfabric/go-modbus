@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"time"
@@ -55,16 +56,24 @@ var ErrNotAuthorized = errors.New("modbus: request not authorized")
 // matches ErrNotAuthorized and wraps the authorizer's error, and
 // ServerConfig.PDUTap sees the request and the exception answered.
 //
-// The server holds no lock while it calls AuthorizeRequest, on the
-// connection's goroutine: it must be safe for concurrent use, and should
+// The server holds no lock while it calls AuthorizeRequest, on a goroutine
+// of its own that the connection's goroutine waits for at most
+// ServerConfig.AuthorizerTimeout (DefaultDecisionTimeout unless set; since
+// v1.32.0, up to v1.31.0 it ran on the connection's goroutine without a
+// bound of the server's): it must be safe for concurrent use, and should
 // return quickly. While it runs the connection holds its MaxClients slot and
 // its MaxClientsPerHost count, the server reads up to 16 further requests of
 // the connection ahead and does not serve them, and other connections are
-// served as usual. The server sets no deadline: ctx is cancelled when the
-// client disconnects, when the server stops (Shutdown, Stop) and when the
-// application closes the connection (Server.CloseConnection), and nothing
-// stops an authorizer that ignores it. Its cause says which (see
-// RequestHandler, "Why the context ended").
+// served as usual. A call that has not returned within its bound fails
+// closed: the request is answered with Server Device Failure, reported
+// Failed with an error matching ErrDecisionTimedOut, and while the call
+// still runs the connection's further requests are refused the same way
+// without calling it; its decision is discarded when it returns, and the
+// connection keeps its slot until then (see Server.DecisionStats). ctx is
+// cancelled when the client disconnects, when the server stops (Shutdown,
+// Stop) and when the application closes the connection
+// (Server.CloseConnection). Its cause says which (see RequestHandler, "Why
+// the context ended").
 //
 // A decision ends with the server's stop and with CloseConnection: an
 // authorizer that returns nil after either has refused, the request is not
@@ -273,17 +282,24 @@ type AuthorizationDecisionEvent struct {
 // model of users, tenants or roles of its own.
 //
 // AuthorizeConnection is called once for every connection whose handshake
-// completed and that the server would serve, on the connection's goroutine,
-// after TLSHandshakeMetrics.OnTLSHandshake and before the connection is
+// completed and that the server would serve, on a goroutine of its own that
+// the connection's goroutine waits for at most
+// ServerConfig.ConnectionAuthorizerTimeout (since v1.32.0; up to v1.31.0 on
+// the connection's goroutine, without a bound of the server's), after
+// TLSHandshakeMetrics.OnTLSHandshake and before the connection is
 // served: before ConnectionLifecycleMetrics.OnConnectionOpened and before any
 // request is read. info is what TLSHandshakeMetrics reports for the
 // handshake (Err nil, Verified true, the role and RoleErr included), parsed
 // afresh for this call: it is the receiver's. ctx is the connection's
 // context, cancelled when the server stops and when the application closes
 // the connection (Server.CloseConnection), with ErrServerStopped or
-// ErrConnectionClosed as its cause. The server sets no deadline, and
-// does not notice a client that leaves meanwhile: nothing is read from the
-// connection before the decision.
+// ErrConnectionClosed as its cause, and when the connection ends after a
+// call that did not return within its bound. The server does not notice a
+// client that leaves meanwhile: nothing is read from the connection before
+// the decision. A call that has not returned within its bound fails closed:
+// the connection is refused as below, with an error matching
+// ErrDecisionTimedOut, and keeps its slot until the call returns; its
+// decision is then discarded (see Server.DecisionStats).
 //
 // nil serves the connection. Any other error refuses it: the connection is
 // closed, no request of it is read, and it is reported to
@@ -334,16 +350,31 @@ var errConnectionAuthorizerFailed = errors.New("the connection authorizer did no
 // whether to serve the tcp+tls connection id on tlsSock, whose handshake took
 // d: nil to serve it, else the error it is refused with, which matches
 // ErrNotAuthorized.
-func (ms *Server) authorizeConnection(ctx context.Context, id ConnectionID, tlsSock *tls.Conn, d time.Duration, role string, roleErr error) error {
+func (ms *Server) authorizeConnection(ctx context.Context, dec *connDecisions, id ConnectionID, tlsSock *tls.Conn, d time.Duration, role string, roleErr error) error {
 	info := newTLSHandshakeInfo(tlsSock, d, nil)
 	info.ConnectionID, info.Role, info.RoleErr = id, role, roleErr
-	var authErr error
-	if callErr := ms.call("ConnectionAuthorizer.AuthorizeConnection", func() string {
-		return fmt.Sprintf("ConnectionAuthorizer.AuthorizeConnection for %s did not return normally", info.RemoteAddr)
-	}, func() error {
-		authErr = ms.conf.ConnectionAuthorizer.AuthorizeConnection(ctx, info)
-		return nil
-	}); callErr != nil {
+	// authErr and callErr are read only once the call has returned in time.
+	var authErr, callErr error
+	c, why := ms.connAuthHook.decide(func() {
+		callErr = ms.call("ConnectionAuthorizer.AuthorizeConnection", func() string {
+			return fmt.Sprintf("ConnectionAuthorizer.AuthorizeConnection for %s did not return normally", info.RemoteAddr)
+		}, func() error {
+			authErr = ms.conf.ConnectionAuthorizer.AuthorizeConnection(ctx, info)
+			return nil
+		})
+	})
+	if why != nil {
+		// Fails closed; the call goes on, and the connection keeps its slot
+		// until it returns.
+		dec.abandon(c)
+		return &connNotAuthorizedError{cause: why}
+	}
+	if c.exited {
+		// It ended its goroutine: it ends the connection's, as it did when
+		// it ran there.
+		runtime.Goexit()
+	}
+	if callErr != nil {
 		return &connNotAuthorizedError{cause: fmt.Errorf("%w: %w", errConnectionAuthorizerFailed, callErr)}
 	}
 	if authErr == nil {
@@ -449,6 +480,9 @@ type connState struct {
 	run       *serverRun
 	share     *runShare
 	sc        *serverConn
+	// dec holds the decision calls the connection abandoned (see
+	// connDecisions); nil for a connection served without its state.
+	dec *connDecisions
 }
 
 // decisionEnded reports whether a decision asked on the connection can no
@@ -496,7 +530,6 @@ func (ms *Server) authorize(ctx context.Context, req *adu.Request, ar *Authoriza
 		asked = *ar
 		asked.FileRecords = slices.Clone(ar.FileRecords)
 	}
-	var authErr error
 	// An authorizer that calls runtime.Goexit ends the connection's goroutine
 	// (see call): the request is refused, unanswered, and the decision is
 	// reported as failed on the way out, unless a Shutdown called from the
@@ -507,12 +540,43 @@ func (ms *Server) authorize(ctx context.Context, req *adu.Request, ar *Authoriza
 			ms.reportDecision(&asked, AuthorizationDecisionEvent{Err: ErrCallbackExited, Failed: true})
 		}
 	}()
-	callErr := ms.call("RequestAuthorizer.AuthorizeRequest", func() string {
-		return fmt.Sprintf("RequestAuthorizer.AuthorizeRequest for FC 0x%02x from %s did not return normally", req.FunctionCode, ar.ClientAddr)
-	}, func() error {
-		authErr = ms.conf.Authorizer.AuthorizeRequest(ctx, ar)
-		return nil
-	})
+	// The decision runs on a goroutine of its own, waited for at most
+	// ServerConfig.AuthorizerTimeout (since v1.32.0). While a call the
+	// connection stopped waiting for still runs, the hook is not called
+	// again for the connection: its requests are refused. ar is the
+	// authorizer's from here on.
+	clientAddr := ar.ClientAddr
+	var why error
+	var c *decisionCall
+	// authErr and callErr are read only once the call has returned in time.
+	var authErr, callErr error
+	if st.dec.pending(&ms.authHook) {
+		ms.authHook.notCalled.Add(1)
+		why = &decisionError{hook: ms.authHook.name, bound: ms.authHook.bound, notCalled: true}
+	} else {
+		c, why = ms.authHook.decide(func() {
+			callErr = ms.call("RequestAuthorizer.AuthorizeRequest", func() string {
+				return fmt.Sprintf("RequestAuthorizer.AuthorizeRequest for FC 0x%02x from %s did not return normally", req.FunctionCode, clientAddr)
+			}, func() error {
+				authErr = ms.conf.Authorizer.AuthorizeRequest(ctx, ar)
+				return nil
+			})
+		})
+	}
+	if why != nil {
+		// Fails closed; an abandoned call goes on, and the connection keeps
+		// its slot until it returns.
+		exited = false
+		st.dec.abandon(c)
+		ms.logger.Warningf("FC 0x%02x from %s refused: %v", req.FunctionCode, clientAddr, why)
+		ms.reportDecision(&asked, AuthorizationDecisionEvent{Err: why, Failed: true, Exception: exServerDeviceFailure})
+		return &notAuthorizedError{cause: why, code: exServerDeviceFailure}
+	}
+	if c.exited {
+		// It ended its goroutine: it ends the connection's, as it did when
+		// it ran there (the decision is reported Failed on the way out).
+		runtime.Goexit()
+	}
 	exited = false
 	if callErr != nil {
 		ms.reportDecision(&asked, AuthorizationDecisionEvent{Err: callErr, Failed: true, Exception: exServerDeviceFailure})
@@ -522,7 +586,7 @@ func (ms *Server) authorize(ctx context.Context, req *adu.Request, ar *Authoriza
 		// Allowed once the server had stopped or the application had closed
 		// the connection: refused, and not answered, as the connection is
 		// closing.
-		ms.logger.Debugf("FC 0x%02x from %s: %v", req.FunctionCode, ar.ClientAddr, ErrDecisionEnded)
+		ms.logger.Debugf("FC 0x%02x from %s: %v", req.FunctionCode, clientAddr, ErrDecisionEnded)
 		ms.reportDecision(&asked, AuthorizationDecisionEvent{Err: ErrDecisionEnded})
 		return &notAuthorizedError{cause: ErrDecisionEnded, silent: true}
 	}
@@ -532,7 +596,7 @@ func (ms *Server) authorize(ctx context.Context, req *adu.Request, ar *Authoriza
 	}
 	refused := &notAuthorizedError{cause: authErr, code: exIllegalFunction}
 	if ms.call("authorizer error", func() string {
-		return fmt.Sprintf("the error of the authorizer for FC 0x%02x from %s did not return normally", req.FunctionCode, ar.ClientAddr)
+		return fmt.Sprintf("the error of the authorizer for FC 0x%02x from %s did not return normally", req.FunctionCode, clientAddr)
 	}, func() error {
 		if errors.Is(authErr, ErrNoResponse) {
 			refused.silent = true
@@ -548,7 +612,7 @@ func (ms *Server) authorize(ctx context.Context, req *adu.Request, ar *Authoriza
 	}) != nil {
 		refused.silent, refused.code = false, exServerDeviceFailure
 	}
-	ms.logger.Debugf("FC 0x%02x from %s not authorized: %v", req.FunctionCode, ar.ClientAddr, authErr)
+	ms.logger.Debugf("FC 0x%02x from %s not authorized: %v", req.FunctionCode, clientAddr, authErr)
 	ev := AuthorizationDecisionEvent{Err: authErr}
 	if !refused.silent {
 		ev.Exception = refused.code

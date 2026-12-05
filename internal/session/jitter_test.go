@@ -57,19 +57,30 @@ func TestExponentialBackoff_ZeroJitterKeepsTheSchedule(t *testing.T) {
 		return 0
 	}
 	const base, maxDelay = 100 * time.Millisecond, 30 * time.Second
-	policies := map[string]RetryPolicy{
-		"NewExponentialBackoff":           jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay}, never),
-		"NewExponentialBackoff, unknown":  jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, Jitter: Jitter(7)}, never),
-		"ExponentialBackoff (no jitter)":  ExponentialBackoff(base, maxDelay, 0),
-		"NewExponentialBackoff, defaults": jittered(ExponentialBackoffConfig{}, never),
+	const all = math.MaxInt
+	policies := map[string]struct {
+		p     RetryPolicy
+		limit int
+	}{
+		"NewExponentialBackoff":           {jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, MaxAttempts: all}, never), all},
+		"NewExponentialBackoff, unknown":  {jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, MaxAttempts: all, Jitter: Jitter(7)}, never), all},
+		"ExponentialBackoff (no jitter)":  {ExponentialBackoff(base, maxDelay, all), all},
+		"ExponentialBackoff, 0 attempts":  {ExponentialBackoff(base, maxDelay, 0), DefaultMaxAttempts},
+		"NewExponentialBackoff, defaults": {jittered(ExponentialBackoffConfig{}, never), DefaultMaxAttempts},
 	}
-	for name, p := range policies {
+	for name, tc := range policies {
 		b, m := base, maxDelay
 		if name == "NewExponentialBackoff, defaults" {
 			b, m = 100*time.Millisecond, 30*time.Second
 		}
-		for _, attempt := range []int{0, 1, 2, 8, 9, 37, 64, 1024, 10000, math.MaxInt} {
-			retry, got := p.ShouldRetry(attempt, io.EOF)
+		for _, attempt := range []int{0, 1, 2, 3, 8, 9, 37, 64, 1024, 10000, math.MaxInt - 1, math.MaxInt} {
+			retry, got := tc.p.ShouldRetry(attempt, io.EOF)
+			if attempt >= tc.limit {
+				if retry || got != 0 {
+					t.Errorf("%s, attempt %d of %d: retry %v after %v, want no retry", name, attempt, tc.limit, retry, got)
+				}
+				continue
+			}
 			if want := backoffDelay(b, m, attempt); !retry || got != want {
 				t.Errorf("%s, attempt %d: retry %v after %v, want true after %v", name, attempt, retry, got, want)
 			}
@@ -88,11 +99,11 @@ func TestExponentialBackoff_JitterBounds(t *testing.T) {
 		"highest": func(n int64) int64 { return n - 1 },
 		"middle":  func(n int64) int64 { return n / 2 },
 	}
-	attempts := []int{0, 1, 2, 3, 8, 9, 10, 37, 63, 64, 1024, 10000, math.MaxInt}
+	attempts := []int{0, 1, 2, 3, 8, 9, 10, 37, 63, 64, 1024, 10000, math.MaxInt - 1}
 	for _, mode := range []Jitter{JitterFull, JitterEqual} {
 		for drawName, pick := range draws {
 			randN, count := fixedDraw(t, pick)
-			p := jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, Jitter: mode}, randN)
+			p := jittered(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, MaxAttempts: math.MaxInt, Jitter: mode}, randN)
 			for _, attempt := range attempts {
 				d := backoffDelay(base, maxDelay, attempt)
 				lo := time.Duration(0)
@@ -134,7 +145,7 @@ func TestExponentialBackoff_JitterAtAttempt10000(t *testing.T) {
 	const maxDelay = 2 * time.Second
 	for _, mode := range []Jitter{JitterNone, JitterFull, JitterEqual} {
 		randN, _ := fixedDraw(t, func(n int64) int64 { return n - 1 })
-		p := jittered(ExponentialBackoffConfig{BaseDelay: time.Millisecond, MaxDelay: maxDelay, Jitter: mode}, randN)
+		p := jittered(ExponentialBackoffConfig{BaseDelay: time.Millisecond, MaxDelay: maxDelay, MaxAttempts: math.MaxInt, Jitter: mode}, randN)
 		if retry, d := p.ShouldRetry(10000, io.EOF); !retry || d != maxDelay {
 			t.Errorf("jitter %d, attempt 10000: retry %v after %v, want true after %v", mode, retry, d, maxDelay)
 		}
@@ -196,7 +207,7 @@ func TestJitterDelay_Boundaries(t *testing.T) {
 func TestExponentialBackoff_JitterConcurrentUse(t *testing.T) {
 	const base, maxDelay = time.Millisecond, 50 * time.Millisecond
 	for _, mode := range []Jitter{JitterFull, JitterEqual} {
-		p := NewExponentialBackoff(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, Jitter: mode})
+		p := NewExponentialBackoff(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, MaxAttempts: math.MaxInt, Jitter: mode})
 		var wg sync.WaitGroup
 		for g := range 8 {
 			wg.Go(func() {

@@ -77,33 +77,35 @@ func TestRunGroup(t *testing.T) {
 		t.Fatal("Zero of an empty group is not closed")
 	}
 	g.Add(2)
-	z := g.Zero()
-	if g.Zero() != z {
-		t.Error("two waiters get different channels")
-	}
+	z, z2 := g.Zero(), g.Zero()
 	g.Done()
 	select {
 	case <-z:
+		t.Fatal("Zero closed with one left")
+	case <-z2:
 		t.Fatal("Zero closed with one left")
 	default:
 	}
 	g.Done()
 	<-z
+	<-z2
 	g.Wait()
 
 	var abandoned atomic.Int64
-	g.Add(2)
-	g.addShare()
-	g.addShare()
-	g.doneShare() // ends before the abandon: not counted
-	g.abandon(&abandoned)
-	g.abandon(&abandoned) // once
-	if n := abandoned.Load(); n != 1 {
-		t.Fatalf("abandoned = %d, want 1", n)
+	var total atomic.Uint64
+	s1, s2 := g.newShare(), g.newShare()
+	s1.done() // ends before the abandon: not counted
+	g.abandon(&abandoned, &total, false)
+	g.abandon(&abandoned, &total, false) // once
+	if n, tn := abandoned.Load(), total.Load(); n != 1 || tn != 1 {
+		t.Fatalf("abandoned = %d, total %d, want 1, 1", n, tn)
 	}
-	g.doneShare()
-	if n := abandoned.Load(); n != 0 {
-		t.Fatalf("abandoned = %d after the share ended, want 0", n)
+	// A share started after the abandon is not counted.
+	s3 := g.newShare()
+	s3.done()
+	s2.done()
+	if n, tn := abandoned.Load(), total.Load(); n != 0 || tn != 1 {
+		t.Fatalf("abandoned = %d, total %d after the share ended, want 0, 1", n, tn)
 	}
 	g.Wait()
 

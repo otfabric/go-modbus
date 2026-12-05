@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"runtime"
 	"runtime/debug"
 	"time"
 
@@ -80,12 +81,13 @@ func (ms *Server) call(name string, line func() string, fn func() error) error {
 // called it during the re-dial of the single connection (since v1.31.0).
 var ErrCallbackExited = protocol.ErrCallbackExited
 
-// reportRejected reports sock, the connection id closed for reason, to
-// ConnectionMetrics.OnConnectionRejected and then, unless a Shutdown was
-// called from it, to ServerConnectionMetrics, when ServerConfig.Metrics
-// implements them, through call: a method that does not return normally is
-// logged, and the server goes on as if it had returned.
-func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID, reason RejectReason) {
+// reportRejected reports sock, the connection id closed for reason (err,
+// when not nil, says why), to ConnectionMetrics.OnConnectionRejected and
+// then, unless a Shutdown was called from it, to ServerConnectionMetrics,
+// when ServerConfig.Metrics implements them, through call: a method that
+// does not return normally is logged, and the server goes on as if it had
+// returned.
+func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID, reason RejectReason, err error) {
 	addr := sock.RemoteAddr().String()
 	ms.reportRejectedAddr(addr, reason)
 	if share.released.Load() {
@@ -94,7 +96,7 @@ func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID
 	ms.reportServerConn(ServerConnectionEvent{
 		Kind: ServerConnectionRejected, ConnectionID: id,
 		RemoteAddr: addr, LocalAddr: addrString(sock.LocalAddr()),
-		RejectReason: reason,
+		RejectReason: reason, Err: err,
 	})
 }
 
@@ -125,20 +127,30 @@ func (ms *Server) reportRejectedAddr(addr string, reason RejectReason) {
 }
 
 // allowClient asks ServerConfig.AllowClient, through call, whether to serve an
-// accepted connection: true when it is not set, false when it does not return
-// normally.
-func (ms *Server) allowClient(sock net.Conn) bool {
-	if ms.conf.AllowClient == nil {
-		return true
-	}
-	allowed := false
-	_ = ms.call("ServerConfig.AllowClient", func() string {
-		return fmt.Sprintf("ServerConfig.AllowClient for %s did not return normally", sock.RemoteAddr())
-	}, func() error {
-		allowed = ms.conf.AllowClient.AllowClient(sock.RemoteAddr())
-		return nil
+// accepted connection (which is set): false when it does not return
+// normally. It waits for it at most ServerConfig.AllowClientTimeout: false,
+// with why matching ErrDecisionTimedOut, when it has not returned by then, and
+// the call, which goes on, is recorded in dec. One that ends its goroutine
+// (runtime.Goexit) ends the caller's too, as it did when it ran there.
+func (ms *Server) allowClient(sock net.Conn, dec *connDecisions) (allowed bool, why error) {
+	remote := sock.RemoteAddr()
+	ok := false
+	c, why := ms.allowHook.decide(func() {
+		_ = ms.call("ServerConfig.AllowClient", func() string {
+			return fmt.Sprintf("ServerConfig.AllowClient for %s did not return normally", remote)
+		}, func() error {
+			ok = ms.conf.AllowClient.AllowClient(remote)
+			return nil
+		})
 	})
-	return allowed
+	if why != nil {
+		dec.abandon(c)
+		return false, why
+	}
+	if c.exited {
+		runtime.Goexit()
+	}
+	return ok, nil
 }
 
 // reportOpened and reportClosed call ConnectionLifecycleMetrics.OnConnectionOpened

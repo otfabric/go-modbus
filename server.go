@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/otfabric/go-modbus/internal/goid"
+	"github.com/otfabric/go-modbus/internal/appframe"
 )
 
 // Modbus Role PEM OID (see R-21 of the MBAPS spec).
@@ -39,6 +39,10 @@ const defaultTLSHandshakeTimeout = 10 * time.Second
 
 // defaultStopTimeout is the default ServerConfig.StopTimeout.
 const defaultStopTimeout = 10 * time.Second
+
+// MaxStopTimeout is the largest ServerConfig.StopTimeout a server takes: a
+// larger one is a configuration error. Since v1.32.0.
+const MaxStopTimeout = 10 * time.Minute
 
 // ClientFilter decides whether the server serves a client, by its remote
 // address, before anything is read from the connection, on the connection's
@@ -82,11 +86,15 @@ type ServerConfig struct {
 	// AllowClient, when set, is asked about every tcp and tcp+tls connection
 	// the server admits, with the client's address: false closes it before
 	// anything is read from it, and ConnectionMetrics reports it as
-	// RejectNotAllowed. It runs on the connection's own goroutine, never on
-	// the goroutine that accepts connections, after the connection took its
-	// MaxClients slot and its MaxClientsPerHost count: a connection refused
-	// for a limit is not asked, and one AllowClient refuses holds its slot
-	// until AllowClient returns. While AllowClient blocks, the other
+	// RejectNotAllowed. It runs on a goroutine of its own that the
+	// connection's goroutine waits for at most AllowClientTimeout (since
+	// v1.32.0; up to v1.31.0 it ran on the connection's goroutine without a
+	// bound), never on the goroutine that accepts connections, after the
+	// connection took its MaxClients slot and its MaxClientsPerHost count: a
+	// connection refused for a limit is not asked, and one AllowClient
+	// refuses, or that it has not answered within AllowClientTimeout (the
+	// connection is then closed at once), holds its slot until AllowClient
+	// returns. While AllowClient blocks, the other
 	// connections are admitted and served; when the slots are all held by
 	// such connections, a new one is refused (RejectMaxClients), or replaces
 	// one (see MaxPendingPerHost and, on tcp+tls, MaxClients). Since v1.28.0
@@ -194,6 +202,16 @@ type ServerConfig struct {
 	// changed after NewServer returns. Setting it on a tcp server is a
 	// configuration error. A function serves as one through
 	// TLSConfigurerFunc. Since v1.24.0.
+	//
+	// The goroutine that reads a connection's requests runs none of the
+	// application's code (since v1.32.0): NewServer also returns a
+	// configuration error when the result sets Rand, which crypto/tls reads
+	// from Read to encrypt an alert it sends there with a TLS 1.2 CBC cipher
+	// suite (to a peer that sends a record it cannot decrypt, or asks for a
+	// renegotiation). crypto/rand is used, as without ConfigureTLS. Up to
+	// v1.31.0 a Rand that blocked held the reader, and the server no longer
+	// noticed the client leave. The other callbacks run during the
+	// handshake, on the connection's goroutine.
 	ConfigureTLS TLSConfigurer
 	// TLSHandshakeTimeout bounds the TLS handshake of a tcp+tls connection,
 	// from accept. Defaults to 10 s.
@@ -204,10 +222,33 @@ type ServerConfig struct {
 	// abandons what is left and counts it (AbandonedCallbacks). Shutdown
 	// waits until its context ends or StopTimeout passes, whichever comes
 	// first. Defaults to 10 s; a negative value is a configuration error.
-	// Since v1.31.0.
+	// Since v1.31.0. A value above MaxStopTimeout (10 min) is a
+	// configuration error (since v1.32.0).
 	StopTimeout time.Duration
-	Logger      Logger
-	Metrics     ServerMetrics
+	// AllowClientTimeout, AuthorizerTimeout and ConnectionAuthorizerTimeout
+	// bound each call of AllowClient, Authorizer and ConnectionAuthorizer,
+	// the server's decision hooks (since v1.32.0; up to v1.31.0 a hook that
+	// did not return held its connection without a bound of the server's).
+	// The hook runs on a goroutine of the library's, and the connection
+	// waits for it at most this long. A call that has not returned by then
+	// fails closed: AllowClient and ConnectionAuthorizer refuse the
+	// connection (RejectNotAllowed, RejectNotAuthorized), with an Err that
+	// matches ErrDecisionTimedOut in ServerConnectionMetrics; the Authorizer
+	// refuses the request with Server Device Failure, reported to
+	// AuthorizationDecisionMetrics as Failed with that error, and while
+	// that call still runs the connection's further requests are refused
+	// the same way without calling it. A decision that returns later is
+	// discarded and counted (DecisionStats.Late). The connection keeps its
+	// MaxClients slot (and its admission share) until every abandoned call
+	// of it has returned, and Stop and Shutdown count it in
+	// AbandonedCallbacks meanwhile. Server.DecisionStats counts the calls.
+	// Zero means DefaultDecisionTimeout (5 s); a negative value, or one above
+	// MaxDecisionTimeout (1 min), is a configuration error.
+	AllowClientTimeout          time.Duration
+	AuthorizerTimeout           time.Duration
+	ConnectionAuthorizerTimeout time.Duration
+	Logger                      Logger
+	Metrics                     ServerMetrics
 	// PDUTap, when set, receives the raw request and response PDUs of every
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
@@ -362,14 +403,26 @@ var ErrNoResponse = errors.New("modbus: no response")
 // The call stops the server as a call from any other goroutine does: it stops
 // accepting, cancels the context of every connection and closes the
 // listener and the client sockets. Then it waits for the server's goroutines,
-// the handlers running for other connections included, except the ones of the
-// connection it was called on (or the goroutine that reports the events of
-// the accept loop, for a ConnectionMetrics, ServerConnectionMetrics or
-// AcceptErrorMetrics method or a log entry of a refusal or a failed Accept).
-// Stop returns once they have
-// ended. Shutdown also returns when its context ends, and at once when that
+// the handlers running for other connections included, until at most one
+// connection (or the goroutine that reports the events of the accept loop,
+// for a ConnectionMetrics, ServerConnectionMetrics or AcceptErrorMetrics
+// method or a log entry of a refusal or a failed Accept) still runs: the one
+// it was called on. It leaves that one running and counts it in
+// AbandonedCallbacks until it returns (and in AbandonedCallbacksTotal).
+// Stop returns then, and within ServerConfig.StopTimeout in any case.
+// Shutdown also returns when its context ends, and at once when that
 // context is already done: Shutdown with the handler's own context, which the
 // shutdown cancels, returns context.Canceled without waiting.
+//
+// The server recognises such a call by the frame through which the library
+// called the application's code, not by the goroutine (since v1.32.0; up to
+// v1.31.0 it compared goroutine identifiers): it can tell that it was called
+// from a callback, not of which connection, nor of which server or client. A
+// Stop or Shutdown called from a callback of another server or of a client
+// therefore also leaves one of its connections running, counted, when one is
+// still in a callback. One called on a goroutine that a callback started and
+// waits for is not recognised: it waits for that callback, as for any other,
+// until StopTimeout.
 //
 // When the call returns, the listener and the client sockets are closed and
 // every other goroutine of the server has ended. The caller's connection is
@@ -382,7 +435,7 @@ var ErrNoResponse = errors.New("modbus: no response")
 // no further request of the connection is dispatched and its goroutines end;
 // they may still write log entries. A Stop on any other goroutine (go
 // srv.Stop() from a handler, say) waits for them too, and so for the handler
-// that started it to return.
+// that started it to return, until StopTimeout.
 type RequestHandler interface {
 	HandleCoils(ctx context.Context, req *CoilsRequest) (res []bool, err error)
 	HandleDiscreteInputs(ctx context.Context, req *DiscreteInputsRequest) (res []bool, err error)
@@ -575,6 +628,14 @@ type Server struct {
 	// still ran when a Shutdown gave up on them, until they end (see
 	// AbandonedCallbacks).
 	abandonedCallbacks atomic.Int64
+	// abandonedCallbacksTotal counts, since NewServer, the shares added to
+	// abandonedCallbacks.
+	abandonedCallbacksTotal atomic.Uint64
+
+	// allowHook, authHook and connAuthHook bound the calls of
+	// ServerConfig.AllowClient, ServerConfig.Authorizer and
+	// ServerConfig.ConnectionAuthorizer (see decisionHook).
+	allowHook, authHook, connAuthHook decisionHook
 }
 
 // serverRun groups what belongs to one Start..Stop cycle. Every goroutine of a
@@ -590,12 +651,6 @@ type serverRun struct {
 	// wg counts the accept loop, the client goroutines and the goroutine
 	// that delivers the events of the accept loop (log) of this cycle.
 	wg *runGroup
-	// goroutines maps the id of every goroutine of this cycle that runs the
-	// application's code (each connection's goroutine and its reader, the
-	// goroutine of log) to the share of wg it belongs to. The accept loop
-	// runs none. Shutdown looks its caller
-	// up here, so that it does not wait for itself. Guarded by Server.lock.
-	goroutines map[uint64]*runShare
 	// log takes the events of the accept loop to the application.
 	log acceptLog
 	// abandoned is set when a Shutdown of this cycle returned because its
@@ -605,49 +660,22 @@ type serverRun struct {
 
 // runShare is one count of serverRun.wg: one connection (its goroutine and
 // the goroutine that reads its requests), or the goroutine of serverRun.log.
+// Its fields other than wg are guarded by wg.mu.
 type runShare struct {
 	wg   *runGroup
 	once sync.Once
-	// released is set when a Shutdown called on one of the share's goroutines
-	// gave the count back, so that it would not wait for itself. The share's
-	// goroutines then make no further callback that the shutdown would not
-	// wait for: no request is dispatched and no response is written.
+	// released is set when a Shutdown called from a callback stopped waiting
+	// for the share, the one it leaves running (see Server.Shutdown): the
+	// share's goroutines then make no further callback that the shutdown
+	// did not wait for: no request is dispatched and no response is written.
 	released atomic.Bool
+	// abandoned is set when a Shutdown gave up on the share while it ran:
+	// it is counted in Server.AbandonedCallbacks until it ends.
+	abandoned bool
 }
 
 // done gives the share's count back to wg, once.
-func (s *runShare) done() { s.once.Do(s.wg.doneShare) }
-
-// release is done for a Shutdown called on one of the share's goroutines.
-func (s *runShare) release() {
-	s.released.Store(true)
-	s.done()
-}
-
-// join registers the calling goroutine with share, which is created (and
-// counted in run.wg by the caller) when nil, and returns share.
-func (ms *Server) join(run *serverRun, share *runShare) *runShare {
-	if share == nil {
-		share = &runShare{wg: run.wg}
-		run.wg.addShare()
-	}
-	id := goid.ID()
-	ms.lock.Lock()
-	if run.goroutines == nil {
-		run.goroutines = make(map[uint64]*runShare)
-	}
-	run.goroutines[id] = share
-	ms.lock.Unlock()
-	return share
-}
-
-// leave removes the calling goroutine from run.goroutines.
-func (ms *Server) leave(run *serverRun) {
-	id := goid.ID()
-	ms.lock.Lock()
-	delete(run.goroutines, id)
-	ms.lock.Unlock()
-}
+func (s *runShare) done() { s.once.Do(func() { s.wg.doneShare(s) }) }
 
 // NewServer returns a new modbus server for conf and reqHandler, or a
 // *ConfigurationError for a configuration it cannot use. It copies conf: a
@@ -703,6 +731,24 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	}
 	if ms.conf.StopTimeout == 0 {
 		ms.conf.StopTimeout = defaultStopTimeout
+	}
+	if ms.conf.StopTimeout > MaxStopTimeout {
+		return nil, newConfigurationError("StopTimeout", fmt.Sprintf("must not exceed MaxStopTimeout (%v)", MaxStopTimeout))
+	}
+	for _, h := range []struct {
+		hook  *decisionHook
+		field string
+		name  string
+		d     time.Duration
+	}{
+		{&ms.allowHook, "AllowClientTimeout", "ServerConfig.AllowClient", ms.conf.AllowClientTimeout},
+		{&ms.authHook, "AuthorizerTimeout", "RequestAuthorizer.AuthorizeRequest", ms.conf.AuthorizerTimeout},
+		{&ms.connAuthHook, "ConnectionAuthorizerTimeout", "ConnectionAuthorizer.AuthorizeConnection", ms.conf.ConnectionAuthorizerTimeout},
+	} {
+		if h.hook.bound, err = decisionTimeout(h.field, h.d); err != nil {
+			return nil, err
+		}
+		h.hook.name = h.name
 	}
 
 	switch serverType {
@@ -838,15 +884,19 @@ func (ms *Server) Start() (err error) {
 // one of its optional extensions), ServerConfig.AllowClient,
 // ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer, the Logger. It
-// then waits for every goroutine of the server except the ones of the
-// connection, or the goroutine that reports the events of the accept loop,
-// that it was called on (see
-// RequestHandler, "Stopping the server from a handler"). When ctx is already
+// then waits for the goroutines of the server until at most one connection,
+// or the goroutine that reports the events of the accept loop, still runs
+// (the one it was called on), and leaves that one running, counted in
+// AbandonedCallbacks (see RequestHandler, "Stopping the server from a
+// handler"). When ctx is already
 // done once the listener and the client sockets are closed, as the context a
 // handler received is (the shutdown cancels it), such a call returns ctx.Err()
 // without waiting.
 func (ms *Server) Shutdown(ctx context.Context) error {
-	caller := goid.ID()
+	// Called from a callback the library made (of this server, or of
+	// another server or client): it must not wait for the goroutine it runs
+	// on. Which one it cannot tell (see package appframe).
+	inside := appframe.Inside()
 	ms.lock.Lock()
 	if !ms.started {
 		ms.lock.Unlock()
@@ -858,19 +908,15 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 
 	listenErr := run.listener.Close()
 	socks := slices.Clone(ms.tcpClients)
-	own := run.goroutines[caller]
 	ms.lock.Unlock()
 
 	// The sockets are closed outside the lock: the close of a TLS connection
 	// writes close_notify, which waits for a peer that does not read.
 	closing := closeClients(socks)
 
-	if own != nil {
-		// Called from the application's code on one of the cycle's goroutines:
-		// do not wait for it.
-		own.release()
+	if inside {
 		if err := ctx.Err(); err != nil {
-			ms.abandon(run, closing)
+			ms.abandon(run, closing, false)
 			return err
 		}
 	}
@@ -880,19 +926,31 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	// StopTimeout passes first, what is left of the cycle is the
 	// application's code that ignored the stop, each on its own goroutine,
 	// and nothing of the library beside it (C11).
+	//
+	// Called from a callback, Shutdown waits until at most one share of the
+	// cycle runs (its caller's, when it was called from one of this
+	// server's callbacks), and leaves that one running, counted.
 	bound := time.NewTimer(ms.conf.StopTimeout)
 	defer bound.Stop()
 	closed := func() <-chan struct{} { return closing.done }
-	for _, ended := range []func() <-chan struct{}{closed, run.wg.Zero} {
+	drained := run.wg.Zero
+	if inside {
+		drained = run.wg.AtMostOneShare
+	}
+	for _, ended := range []func() <-chan struct{}{closed, drained} {
 		select {
 		case <-ended():
 		case <-ctx.Done():
-			ms.abandon(run, closing)
+			ms.abandon(run, closing, false)
 			return ctx.Err()
 		case <-bound.C:
-			ms.abandon(run, closing)
+			ms.abandon(run, closing, false)
 			return &stopTimeoutError{bound: ms.conf.StopTimeout}
 		}
+	}
+	if inside {
+		// The share left running, if any, makes no further callback.
+		ms.abandon(run, closing, true)
 	}
 	return listenErr
 }
@@ -907,13 +965,15 @@ func (e *stopTimeoutError) Error() string {
 
 func (e *stopTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
-// abandon is what a Shutdown does when its context ended before the cycle
-// did: nothing more is delivered for run, the closes still running are
-// abandoned, and the callbacks still running are counted in
-// abandonedCallbacks until they return.
-func (ms *Server) abandon(run *serverRun, closing *clientsClosing) {
+// abandon is what a Shutdown does when its context ended or StopTimeout
+// passed before the cycle did, or what a Shutdown called from a callback
+// does once at most one share runs: nothing more is delivered for run, the
+// closes still running are abandoned, and the callbacks still running are
+// counted in abandonedCallbacks until they return, and in
+// abandonedCallbacksTotal. With release they make no further callback.
+func (ms *Server) abandon(run *serverRun, closing *clientsClosing, release bool) {
 	run.abandoned.Store(true)
-	run.wg.abandon(&ms.abandonedCallbacks)
+	run.wg.abandon(&ms.abandonedCallbacks, &ms.abandonedCallbacksTotal, release)
 	ms.abandonCloses(closing)
 }
 
@@ -930,16 +990,28 @@ func (ms *Server) EventsDropped() uint64 {
 }
 
 // AbandonedCallbacks returns how many of the application's callbacks are
-// still running that a Shutdown or Stop stopped waiting for because its
-// context ended or ServerConfig.StopTimeout passed (since v1.31.0): those of a connection (its RequestHandler, ServerMetrics,
+// still running that a Shutdown or Stop stopped waiting for: because its
+// context ended or ServerConfig.StopTimeout passed (since v1.31.0), or
+// because it was called from a callback (since v1.32.0: it then leaves one
+// connection running, see RequestHandler, "Stopping the server from a
+// handler"). Those of a connection (its RequestHandler, ServerMetrics,
 // Authorizer, AllowClient, a Logger entry, …) count one per connection, and
 // the delivery of the accept loop's events (ConnectionMetrics,
 // AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is
 // taken off when it returns, also after the server was started again. No
 // goroutine of the library runs beside them: each runs on its connection's
 // goroutine, or on the goroutine that delivered the event. Since v1.29.0.
+// AbandonedCallbacksTotal counts them cumulatively.
 func (ms *Server) AbandonedCallbacks() int {
 	return int(ms.abandonedCallbacks.Load())
+}
+
+// AbandonedCallbacksTotal returns how many callbacks a Shutdown or Stop
+// stopped waiting for since NewServer, as AbandonedCallbacks counts them,
+// whether or not they have returned since. It never decreases. Since
+// v1.32.0.
+func (ms *Server) AbandonedCallbacksTotal() uint64 {
+	return ms.abandonedCallbacksTotal.Load()
 }
 
 // clientsClosing is the close of the client sockets Shutdown found.
@@ -1036,10 +1108,10 @@ func (ms *Server) Addr() net.Addr {
 // (ServerMetrics or one of its optional extensions),
 // ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer or the Logger,
-// Stop returns once every other goroutine of the server has ended; it does
-// not wait for the connection, or the goroutine that reports the events of
-// the accept loop, it was called on (see
-// RequestHandler).
+// Stop returns once at most one connection, or the goroutine that reports
+// the events of the accept loop, still runs: the one it was called on, which
+// it leaves running, counted in AbandonedCallbacks (see RequestHandler,
+// "Stopping the server from a handler").
 func (ms *Server) Stop() error {
 	return ms.Shutdown(context.Background())
 }

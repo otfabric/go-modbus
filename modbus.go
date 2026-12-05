@@ -125,12 +125,14 @@ var (
 	// callback of Config.ConfigureTLS or the signer of TLSClientCert, during
 	// a dial or an exchange of the same client. Such a request would wait
 	// for the connection its caller is establishing or using; it fails at
-	// once instead. The client recognises it when it is made on the
-	// goroutine the client runs that code on, or with a context derived from
-	// the one the client passed to it (the Dialer's ctx, or
-	// tls.CertificateRequestInfo.Context() in GetClientCertificate). One it
-	// cannot recognise waits within its own context, and for a re-dial at
-	// most Config.DialTimeout. Since v1.29.0.
+	// once instead. The client recognises it when it is made with a context
+	// derived from the one the client passed to that code (the Dialer's ctx,
+	// or tls.CertificateRequestInfo.Context() in GetClientCertificate). One
+	// it cannot recognise waits within its own context, and the request it
+	// runs in ends at its own bound (Config.DialTimeout for a dial, the
+	// connection's deadline plus 100 ms for a method of the connection) and
+	// gives the turn up. Since v1.29.0; from v1.29.0 to v1.31.0 the client
+	// also recognised the goroutine it ran that code on, by goroutine ID.
 	ErrReentrantRequest = protocol.ErrReentrantRequest
 	// ErrOutcomeUnknown is matched (errors.Is) by the error of a request
 	// whose write the client abandoned while it was still in flight: a

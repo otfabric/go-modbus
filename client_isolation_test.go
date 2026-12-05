@@ -628,12 +628,18 @@ func TestClientC2_RequestFromAnObserver(t *testing.T) {
 }
 
 // C2: a request made from the client's own transport code while the client
-// waits for it, on the same client, fails at once: from the Dialer of a
-// re-dial with the context it received, or with another one on the same
-// goroutine, and from a method of the connection the Dialer returned. Up to
-// v1.28.0 it waited for the connection its caller was establishing or using
-// until its context ended.
-func TestClientC2_RequestFromTransportCodeFailsAtOnce(t *testing.T) {
+// waits for it, on the same client, does not wait without a bound. From the
+// Dialer of a re-dial with the context it received it fails at once with
+// ErrReentrantRequest. With another context, on the Dialer's goroutine or in
+// a method of the connection the Dialer returned, it is not recognised (since
+// v1.32.0 the library does not identify goroutines): it waits for the turn
+// within its own context, the request it runs in ends at its own bound and
+// gives the turn up, the nested one then gets an answer (a connection of its
+// own, or the error of the dial it runs in) within its context, and the
+// client serves the next request. Up to v1.28.0 every one of them waited
+// for the connection its caller was establishing or using until its context
+// ended; from v1.29.0 to v1.31.0 the last two failed at once.
+func TestClientC2_RequestFromTransportCode(t *testing.T) {
 	type result struct {
 		err  error
 		took time.Duration
@@ -643,13 +649,26 @@ func TestClientC2_RequestFromTransportCodeFailsAtOnce(t *testing.T) {
 		_, err := c.ReadHoldingRegisters(ctx, 1, 0, 2)
 		return result{err, time.Since(start)}
 	}
-	check := func(t *testing.T, what string, r *result) {
+	// nestedTimeout is the context of a nested request made with a context of
+	// its own: longer than the request it runs in, which therefore ends
+	// first, at its own bound, and lets the nested one have the turn.
+	const nestedTimeout = 3 * isoTimeout
+	check := func(t *testing.T, what string, r *result, outer error, ownCtx bool) {
 		t.Helper()
-		if r == nil {
-			t.Fatalf("%s: no nested request was made", what)
+		if !ownCtx {
+			if !errors.Is(r.err, ErrReentrantRequest) || r.took != 0 {
+				t.Errorf("%s: %v after %v, want ErrReentrantRequest at once", what, r.err, r.took)
+			}
+			if outer != nil {
+				t.Errorf("the request that re-dialled: %v", outer)
+			}
+			return
 		}
-		if r.err == nil || r.took != 0 {
-			t.Errorf("%s: %v after %v, want an error at once", what, r.err, r.took)
+		if !errors.Is(outer, ErrRequestTimedOut) {
+			t.Errorf("the request it ran in: %v, want ErrRequestTimedOut", outer)
+		}
+		if r.took == 0 || r.took > nestedTimeout {
+			t.Errorf("%s: %v after %v, want an answer after the request it ran in ended, within its own context (%v)", what, r.err, r.took, nestedTimeout)
 		}
 	}
 	for _, tc := range []struct {
@@ -661,17 +680,16 @@ func TestClientC2_RequestFromTransportCodeFailsAtOnce(t *testing.T) {
 		t.Run("Dialer/"+tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var c *Client
-				var got *result
+				got := make(chan result, 1)
 				d := &isoDialer{}
 				d.dial = func(ctx context.Context, n int) (net.Conn, error) {
 					if n == 1 {
 						if tc.ownCtx {
 							var cancel context.CancelFunc
-							ctx, cancel = context.WithTimeout(context.Background(), isoTimeout)
+							ctx, cancel = context.WithTimeout(context.Background(), nestedTimeout)
 							defer cancel()
 						}
-						r := nestedRead(c, ctx)
-						got = &r
+						got <- nestedRead(c, ctx)
 					}
 					return nil, nil
 				}
@@ -679,17 +697,20 @@ func TestClientC2_RequestFromTransportCodeFailsAtOnce(t *testing.T) {
 				d.drop(0)
 				synctest.Wait()
 				_, _ = isoRead(c)
+				_, outer := isoRead(c)
+				r := <-got
+				synctest.Wait()
+				check(t, "request from the Dialer", &r, outer, tc.ownCtx)
 				if _, err := isoRead(c); err != nil {
-					t.Errorf("the request that re-dialled: %v", err)
+					t.Errorf("the next request: %v", err)
 				}
-				check(t, "request from the Dialer", got)
 			})
 		})
 	}
 	t.Run("connection", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var c *Client
-			var got *result
+			got := make(chan result, 1)
 			var armed atomic.Bool
 			d := &isoDialer{}
 			d.dial = func(_ context.Context, n int) (net.Conn, error) {
@@ -697,19 +718,21 @@ func TestClientC2_RequestFromTransportCodeFailsAtOnce(t *testing.T) {
 				go isoDevice(peer, nil)
 				return &writeHookConn{Conn: conn, onWrite: func() {
 					if armed.CompareAndSwap(true, false) {
-						ctx, cancel := context.WithTimeout(context.Background(), isoTimeout)
+						ctx, cancel := context.WithTimeout(context.Background(), nestedTimeout)
 						defer cancel()
-						r := nestedRead(c, ctx)
-						got = &r
+						got <- nestedRead(c, ctx)
 					}
 				}}, nil
 			}
 			c = isoClient(t, Config{Dialer: d.Dial})
 			armed.Store(true)
+			_, outer := isoRead(c)
+			r := <-got
+			synctest.Wait()
+			check(t, "request from net.Conn.Write", &r, outer, true)
 			if _, err := isoRead(c); err != nil {
-				t.Errorf("the request whose Write made another: %v", err)
+				t.Errorf("the next request: %v", err)
 			}
-			check(t, "request from net.Conn.Write", got)
 		})
 	})
 }

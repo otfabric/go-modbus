@@ -315,8 +315,7 @@ func TestServerTLSHandshake_ReplacedBeforeContext(t *testing.T) {
 	defer func() { _ = c2.Close() }()
 	sc := &serverConn{conn: c1, evicted: true, lingering: true}
 	ms.evictedHandshakes = 1
-	run.wg.Add(1)
-	ms.handleTCPClient(run, c1, 9, sc)
+	ms.handleTCPClient(run, run.wg.newShare(), c1, 9, sc)
 	if ms.evictedHandshakes != 0 {
 		t.Errorf("evicted handshakes counted = %d after the goroutine ended, want 0", ms.evictedHandshakes)
 	}

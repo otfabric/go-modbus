@@ -558,8 +558,7 @@ func TestHandlerContextCause_ClosedBeforeContext(t *testing.T) {
 	sc.closed.Store(true)
 	ms.tcpClients, ms.tlsPending = []net.Conn{c1}, []net.Conn{c1}
 	ms.conns = map[ConnectionID]*serverConn{7: sc}
-	run.wg.Add(1)
-	ms.handleTCPClient(run, c1, 7, sc)
+	ms.handleTCPClient(run, run.wg.newShare(), c1, 7, sc)
 	if called.Load() {
 		t.Error("a TLS callback or the authorizer ran for a closed connection")
 	}

@@ -12,8 +12,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/otfabric/go-modbus/internal/goid"
 )
 
 // Row C11 of the concurrency matrix of otfabric/engineering (TESTING.md),
@@ -94,7 +92,7 @@ func TestServerC11_ShutdownLeavesOnlyTheAbandonedHandler(t *testing.T) {
 		release := make(chan struct{})
 		var handlerID atomic.Uint64
 		h := &fnHandler{holding: func(*HoldingRegistersRequest) ([]uint16, error) {
-			if handlerID.CompareAndSwap(0, goid.ID()) {
+			if handlerID.CompareAndSwap(0, testGoroutineID()) {
 				<-release // ignores the stop
 			}
 			return []uint16{1}, nil
@@ -143,7 +141,7 @@ func TestServerC11_ShutdownLeavesOnlyTheAbandonedObserver(t *testing.T) {
 		before := chaosGoroutines()
 		var observerID atomic.Uint64
 		m := newAdmissionMetrics()
-		m.onWait = func() { observerID.CompareAndSwap(0, goid.ID()) }
+		m.onWait = func() { observerID.CompareAndSwap(0, testGoroutineID()) }
 		ms, ln := startPipeServer(t, holdingOne(), func(c *ServerConfig) {
 			c.MaxClients = 1
 			c.Metrics = m

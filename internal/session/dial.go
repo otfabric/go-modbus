@@ -30,9 +30,8 @@ type dialOutcome[Req, Res any] struct {
 // orphan has returned. A dial that ends its goroutine (runtime.Goexit) fails
 // with ErrCallbackExited.
 //
-// The dial's goroutine is registered with g while it runs, so that a request
-// made from it fails with ErrReentrantRequest, and its context is marked for
-// the same reason (see Gate).
+// The dial's context is marked, so that a request made with it fails with
+// ErrReentrantRequest (see Gate).
 func boundedDial[Req, Res any](ctx context.Context, g *Gate, bound time.Duration, stop <-chan struct{},
 	dial func(context.Context) (Transport[Req, Res], error), o observer, origin ConnOrigin, pooled bool,
 	orphan func(dialOutcome[Req, Res])) (dialOutcome[Req, Res], error) {
@@ -47,8 +46,6 @@ func boundedDial[Req, Res any](ctx context.Context, g *Gate, bound time.Duration
 		dctx = g.mark(ctx)
 	}
 	go func() {
-		release := g.HoldGoroutine()
-		defer release()
 		r := dialOutcome[Req, Res]{err: fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited)}
 		defer func() {
 			select {

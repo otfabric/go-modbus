@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/otfabric/go-modbus/internal/goid"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -38,11 +37,8 @@ type Pool[Req any, Res any] struct {
 	dial     func(ctx context.Context) (Transport[Req, Res], error)
 	// observe is told what happens to the pool's connections.
 	observe observer
-	// gate is the client's (see Gate); nil for a pool of its own. track: a
-	// request registers its goroutine with gate while it holds a slot (see
-	// Config.AppTransport).
-	gate  *Gate
-	track bool
+	// gate is the client's (see Gate); nil for a pool of its own.
+	gate *Gate
 	// dialBound bounds how long a caller waits for a dial (see boundedDial),
 	// besides its context; zero: no bound of its own.
 	dialBound time.Duration
@@ -145,33 +141,22 @@ func (p *Pool[Req, Res]) acquire(ctx context.Context) (Transport[Req, Res], erro
 
 // acquireConn is acquire that also returns the connection's identifier.
 func (p *Pool[Req, Res]) acquireConn(ctx context.Context) (Transport[Req, Res], uint64, error) {
-	t, id, unhold, err := p.acquireHeld(ctx)
-	if err == nil {
-		unhold()
-	}
-	return t, id, err
+	return p.acquireHeld(ctx)
 }
 
-// acquireHeld is acquireConn for a request of the engine. A caller that runs
-// the client's transport code for a request (see Gate) gets
-// ErrReentrantRequest rather than wait for a slot. With track set, the caller's
-// goroutine is registered with the gate from the moment it has a slot (the
-// dial runs the application's code) until it calls unhold, once it has
-// released or discarded the connection.
-func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res], id uint64, unhold func(), err error) {
+// acquireHeld is acquireConn for a request of the engine: it also stops
+// waiting for a slot once the engine's Close begins (stop).
+func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res], id uint64, err error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
-		return nil, 0, nil, errPoolClosed
+		return nil, 0, errPoolClosed
 	}
 
 	select {
 	case <-p.slots:
 	default:
-		if p.gate.reentrant() {
-			return nil, 0, nil, protocol.ErrReentrantRequest
-		}
 		// The pool is at capacity: wait for a slot, the pool's close, the
 		// start of the engine's Close, or the end of ctx. A slot is held by
 		// a request for at most its exchange, which the transport bounds,
@@ -180,24 +165,17 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 		select {
 		case <-p.slots:
 		case <-p.done:
-			return nil, 0, nil, errPoolClosed
+			return nil, 0, errPoolClosed
 		case <-p.stop:
-			return nil, 0, nil, errPoolClosed
+			return nil, 0, errPoolClosed
 		case <-ctx.Done():
-			return nil, 0, nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 	}
 
-	unhold = nop
-	if p.track {
-		gid := goid.ID()
-		p.gate.hold(gid)
-		unhold = func() { p.gate.release(gid) }
-	}
-	fail := func(err error) (Transport[Req, Res], uint64, func(), error) {
-		unhold()
+	fail := func(err error) (Transport[Req, Res], uint64, error) {
 		p.slots <- struct{}{}
-		return nil, 0, nil, err
+		return nil, 0, err
 	}
 
 	p.mu.Lock()
@@ -210,7 +188,7 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 		p.idle = p.idle[1:]
 		p.inUse[c.t] = &connUse{meta: c.meta}
 		p.mu.Unlock()
-		return c.t, c.meta.id, unhold, nil
+		return c.t, c.meta.id, nil
 	}
 	p.mu.Unlock()
 
@@ -246,7 +224,7 @@ func (p *Pool[Req, Res]) acquireHeld(ctx context.Context) (t Transport[Req, Res]
 	}
 	p.inUse[t] = &connUse{meta: meta}
 	p.mu.Unlock()
-	return t, meta.id, unhold, nil
+	return t, meta.id, nil
 }
 
 // closeOrphan closes what a dial no request waits for any more brought, on
@@ -265,10 +243,6 @@ func closeOrphan[Req, Res any](r dialOutcome[Req, Res], o observer, pooled bool)
 	_ = r.t.Close()
 	o.closed(context.Background(), r.meta, pooled)
 }
-
-// nop is the unhold of acquireHeld without track: a function literal there
-// would be allocated on every request, the method being generic.
-func nop() {}
 
 // release returns a healthy transport to the idle pool, or closes it if the pool
 // is closed or the transport was not handed out by acquire.

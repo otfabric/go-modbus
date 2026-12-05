@@ -99,6 +99,10 @@ func TestServerC4_StopBoundedWhileHandlerIgnoresTheStop(t *testing.T) {
 					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "StopTimeout") {
 						t.Errorf("%s = %v, want context.DeadlineExceeded at StopTimeout", name, err)
 					}
+					// A Stop from a handler counts that handler too while it
+					// runs (since v1.32.0 the server does not tell which
+					// goroutine calls it): it returns now.
+					synctest.Wait()
 					if n := ms.AbandonedCallbacks(); n != 1 {
 						t.Errorf("AbandonedCallbacks = %d, want 1 (the handler that ignores the stop)", n)
 					}

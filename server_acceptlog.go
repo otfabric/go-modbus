@@ -130,8 +130,7 @@ func (ms *Server) acceptEventf(run *serverRun, ev acceptEvent, format string, ar
 	if start {
 		// The accept loop holds a count of run.wg: this Add cannot race
 		// with a Wait that has seen it at zero.
-		run.wg.Add(1)
-		go ms.writeAcceptLog(run)
+		go ms.writeAcceptLog(run, run.wg.newShare())
 	}
 }
 
@@ -145,11 +144,9 @@ func (run *serverRun) stopped(share *runShare) bool {
 // writeAcceptLog delivers the events of run.log until there are none, as a
 // goroutine of run. A callback that does not return normally ends the
 // goroutine; the events left are then delivered by a new one.
-func (ms *Server) writeAcceptLog(run *serverRun) {
-	share := ms.join(run, nil)
+func (ms *Server) writeAcceptLog(run *serverRun, share *runShare) {
 	l := &run.log
 	defer func() {
-		ms.leave(run)
 		stopped := run.stopped(share)
 		l.mu.Lock()
 		restart := !stopped && (len(l.events) > 0 || l.dropped > 0)
@@ -164,8 +161,7 @@ func (ms *Server) writeAcceptLog(run *serverRun) {
 		l.mu.Unlock()
 		if restart {
 			// This goroutine still holds its count of run.wg.
-			run.wg.Add(1)
-			go ms.writeAcceptLog(run)
+			go ms.writeAcceptLog(run, run.wg.newShare())
 		}
 		share.done()
 	}()

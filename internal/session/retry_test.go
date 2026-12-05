@@ -163,7 +163,7 @@ func TestExponentialBackoff_ZeroMaxDelayUsesDefault(t *testing.T) {
 	policy := NewExponentialBackoff(ExponentialBackoffConfig{
 		BaseDelay:   100 * time.Millisecond,
 		MaxDelay:    0, // should default to 30s
-		MaxAttempts: 0, // unlimited so we can test high attempt
+		MaxAttempts: 20,
 	})
 	// Use high attempt so computed delay would exceed 30s; should cap at default 30s.
 	_, delay := policy.ShouldRetry(15, io.EOF)
@@ -178,7 +178,7 @@ func TestExponentialBackoff_ZeroMaxDelayUsesDefault(t *testing.T) {
 // MaxDelay like any other past the cap.
 func TestExponentialBackoff_DelayIsCappedForEveryAttempt(t *testing.T) {
 	const base, maxDelay = 100 * time.Millisecond, 30 * time.Second
-	policy := NewExponentialBackoff(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay})
+	policy := NewExponentialBackoff(ExponentialBackoffConfig{BaseDelay: base, MaxDelay: maxDelay, MaxAttempts: math.MaxInt})
 	cases := []struct {
 		attempt int
 		want    time.Duration
@@ -197,7 +197,7 @@ func TestExponentialBackoff_DelayIsCappedForEveryAttempt(t *testing.T) {
 		{1024, maxDelay}, // 2^1024 is +Inf
 		{10000, maxDelay},
 		{math.MaxInt32, maxDelay},
-		{math.MaxInt, maxDelay},
+		{math.MaxInt - 1, maxDelay},
 	}
 	for _, tc := range cases {
 		retry, delay := policy.ShouldRetry(tc.attempt, io.EOF)

@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/apperr"
@@ -88,29 +89,52 @@ type connMeta struct {
 }
 
 // observer reports to Config.Connections; a nil observer reports nothing.
-type observer = *reporter
+type observer = *Reporter
 
-// reporter delivers the events of Config.Connections in the order they
+// Reporter delivers the events of Config.Connections in the order they
 // happened, across the goroutines that cause them, on a goroutine of its own
 // (a lane): the goroutines that cause them (a request, Open, Close, a
 // re-dial) only queue them, and never deliver another's. So the events of one
 // connection (dialled, then discarded or closed) never overtake each other,
 // and an observer that blocks holds that goroutine and nothing else: no
 // request, no Close. At most deferred.Limit events wait; the others are
-// dropped and counted (onDrop). Since v1.31.0: up to v1.30.0 the request that
+// dropped and counted. Since v1.31.0: up to v1.30.0 the request that
 // caused an event delivered the queue once it had let its connection go, the
 // events of other requests included.
-type reporter struct {
+//
+// A client makes one Reporter and gives it to the engine of every Open
+// (Config.Reporter), so that one goroutine delivers across Open and Close,
+// one event at a time (since v1.32.0: up to v1.31.0 each engine had its
+// own).
+type Reporter struct {
 	fn   func(ConnEvent)
 	lane *lane.Lane
 }
 
-// newObserver returns an observer that reports to fn, nil when fn is nil.
-func newObserver(fn func(ConnEvent), onDrop func(n int)) observer {
+// NewReporter returns a Reporter that reports to fn on l, nil when fn is
+// nil.
+func NewReporter(fn func(ConnEvent), l *lane.Lane) *Reporter {
 	if fn == nil {
 		return nil
 	}
-	return &reporter{fn: fn, lane: lane.New(deferred.Limit, onDrop)}
+	return &Reporter{fn: fn, lane: l}
+}
+
+// Lane returns the lane of r, nil for a nil r.
+func (r *Reporter) Lane() *lane.Lane {
+	if r == nil {
+		return nil
+	}
+	return r.lane
+}
+
+// newObserver returns an observer that reports to fn on a lane of its own,
+// counting what it drops in dropped, nil when fn is nil.
+func newObserver(fn func(ConnEvent), dropped *atomic.Uint64, onDrop func(n int)) observer {
+	if fn == nil {
+		return nil
+	}
+	return NewReporter(fn, lane.New(deferred.Limit, dropped, onDrop))
 }
 
 func (o observer) report(_ context.Context, ev ConnEvent) {
