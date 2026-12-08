@@ -296,9 +296,13 @@ func TestChaosRegressionHandlerContextCancelledOnDisconnect(t *testing.T) {
 		defer close(release)
 		dev.setHook(chaosBlockingHook(entered, cancelled, release))
 		srv := chaosStartServer(t, kind, dev, nil)
-		// Without a RetryPolicy and with a long timeout, so that it is Close that
-		// ends the request.
-		client := chaosOpenClient(t, chaosClientConfig(t, kind, srv.port(), chaosModeSingle, 10*time.Second, nil))
+		// Without a RetryPolicy, so that it is Close that ends the request. Close
+		// gives the request in flight up to Config.Timeout to finish before it
+		// closes the connection under it (since v1.31.0), so the timeout is kept
+		// short: the handler blocks, and whether the request's own deadline or
+		// the drain's ends it first, it fails with ErrClientNotOpen once Close
+		// drains.
+		client := chaosOpenClient(t, chaosClientConfig(t, kind, srv.port(), chaosModeSingle, time.Second, nil))
 
 		done := make(chan error, 1)
 		go func() {
