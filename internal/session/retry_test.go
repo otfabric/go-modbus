@@ -196,7 +196,7 @@ func TestExponentialBackoff_DelayIsCappedForEveryAttempt(t *testing.T) {
 		{1023, maxDelay}, // 2^1023 is the largest finite power of two
 		{1024, maxDelay}, // 2^1024 is +Inf
 		{10000, maxDelay},
-		{math.MaxInt32, maxDelay},
+		{math.MaxInt32 - 1, maxDelay}, // below MaxAttempts on 32 bits too, where MaxInt is MaxInt32
 		{math.MaxInt - 1, maxDelay},
 	}
 	for _, tc := range cases {
