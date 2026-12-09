@@ -182,3 +182,37 @@ func TestRTUServerConfiguration(t *testing.T) {
 		t.Fatal("a port that does not open started")
 	}
 }
+
+// fifoRegisters also answers Read FIFO Queue (24): a queue of three values at address 4.
+type fifoRegisters struct{ unitOneRegisters }
+
+func (*fifoRegisters) HandleReadFIFOQueue(_ context.Context, req *FIFOQueueRequest) ([]uint16, error) {
+	if req.UnitID != 1 {
+		return nil, ErrNoResponse
+	}
+	return []uint16{7, 8, 9}, nil
+}
+
+// A function whose answer carries a two-byte count (Read FIFO Queue) crosses the line both ways.
+func TestRTUServerAnswersReadFIFOQueue(t *testing.T) {
+	rtuLine(t)
+	srv, err := NewServer(&ServerConfig{URL: "rtu:///dev/server", Speed: 115200}, &fifoRegisters{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Stop() }()
+	cl, err := New(Config{URL: "rtu:///dev/client", Speed: 115200, Timeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cl.Close() }()
+	if v, err := cl.ReadFIFOQueue(context.Background(), 1, 4); err != nil || len(v) != 3 || v[2] != 9 {
+		t.Fatalf("%v %v", v, err)
+	}
+}
