@@ -49,7 +49,7 @@ transport type and the address using the `<scheme>://<address>` format.
 
 | Scheme | Transport | Client | Server |
 |---|---|---|---|
-| `rtu://<device>` | Modbus RTU over serial | ✓ | — |
+| `rtu://<device>` | Modbus RTU over serial | ✓ | ✓ |
 | `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | — |
 | `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | — |
 | `ascii://<device>` | Modbus ASCII over serial | ✓ | — |
@@ -1324,7 +1324,8 @@ is offered for Restart Communications Option (0x0001) or Change ASCII Input Deli
 
 ```go
 type ServerConfig struct {
-    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802"
+    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802",
+    // or the serial port an rtu:// server is a slave on: "rtu:///dev/ttyUSB0"
     URL string
 
     // Timeout is the idle session timeout: a connection on which no complete
@@ -1516,6 +1517,21 @@ discusses how to choose them.
 // As ServerConfig.MaxPendingPerHost: no source has a share (since v1.28.0).
 const UnlimitedPendingPerHost = ^uint(0)
 ```
+
+**An `rtu://` server** is one slave on a serial line. `Speed` (default 19200),
+`DataBits` (default 8), `Parity` (default even), `StopBits` (default 1),
+`SerialFlowControl`, `SerialRS485` and `SerialVerifySettings` set its port as
+the client's fields of the same names do; `Timeout` (default 1 s) bounds how
+long the rest of a frame may take once its first byte arrived. The server reads
+each request by the length its frame says (a function this library does not
+serve ends at the line's silence, t3.5), drops a frame whose CRC does not match
+with what follows it until the line is silent, serves each request in turn and
+writes its answer, except to a broadcast (unit id 0), whose writes it serves
+without answering. Every unit id reaches the handler: a handler returns
+`ErrNoResponse` for a unit it does not serve, as a slave stays silent for
+another slave's requests. `MaxClients`, the per-host limits, `AllowClient` and
+the TLS settings do not apply to it; `ConnectionAuthorizer` and `ConfigureTLS`
+are configuration errors.
 
 ### 3.2 Lifecycle
 

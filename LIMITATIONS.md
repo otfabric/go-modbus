@@ -28,10 +28,13 @@ What it implements, function by function, is in
   [INTEROPERABILITY.md](INTEROPERABILITY.md).
 - Both directions on Modbus TCP. The client only on Modbus UDP (j2mod,
   modbus4j) and RTU over TCP (j2mod, jsmodbus, modbus-esp8266, modbus4j):
-  the server has Modbus TCP only.
-- TLS, RTU and ASCII on a serial line, RTU over UDP and ASCII over TCP are
-  covered by this repository's own tests, not by an independent
-  implementation.
+  the server has Modbus TCP, TLS and RTU on a serial line, and serves no
+  RTU over TCP or UDP and no ASCII.
+- TLS, RTU and ASCII on a serial line (the RTU server too), RTU over UDP and
+  ASCII over TCP are covered by this repository's own tests, not by an
+  independent implementation in this repository's CI. The RTU server is also
+  driven by pymodbus as master on a user-space serial line by its first
+  consumer.
 - No pinned reference server serves FC12, so the client's check of its byte
   count (at most 70) is covered by this repository's tests only. That the
   server closes the connection after it answers a PDU length error with

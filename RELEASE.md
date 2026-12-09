@@ -10,6 +10,7 @@ Minor release: the serial transports take the serial line's flow control and RS-
 ### Added
 
 - `Config.SerialFlowControl` and `Config.SerialRS485` (and the same fields of `TransportConfig`): go-serial's `Config.FlowControl` and `Config.RS485` for the port of `rtu` and `ascii`. `New` refuses a flow control go-serial does not name, RTS/CTS on an RS-485 line and an RTS delay out of go-serial's range with a `*ConfigurationError`. See API.md "Serial line".
+- An `rtu://` server (`NewServer` with `URL: "rtu:///dev/ttyUSB0"`): one slave on a serial line, with the new `ServerConfig` fields `Speed`, `DataBits`, `Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings`. It reads requests by their frame's length, drops frames with a bad CRC, and answers no broadcast (unit id 0); a handler returns `ErrNoResponse` for a unit it does not serve.
 - `Client.SerialPort`: the go-serial port of an `rtu` or `ascii` client while it is open, to read its modem lines or its receiver's state when a request failed.
 
 ---

@@ -3488,6 +3488,22 @@ type ServerConfig struct {
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
+
+	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
+	// (default 19200), data bits (default 8), parity (default even) and stop
+	// bits (default 1), its flow control and RS-485 mode, and whether the
+	// port's settings are read back after it opens. An rtu:// server is one
+	// slave on the line: it reads each request, answers those its handler
+	// answers (a handler returns ErrNoResponse for a unit it does not serve,
+	// as a slave stays silent for another slave's unit id) and answers no
+	// broadcast (unit id 0), whose writes it still serves.
+	Speed                uint
+	DataBits             uint
+	Parity               Parity
+	StopBits             uint
+	SerialFlowControl    serial.FlowControl
+	SerialRS485          serial.RS485Config
+	SerialVerifySettings bool
 }
 ```
 
