@@ -353,6 +353,7 @@ func (mc *Client) OpenContext(ctx context.Context) error
 func (mc *Client) Close() error
 func (mc *Client) Info() ClientInfo
 func (mc *Client) LastObservedTransactionID() uint16
+func (mc *Client) SerialPort() serial.Port
 ```
 
 `New` validates the URL and configuration but does **not** open a network
@@ -363,6 +364,13 @@ sub-configurations — a convenience alternative to the flat struct literal.
 Call `Open` to establish the transport. `Open` is idempotent — calling it on an
 already-open client is a no-op. `Close` closes all connections, including the
 ones requests are running on.
+
+`SerialPort` returns the go-serial port of an `rtu` or `ascii` client while it
+is open, and nil otherwise (another transport, or no connection open). It is for
+reading the port's state when a request failed: its modem lines
+(`serial.ModemLines`, e.g. CTS held low under RTS/CTS flow control) or what its
+receiver flagged. Reading, writing or closing it takes bytes from the client or
+ends its connection.
 
 **`Close` drains, then aborts (since v1.31.0).** Modbus has no release service,
 so `Close` is an abort with a bounded graceful drain. Callers waiting for the
