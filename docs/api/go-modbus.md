@@ -1477,6 +1477,24 @@ type Config struct {
 	// to before the transport can tell whether it is a serial port: set it
 	// only for a device from a trusted source. No effect on other systems.
 	SerialUncheckedAddress bool
+	// SerialFlowControl sets the serial line's flow control (rtu and ascii
+	// only; go-serial Config.FlowControl): serial.FlowRTSCTS (hardware, RTS
+	// and CTS), serial.FlowXONXOFF (software) or serial.FlowDTRDSR (Windows
+	// only: elsewhere the open fails with serial.ErrUnsupportedPlatform).
+	// Empty or serial.FlowNone (the default) uses none. A value go-serial does
+	// not know, or serial.FlowRTSCTS with SerialRS485.Enabled (RS-485 drives
+	// RTS), is a configuration error. Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	// SerialRS485 puts the serial line's port in RS-485 mode (rtu and ascii
+	// only; go-serial Config.RS485), where the driver raises and drops RTS
+	// around each frame it sends: RtsHighDuringSend and RtsHighAfterSend give
+	// RTS's level while and after a frame is sent, DelayRtsBeforeSend and
+	// DelayRtsAfterSend the time between RTS and the frame, RxDuringTx keeps
+	// the receiver on while sending. Ignored unless Enabled. A negative delay
+	// or one above serial.MaxRS485Delay is a configuration error. Linux and
+	// the BSDs the driver supports it on; elsewhere the open fails with
+	// serial.ErrUnsupportedPlatform. Since v1.34.0.
+	SerialRS485 serial.RS485Config
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -3804,6 +3822,10 @@ type TransportConfig struct {
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
 	SerialUncheckedAddress bool
+	// SerialFlowControl and SerialRS485: see the Config fields of the same
+	// name (rtu and ascii only). Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	SerialRS485       serial.RS485Config
 }
 ```
 
