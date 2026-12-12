@@ -13,6 +13,7 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/logging"
+	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
 // Fuzz targets for the client-side response readers of the three framings:
@@ -146,5 +147,116 @@ func FuzzHostileRTURequest(f *testing.F) {
 			}
 		}
 		t.Fatalf("more requests than input bytes from % X", data)
+	})
+}
+
+// FuzzHostileRTUStreamRequest feeds a stream's bytes to the request reader of
+// the rtuovertcp server: it never panics, never reads more than the input,
+// stops at the first frame it cannot frame (reporting it), and every request
+// it returns is a frame of at most MaxRTUFrameLength bytes, with a matching
+// CRC, that is the next part of the input.
+func FuzzHostileRTUStreamRequest(f *testing.F) {
+	f.Add(adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}))
+	f.Add(adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}))
+	f.Add(append(adu.AssembleRTUFrame(1, 0x08, []byte{0, 0, 1, 2, 3, 4}), adu.AssembleRTUFrame(1, 0x06, []byte{0, 1, 0, 2})...))
+	f.Add(adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}))
+	f.Add(adu.AssembleRTUFrame(1, 0x2B, []byte{0x0D, 1}))
+	f.Add([]byte{1, 0x10, 0, 0, 0, 0x7B, 0xFF})
+	f.Add(append([]byte{1, 0x08, 0, 0}, bytes.Repeat([]byte{0x55}, 300)...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r := bytes.NewReader(data)
+		rs := NewRTUStream(&memConn{r: r}, time.Second, logging.NopLogger())
+		offset := 0
+		for range len(data) + 1 {
+			req, _, err := rs.ReadFrame()
+			if err != nil {
+				_, bad := rs.BadFrame()
+				switch {
+				case err == io.EOF, err == io.ErrUnexpectedEOF:
+				case bad && (errors.Is(err, protocol.ErrBadCRC) || errors.Is(err, protocol.ErrProtocolError)):
+				default:
+					t.Fatalf("ended with %v (bad frame %v)", err, bad)
+				}
+				return
+			}
+			frame := adu.AssembleRTUFrame(req.UnitID, req.FunctionCode, req.Payload)
+			consumed := len(data) - r.Len()
+			if len(frame) > adu.MaxRTUFrameLength || !bytes.Equal(data[offset:consumed], frame) {
+				t.Fatalf("returned % X from % X (bytes %d..%d)", frame, data, offset, consumed)
+			}
+			offset = consumed
+		}
+		t.Fatalf("more requests than input bytes from % X", data)
+	})
+}
+
+// FuzzHostileASCIIRequest feeds bytes to the request readers of the
+// asciiovertcp and ascii:// servers: they never panic, end when the input
+// does, and every request they return is a frame with a matching LRC whose
+// characters are in the input; both return the same requests.
+func FuzzHostileASCIIRequest(f *testing.F) {
+	f.Add(adu.AssembleASCIIFrame(1, 0x03, []byte{0, 1, 0, 2}))
+	f.Add([]byte(":0103\r\n:010300010002F9\r\n"))
+	f.Add([]byte("noise:01GG\r\n:010\r\n"))
+	f.Add(append([]byte{':'}, bytes.Repeat([]byte{'0'}, 600)...))
+	f.Add([]byte(":010300010002f9\r\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		upper := bytes.ToUpper(data)
+		var fromStream []*adu.Request
+		as := NewASCIIStream(&memConn{r: bytes.NewReader(data)}, time.Second, logging.NopLogger())
+		for range len(data) + 1 {
+			req, _, err := as.ReadFrame()
+			if err != nil {
+				if err != io.EOF && err != io.ErrUnexpectedEOF {
+					t.Fatalf("stream ended with %v", err)
+				}
+				break
+			}
+			frame := adu.AssembleASCIIFrame(req.UnitID, req.FunctionCode, req.Payload)
+			if len(frame) > adu.MaxASCIIFrameLength || !bytes.Contains(upper, frame) {
+				t.Fatalf("returned %q, which %q does not contain", frame, data)
+			}
+			fromStream = append(fromStream, req)
+		}
+		al := rawASCIILine(&queueLink{data: append([]byte(nil), data...)}, time.Second)
+		for i := range len(data) + 1 {
+			req, _, err := al.ReadRequest()
+			if err != nil {
+				if !errors.Is(err, ErrLinkClosed) {
+					t.Fatalf("line ended with %v", err)
+				}
+				if i != len(fromStream) {
+					t.Fatalf("line returned %d requests, stream %d", i, len(fromStream))
+				}
+				return
+			}
+			if i >= len(fromStream) || req.UnitID != fromStream[i].UnitID || req.FunctionCode != fromStream[i].FunctionCode ||
+				!bytes.Equal(req.Payload, fromStream[i].Payload) {
+				t.Fatalf("line request %d %+v differs from the stream's", i, req)
+			}
+		}
+		t.Fatalf("more requests than input bytes from %q", data)
+	})
+}
+
+// FuzzHostileDatagramRequest parses one datagram as the udp and rtuoverudp
+// servers do: neither parser panics, and a request either parses to exactly
+// the datagram it came from or is refused.
+func FuzzHostileDatagramRequest(f *testing.F) {
+	f.Add(adu.AssembleMBAP(1, 1, 0x03, []byte{0, 1, 0, 2}))
+	f.Add(adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}))
+	f.Add([]byte{0, 1, 0, 0, 0, 0xFF, 1, 3})
+	f.Add(make([]byte, 261))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if req, txn, err := ParseMBAPDatagram(data); err == nil {
+			if !bytes.Equal(adu.AssembleMBAP(txn, req.UnitID, req.FunctionCode, req.Payload), data) {
+				t.Fatalf("MBAP % X parsed to %+v", data, req)
+			}
+		}
+		if req, err := ParseRTUDatagram(data); err == nil {
+			if !bytes.Equal(adu.AssembleRTUFrame(req.UnitID, req.FunctionCode, req.Payload), data) {
+				t.Fatalf("RTU % X parsed to %+v", data, req)
+			}
+		}
 	})
 }
