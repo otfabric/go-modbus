@@ -1076,8 +1076,7 @@ func (ms *Server) setUnitIDs(scheme string) error {
 	if ms.conf.UnitIDs.IsEmpty() {
 		return nil
 	}
-	switch ms.transportType {
-	case modbusTCP, modbusTCPOverTLS, modbusTCPOverUDP:
+	if ms.transportType == modbusTCP || ms.transportType == modbusTCPOverTLS || ms.transportType == modbusTCPOverUDP {
 		return newConfigurationError("UnitIDs", "does not apply to the "+scheme+" scheme: its master expects an answer to every unit")
 	}
 	ms.filterUnits = true
