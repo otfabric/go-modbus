@@ -102,13 +102,18 @@ func ReadRTUStreamRequest(r io.Reader, buf []byte) (int, error) {
 		total, need := protocol.RTURequestLength(buf[:have])
 		switch {
 		case total == protocol.RTURequestLengthVariable:
-			// The data of Return Query Data is N x 2 bytes; the frames of
-			// other functions are tried at every length.
-			step := 1
+			// The data of Return Query Data is N x 2 bytes, from 6 bytes
+			// (unit, function code, sub-function, CRC); a reserved or vendor
+			// Diagnostics sub-function is tried at every length from 6
+			// bytes, the frames of other functions from 4.
+			start, step := 4, 1
 			if protocol.FunctionCode(buf[1]) == protocol.FCDiagnostics {
-				step = 2
+				start = 6
+				if buf[2] == 0 && buf[3] == 0 {
+					step = 2
+				}
 			}
-			return scanRTUCRC(r, buf, have, step)
+			return scanRTUCRC(r, buf, have, start, step)
 		case total == 0:
 			if err := readStream(r, buf[have:need]); err != nil {
 				return have, err
@@ -129,14 +134,10 @@ func ReadRTUStreamRequest(r io.Reader, buf []byte) (int, error) {
 }
 
 // scanRTUCRC reads a frame whose length its first have bytes do not say: it
-// ends at the first length, from 4 bytes and then every step bytes, at which
-// its CRC matches.
-func scanRTUCRC(r io.Reader, buf []byte, have, step int) (int, error) {
-	end := 4
-	if step == 2 {
-		// Unit, function code, sub-function, no data, CRC.
-		end = 6
-	}
+// ends at the first length, from start bytes and then every step bytes, at
+// which its CRC matches.
+func scanRTUCRC(r io.Reader, buf []byte, have, start, step int) (int, error) {
+	end := start
 	for {
 		if end > len(buf) {
 			return have, fmt.Errorf("%w: no CRC matched within %d bytes", protocol.ErrBadCRC, len(buf))

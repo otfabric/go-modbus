@@ -64,16 +64,18 @@ func TestRTUStreamReadsEachLengthRule(t *testing.T) {
 		frame []byte
 		fc    byte
 	}{
-		"fixed length":               {adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}), 0x03},
-		"by its byte count":          {adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}), 0x10},
-		"read/write multiple":        {adu.AssembleRTUFrame(1, 0x17, []byte{0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 9}), 0x17},
-		"file record":                {adu.AssembleRTUFrame(1, 0x14, []byte{7, 6, 0, 1, 0, 0, 0, 1}), 0x14},
-		"device identification":      {adu.AssembleRTUFrame(1, 0x2B, []byte{0x0E, 1, 0}), 0x2B},
-		"other diagnostics":          {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0x0B, 0, 0}), 0x08},
-		"return query data":          {queryData, 0x08},
-		"return query data, no data": {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0}), 0x08},
-		"unknown function code":      {adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}), 0x41},
-		"another MEI type":           {adu.AssembleRTUFrame(1, 0x2B, []byte{0x0D, 1}), 0x2B},
+		"fixed length":                {adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}), 0x03},
+		"by its byte count":           {adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}), 0x10},
+		"read/write multiple":         {adu.AssembleRTUFrame(1, 0x17, []byte{0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 9}), 0x17},
+		"file record":                 {adu.AssembleRTUFrame(1, 0x14, []byte{7, 6, 0, 1, 0, 0, 0, 1}), 0x14},
+		"device identification":       {adu.AssembleRTUFrame(1, 0x2B, []byte{0x0E, 1, 0}), 0x2B},
+		"other diagnostics":           {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0x0B, 0, 0}), 0x08},
+		"return query data":           {queryData, 0x08},
+		"return query data, no data":  {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0}), 0x08},
+		"vendor diagnostics, 5 bytes": {adu.AssembleRTUFrame(1, 0x08, []byte{0x10, 0x01, 1, 2, 3}), 0x08},
+		"vendor diagnostics, no data": {adu.AssembleRTUFrame(1, 0x08, []byte{0x10, 0x01}), 0x08},
+		"unknown function code":       {adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}), 0x41},
+		"another MEI type":            {adu.AssembleRTUFrame(1, 0x2B, []byte{0x0D, 1}), 0x2B},
 	} {
 		// The next frame follows at once: ReadFrame reads no byte of it.
 		next := adu.AssembleRTUFrame(2, 0x06, []byte{0, 1, 0, 2})
@@ -219,8 +221,9 @@ func TestASCIIStreamReadsFramesAndDropsBadOnes(t *testing.T) {
 	if err != nil || txn != 0 || req.UnitID != 1 || req.FunctionCode != 3 || !bytes.Equal(req.Payload, []byte{0, 1, 0, 2}) {
 		t.Fatalf("%+v %v", req, err)
 	}
-	if started != 1 {
-		t.Fatalf("frame starts %d, want 1", started)
+	if started != 6 {
+		// Each ':' starts a frame, the noise before them none.
+		t.Fatalf("frame starts %d, want 6", started)
 	}
 	want := []error{protocol.ErrBadLRC, errASCIIRestarted, protocol.ErrProtocolError, protocol.ErrProtocolError, errASCIITooLong}
 	if len(drops) != len(want) {

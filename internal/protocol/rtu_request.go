@@ -21,17 +21,18 @@ func RTURequestLength(head []byte) (total, need int) {
 		FCWriteSingleCoil, FCWriteSingleRegister:
 		return 8, 2
 	case FCDiagnostics:
-		// The data of Return Query Data (sub-function 00 00) is "Any" N x 2
-		// bytes (Modbus Application Protocol V1.1b3 section 6.8.1): its
-		// frame ends at the line's silence. Every other sub-function has
-		// two bytes of data.
+		// The sub-functions the specification defines with two bytes of
+		// data (Modbus Application Protocol V1.1b3 section 6.8.1) have a
+		// frame of 8 bytes. The data of Return Query Data (00 00) is "Any"
+		// N x 2 bytes, and that of a reserved or vendor sub-function is
+		// unknown: their frame ends at the line's silence.
 		if len(head) < 4 {
 			return 0, 4
 		}
-		if head[2] == 0 && head[3] == 0 {
-			return RTURequestLengthVariable, 4
+		if DiagnosticFixedLength(uint16(head[2])<<8 | uint16(head[3])) {
+			return 8, 4
 		}
-		return 8, 4
+		return RTURequestLengthVariable, 4
 	case FCReadExceptionStatus, FCGetCommEventCounters, FCGetCommEventLog, FCReportServerID:
 		return 4, 2
 	case FCMaskWriteRegister:
@@ -62,4 +63,13 @@ func RTURequestLength(head []byte) (total, need int) {
 		}
 	}
 	return RTURequestLengthVariable, 2
+}
+
+// DiagnosticFixedLength reports whether sub, a Diagnostics (FC08)
+// sub-function, is one the specification defines with two bytes of request
+// data (Modbus Application Protocol V1.1b3 section 6.8.1): 01 to 04, 0A to 12
+// and 14 (hex). Return Query Data (00) and the reserved and vendor
+// sub-functions are not.
+func DiagnosticFixedLength(sub uint16) bool {
+	return (sub >= 0x01 && sub <= 0x04) || (sub >= 0x0A && sub <= 0x12) || sub == 0x14
 }

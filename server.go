@@ -305,6 +305,24 @@ type ServerConfig struct {
 	SerialFlowControl    serial.FlowControl
 	SerialRS485          serial.RS485Config
 	SerialVerifySettings bool
+
+	// UnitIDs, when not empty, are the unit addresses this server is (built
+	// with NewUnitIDSet), as a slave
+	// on a serial line has one (MODBUS over Serial Line V1.02, 2.2: only
+	// the addressed slave answers). On rtu, ascii, rtuovertcp, rtuoverudp
+	// and asciiovertcp a frame whose unit id is neither 0 (a broadcast) nor
+	// one of them is dropped before it is served: the handler does not see
+	// it, it is not answered, tapped or reported to ServerMetrics, and it is
+	// counted in FramesDropped. NewUnitIDSet takes 1 to 247 (0 is the
+	// broadcast address, 248 to 255 are reserved), each once. ascii requires
+	// it. On rtu, the empty set (the zero value) serves every unit, as up to v1.34.x: on a line shared with
+	// other slaves that answers their requests too (a handler that returns
+	// ErrNoResponse for them avoids it), so set it there. On rtuovertcp,
+	// rtuoverudp and asciiovertcp the empty set serves every unit, as a
+	// gateway does. On tcp, tcp+tls and udp a set that is not empty is a
+	// configuration error. It is a set rather than a slice so that
+	// ServerConfig stays comparable with ==. Since v1.35.0.
+	UnitIDs UnitIDSet
 }
 
 // CoilsRequest is passed to HandleCoils for both read (FC01) and write (FC05/FC15) requests.
@@ -653,6 +671,9 @@ type Server struct {
 	// framesDropped counts the request frames dropped without being served
 	// (see FramesDropped).
 	framesDropped atomic.Uint64
+	// filterUnits: ServerConfig.UnitIDs is not empty, and a frame for
+	// another unit is dropped (see otherUnit).
+	filterUnits bool
 
 	// evictedHandshakes counts the connections closed to make room for a
 	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
@@ -874,14 +895,14 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		ms.transportType = modbusTCPOverTLS
 
 	case "rtuovertcp", "asciiovertcp":
+		if err = refuseFields(serverType, &ms.conf, tlsFields, serialFields); err != nil {
+			return nil, err
+		}
 		if ms.conf.Timeout == 0 {
 			ms.conf.Timeout = 120 * time.Second
 		}
 		if ms.conf.MaxClients == 0 {
 			ms.conf.MaxClients = 10
-		}
-		if err = refuseTLS(&ms.conf); err != nil {
-			return nil, err
 		}
 		ms.transportType = modbusRTUOverTCP
 		if serverType == "asciiovertcp" {
@@ -889,7 +910,18 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		}
 
 	case "rtu", "ascii":
-		if err = refuseTLS(&ms.conf); err != nil {
+		if serverType == "ascii" {
+			err = refuseFields(serverType, &ms.conf, connectionFields, tlsFields)
+			if err == nil && ms.conf.UnitIDs.IsEmpty() {
+				// One slave address on the line (MODBUS over Serial Line
+				// V1.02, 2.2): without it the server would answer the
+				// frames of every other slave.
+				err = newConfigurationError("UnitIDs", "required for the ascii scheme: the unit addresses this server answers")
+			}
+		} else {
+			err = refuseTLS(&ms.conf)
+		}
+		if err != nil {
 			return nil, err
 		}
 		if ms.conf.Timeout == 0 {
@@ -901,25 +933,27 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		if err = checkSerialLine(ms.conf.SerialFlowControl, ms.conf.SerialRS485); err != nil {
 			return nil, err
 		}
+		// The client's defaults: 2 stop bits when no parity is used, 1
+		// with parity (MODBUS over Serial Line V1.02, 2.5.1 for RTU, 2.5.2
+		// for ASCII). Up to v1.34.x an rtu server left the stop bits to
+		// the port (1) without parity; an explicit StopBits is kept.
+		if ms.conf.StopBits == 0 {
+			ms.conf.StopBits = 1
+			if ms.conf.Parity == ParityNone {
+				ms.conf.StopBits = 2
+			}
+		}
 		ms.transportType = modbusRTU
 		if serverType == "ascii" {
-			// The client's defaults: the 10-bit character of ASCII mode,
-			// 7 data bits, with 2 stop bits when no parity is used (MODBUS
-			// over Serial Line V1.02, 2.5.2).
+			// The 10-bit character of ASCII mode: 7 data bits (2.5.2).
 			if ms.conf.DataBits == 0 {
 				ms.conf.DataBits = 7
-			}
-			if ms.conf.StopBits == 0 {
-				ms.conf.StopBits = 1
-				if ms.conf.Parity == ParityNone {
-					ms.conf.StopBits = 2
-				}
 			}
 			ms.transportType = modbusASCII
 		}
 
 	case "udp", "rtuoverudp":
-		if err = refuseConnectionSettings(&ms.conf); err != nil {
+		if err = refuseFields(serverType, &ms.conf, connectionFields, tlsFields, serialFields); err != nil {
 			return nil, err
 		}
 		if ms.conf.Timeout == 0 {
@@ -933,6 +967,10 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	default:
 		err = newConfigurationError("URL", fmt.Sprintf("unsupported scheme %q", serverType))
 		return
+	}
+
+	if err = ms.setUnitIDs(serverType); err != nil {
+		return nil, err
 	}
 
 	return
@@ -951,36 +989,103 @@ func refuseTLS(conf *ServerConfig) error {
 	return nil
 }
 
-// refuseConnectionSettings returns a configuration error when conf, the
-// configuration of a datagram server (udp, rtuoverudp), sets what applies to
-// connections only: a datagram server admits no connection (MaxClients,
-// MaxClientsPerHost, MaxPendingPerHost), has none to filter by its address
-// (AllowClient: the source address of a datagram is not authenticated, and
-// the Authorizer, which sees it with each request, decides instead), to time
-// out (FirstRequestTimeout, FrameTimeout) or to secure with TLS.
-func refuseConnectionSettings(conf *ServerConfig) error {
-	const why = "does not apply to a datagram server (udp, rtuoverudp): it has no connections"
-	for _, f := range []struct {
-		field string
-		set   bool
-	}{
-		{"MaxClients", conf.MaxClients != 0},
-		{"MaxClientsPerHost", conf.MaxClientsPerHost != 0},
-		{"MaxPendingPerHost", conf.MaxPendingPerHost != 0},
-		{"AllowClient", conf.AllowClient != nil},
-		{"AllowClientTimeout", conf.AllowClientTimeout != 0},
-		{"FirstRequestTimeout", conf.FirstRequestTimeout != 0},
-		{"FrameTimeout", conf.FrameTimeout != 0},
-		{"TLSServerCert", conf.TLSServerCert != nil},
-		{"TLSClientCAs", conf.TLSClientCAs != nil},
-		{"TLSHandshakeTimeout", conf.TLSHandshakeTimeout != 0},
-		{"ConnectionAuthorizerTimeout", conf.ConnectionAuthorizerTimeout != 0},
-	} {
-		if f.set {
-			return newConfigurationError(f.field, why)
+// fieldGroup names a group of ServerConfig fields that apply to some schemes
+// only.
+type fieldGroup uint8
+
+const (
+	// connectionFields apply to the schemes with connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp): admission and the timeouts of a connection.
+	// A datagram server admits no connection, and has none to filter by its
+	// address (the source address of a datagram is not authenticated) or to
+	// time out; a serial line has none either.
+	connectionFields fieldGroup = iota
+	// tlsFields apply to tcp+tls only.
+	tlsFields
+	// serialFields apply to a serial line (rtu, ascii) only.
+	serialFields
+)
+
+// refuseFields returns a configuration error naming the first field of
+// groups that conf sets: those fields do not apply to scheme. The schemes new
+// in v1.35.0 refuse every field that does not apply to them; tcp and rtu
+// ignore them, as they did before.
+func refuseFields(scheme string, conf *ServerConfig, groups ...fieldGroup) error {
+	why := "does not apply to the " + scheme + " scheme"
+	for _, g := range groups {
+		var fields []struct {
+			field string
+			set   bool
+		}
+		switch g {
+		case connectionFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"MaxClients", conf.MaxClients != 0},
+				{"MaxClientsPerHost", conf.MaxClientsPerHost != 0},
+				{"MaxPendingPerHost", conf.MaxPendingPerHost != 0},
+				{"AllowClient", conf.AllowClient != nil},
+				{"AllowClientTimeout", conf.AllowClientTimeout != 0},
+				{"FirstRequestTimeout", conf.FirstRequestTimeout != 0},
+				{"FrameTimeout", conf.FrameTimeout != 0},
+			}
+		case tlsFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"TLSServerCert", conf.TLSServerCert != nil},
+				{"TLSClientCAs", conf.TLSClientCAs != nil},
+				{"TLSHandshakeTimeout", conf.TLSHandshakeTimeout != 0},
+				{"ConnectionAuthorizerTimeout", conf.ConnectionAuthorizerTimeout != 0},
+				{"ConnectionAuthorizer", conf.ConnectionAuthorizer != nil},
+				{"ConfigureTLS", conf.ConfigureTLS != nil},
+			}
+		case serialFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"Speed", conf.Speed != 0},
+				{"DataBits", conf.DataBits != 0},
+				{"Parity", conf.Parity != ParityNone},
+				{"StopBits", conf.StopBits != 0},
+				{"SerialFlowControl", conf.SerialFlowControl != ""},
+				{"SerialRS485", conf.SerialRS485 != (serial.RS485Config{})},
+				{"SerialVerifySettings", conf.SerialVerifySettings},
+			}
+		}
+		for _, f := range fields {
+			if f.set {
+				return newConfigurationError(f.field, why)
+			}
 		}
 	}
-	return refuseTLS(conf)
+	return nil
+}
+
+// setUnitIDs checks ServerConfig.UnitIDs for scheme. On tcp, tcp+tls and
+// udp, whose masters expect an answer from the server whatever the unit, a
+// set that is not empty is refused: a gateway's handler decides there.
+// NewUnitIDSet has checked each unit.
+func (ms *Server) setUnitIDs(scheme string) error {
+	if ms.conf.UnitIDs.IsEmpty() {
+		return nil
+	}
+	switch ms.transportType {
+	case modbusTCP, modbusTCPOverTLS, modbusTCPOverUDP:
+		return newConfigurationError("UnitIDs", "does not apply to the "+scheme+" scheme: its master expects an answer to every unit")
+	}
+	ms.filterUnits = true
+	return nil
+}
+
+// otherUnit reports whether unit, a request's unit id, is another slave's:
+// UnitIDs is set and holds neither it nor is it the broadcast address 0.
+func (ms *Server) otherUnit(unit uint8) bool {
+	return ms.filterUnits && unit != 0 && !ms.conf.UnitIDs.Contains(unit)
 }
 
 // Start begins accepting client connections. It is safe to call multiple times;

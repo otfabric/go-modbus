@@ -67,6 +67,13 @@ func (ms *Server) serveLineRequests(run *serverRun, share *runShare, lt lineTran
 		if run.ctx.Err() != nil || share.released.Load() {
 			return
 		}
+		if ms.otherUnit(req.UnitID) {
+			// Another slave's frame (ServerConfig.UnitIDs): ignored, as the
+			// slave it addresses answers it (MODBUS over Serial Line V1.02,
+			// 2.2). It may be that slave's answer, read as a request.
+			ms.frameDropped(nil)
+			continue
+		}
 		var received time.Time
 		if ms.conf.PDUTap != nil {
 			received = time.Now()

@@ -42,6 +42,10 @@ func startSchemeLine(t *testing.T, scheme string, h RequestHandler, mut func(*Se
 	if e2eSerialLine(scheme) {
 		line = rtuLine(t)
 		conf = ServerConfig{URL: scheme + ":///dev/server", Speed: 115200}
+		if scheme == "ascii" {
+			// ascii requires the slave's addresses.
+			conf.UnitIDs = MustUnitIDSet(e2eUnit)
+		}
 	}
 	if mut != nil {
 		mut(&conf)
@@ -134,6 +138,10 @@ func TestE2E_ServerTransports_Observability(t *testing.T) {
 			var mu sync.Mutex
 			var taps []ServerPDUExchange
 			srv, cconf := startScheme(t, scheme, dev, func(c *ServerConfig) {
+				if scheme == "ascii" {
+					// The handler answers for the other unit.
+					c.UnitIDs = MustUnitIDSet(e2eUnit, e2eUnit+1)
+				}
 				c.Metrics = m
 				c.PDUTap = ServerPDUTapFunc(func(_ context.Context, ex ServerPDUExchange) {
 					mu.Lock()

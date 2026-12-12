@@ -86,6 +86,14 @@ func (ms *Server) readDatagrams(run *serverRun, ds *datagramServer) {
 		// is too large.
 		b := make([]byte, ds.max+1)
 		n, from, err := ds.pc.ReadFrom(b)
+		if err != nil && run.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) && (n == len(b) || isMessageTooLarge(err)) {
+			// A datagram larger than b: Windows fails the read
+			// (WSAEMSGSIZE) and returns its first len(b) bytes. It is a
+			// datagram too large, not a failing socket.
+			ms.frameDropped(errDatagramTooLarge)
+			ms.acceptLogf(run, "datagram from %v dropped: %v (%v)", from, errDatagramTooLarge, err)
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || run.ctx.Err() != nil {
 				return
@@ -110,6 +118,11 @@ func (ms *Server) readDatagrams(run *serverRun, ds *datagramServer) {
 		if perr != nil {
 			ms.frameDropped(perr)
 			ms.acceptLogf(run, "datagram of %d bytes from %v dropped: %v", n, from, perr)
+			continue
+		}
+		if ms.otherUnit(req.UnitID) {
+			// Another unit's request (ServerConfig.UnitIDs): not served.
+			ms.frameDropped(nil)
 			continue
 		}
 		ds.seq++

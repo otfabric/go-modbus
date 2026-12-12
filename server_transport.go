@@ -917,6 +917,18 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 				connCancel(handlerCause(reason, rerr))
 				return
 			}
+			if ms.otherUnit(req.UnitID) {
+				// Another slave's frame (ServerConfig.UnitIDs): dropped
+				// before it is served, as a slave on a serial line ignores
+				// it (MODBUS over Serial Line V1.02, 2.2). It is not a
+				// request of this server.
+				ms.frameDropped(nil)
+				mu.Lock()
+				inFrame = false
+				armLocked()
+				mu.Unlock()
+				continue
+			}
 			var readAt time.Time
 			if ms.conf.PDUTap != nil {
 				readAt = time.Now()
@@ -1220,7 +1232,7 @@ func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint
 			}
 			return nil, true
 		}
-		if malformed, ok := err.(*malformedRequestError); ok && malformed.closeLink {
+		if malformed, ok := err.(*malformedRequestError); ok && malformed.closeLink && !ms.framesDelimited() {
 			// A PDU whose length disagrees with its function code or byte
 			// count (see malformedRequestError): answered, then closed.
 			ms.logger.Warningf("protocol error, closing link (client address: '%s'): FC 0x%02x: %v: answering with Illegal Data Value", clientAddr, req.FunctionCode, err)
@@ -1253,6 +1265,17 @@ func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint
 		report(metricsOnResponse, nil)
 	}
 	return res, false
+}
+
+// framesDelimited reports whether the server's framing delimits each request
+// by itself (a CRC, an LRC and its end, a datagram, a serial line's silence)
+// rather than by an MBAP length, as on tcp and tcp+tls. A PDU whose length
+// disagrees with its function code is then one malformed request inside a
+// frame whose end is known: it is answered with Illegal Data Value and the
+// next frame is read, the connection kept. On tcp and tcp+tls it means the
+// stream is out of step, and the connection is closed after the answer.
+func (ms *Server) framesDelimited() bool {
+	return ms.transportType != modbusTCP && ms.transportType != modbusTCPOverTLS
 }
 
 // exceptionResponse is the exception response with code to req.

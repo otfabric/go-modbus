@@ -10,8 +10,10 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,44 +70,67 @@ func TestServerTransportsConfiguration(t *testing.T) {
 	tlsHook := TLSConfigurerFunc(func(*tls.Config) error { return nil })
 	connAuth := ConnectionAuthorizerFunc(func(context.Context, TLSHandshakeInfo) error { return nil })
 	allow := ClientFilterFunc(func(net.Addr) bool { return true })
-	for _, scheme := range []string{"udp", "rtuoverudp"} {
-		for field, conf := range map[string]ServerConfig{
-			"MaxClients":                  {MaxClients: 1},
-			"MaxClientsPerHost":           {MaxClientsPerHost: 1},
-			"MaxPendingPerHost":           {MaxPendingPerHost: 1},
-			"AllowClient":                 {AllowClient: allow},
-			"AllowClientTimeout":          {AllowClientTimeout: time.Second},
-			"FirstRequestTimeout":         {FirstRequestTimeout: time.Second},
-			"FrameTimeout":                {FrameTimeout: time.Second},
+	groups := map[fieldGroup]map[string]ServerConfig{
+		connectionFields: {
+			"MaxClients":          {MaxClients: 1},
+			"MaxClientsPerHost":   {MaxClientsPerHost: 1},
+			"MaxPendingPerHost":   {MaxPendingPerHost: 1},
+			"AllowClient":         {AllowClient: allow},
+			"AllowClientTimeout":  {AllowClientTimeout: time.Second},
+			"FirstRequestTimeout": {FirstRequestTimeout: time.Second},
+			"FrameTimeout":        {FrameTimeout: time.Second},
+		},
+		tlsFields: {
 			"TLSServerCert":               {TLSServerCert: &tls.Certificate{}},
 			"TLSClientCAs":                {TLSClientCAs: e2ePKI(t).ca.pool},
 			"TLSHandshakeTimeout":         {TLSHandshakeTimeout: time.Second},
 			"ConnectionAuthorizerTimeout": {ConnectionAuthorizerTimeout: time.Second},
 			"ConfigureTLS":                {ConfigureTLS: tlsHook},
 			"ConnectionAuthorizer":        {ConnectionAuthorizer: connAuth},
-		} {
-			conf.URL = scheme + "://127.0.0.1:0"
-			_, err := NewServer(&conf, h)
-			var ce *ConfigurationError
-			if !errors.As(err, &ce) || ce.Field != field {
-				t.Errorf("%s with %s: %v, want a configuration error of %s", scheme, field, err, field)
+		},
+		serialFields: {
+			"Speed":                {Speed: 9600},
+			"DataBits":             {DataBits: 8},
+			"Parity":               {Parity: ParityEven},
+			"StopBits":             {StopBits: 1},
+			"SerialFlowControl":    {SerialFlowControl: serial.FlowRTSCTS},
+			"SerialRS485":          {SerialRS485: serial.RS485Config{RxDuringTx: true}},
+			"SerialVerifySettings": {SerialVerifySettings: true},
+		},
+	}
+	// The schemes new in v1.35.0 refuse every field that does not apply to
+	// them; rtu (and tcp) ignore them, as in v1.34.x, apart from the TLS
+	// hooks.
+	refused := map[string][]fieldGroup{
+		"udp":          {connectionFields, tlsFields, serialFields},
+		"rtuoverudp":   {connectionFields, tlsFields, serialFields},
+		"rtuovertcp":   {tlsFields, serialFields},
+		"asciiovertcp": {tlsFields, serialFields},
+		"ascii":        {connectionFields, tlsFields},
+		"rtu":          nil,
+	}
+	for scheme, refusedGroups := range refused {
+		for g, fields := range groups {
+			for field, conf := range fields {
+				conf.URL = scheme + "://127.0.0.1:0"
+				if e2eSerialLine(scheme) {
+					conf.URL = scheme + ":///dev/x"
+					conf.UnitIDs = MustUnitIDSet(1)
+				}
+				want := slices.Contains(refusedGroups, g) ||
+					(scheme == "rtu" && (field == "ConfigureTLS" || field == "ConnectionAuthorizer"))
+				_, err := NewServer(&conf, h)
+				var ce *ConfigurationError
+				if got := errors.As(err, &ce) && ce.Field == field; got != want {
+					t.Errorf("%s with %s: %v, refused %v", scheme, field, err, want)
+				}
 			}
 		}
+	}
+	for _, scheme := range []string{"udp", "rtuoverudp"} {
 		srv, err := NewServer(&ServerConfig{URL: scheme + "://127.0.0.1:0"}, h)
 		if err != nil || srv.conf.Timeout != time.Second || srv.Addr() != nil {
 			t.Errorf("%s defaults: %+v %v", scheme, srv, err)
-		}
-	}
-	for _, scheme := range []string{"ascii", "rtuovertcp", "asciiovertcp"} {
-		for field, conf := range map[string]ServerConfig{
-			"ConfigureTLS":         {ConfigureTLS: tlsHook},
-			"ConnectionAuthorizer": {ConnectionAuthorizer: connAuth},
-		} {
-			conf.URL = scheme + "://127.0.0.1:0"
-			var ce *ConfigurationError
-			if _, err := NewServer(&conf, h); !errors.As(err, &ce) || ce.Field != field {
-				t.Errorf("%s with %s: %v", scheme, field, err)
-			}
 		}
 	}
 	for _, scheme := range []string{"rtuovertcp", "asciiovertcp"} {
@@ -114,25 +139,42 @@ func TestServerTransportsConfiguration(t *testing.T) {
 			t.Errorf("%s defaults: %+v %v", scheme, srv, err)
 		}
 	}
+	// rtu: 2 stop bits without parity (MODBUS over Serial Line V1.02,
+	// 2.5.1), 1 with; an explicit StopBits is kept (v1.34.x left the port's
+	// default, 1).
+	for _, c := range []struct {
+		conf ServerConfig
+		want uint
+	}{
+		{ServerConfig{URL: "rtu:///dev/x"}, 2},
+		{ServerConfig{URL: "rtu:///dev/x", Parity: ParityEven}, 1},
+		{ServerConfig{URL: "rtu:///dev/x", StopBits: 1}, 1},
+	} {
+		srv, err := NewServer(&c.conf, h)
+		if err != nil || srv.conf.StopBits != c.want || srv.conf.DataBits != 0 {
+			t.Errorf("rtu %+v: stop bits %d, want %d: %v", c.conf, srv.conf.StopBits, c.want, err)
+		}
+	}
 	// ascii: the client's defaults, 7 data bits and 2 stop bits without
 	// parity, 1 with.
-	srv, err := NewServer(&ServerConfig{URL: "ascii:///dev/x"}, h)
+	units := MustUnitIDSet(1)
+	srv, err := NewServer(&ServerConfig{URL: "ascii:///dev/x", UnitIDs: units}, h)
 	if err != nil || srv.conf.Speed != 19200 || srv.conf.DataBits != 7 || srv.conf.StopBits != 2 || srv.conf.Timeout != time.Second {
 		t.Fatalf("ascii defaults: %+v %v", srv.conf, err)
 	}
-	srv, err = NewServer(&ServerConfig{URL: "ascii:///dev/x", Parity: ParityEven}, h)
+	srv, err = NewServer(&ServerConfig{URL: "ascii:///dev/x", Parity: ParityEven, UnitIDs: units}, h)
 	if err != nil || srv.conf.StopBits != 1 {
 		t.Fatalf("ascii with even parity: %+v %v", srv.conf, err)
 	}
 	if _, err := NewServer(&ServerConfig{URL: "ascii:///dev/x", SerialFlowControl: serial.FlowRTSCTS,
-		SerialRS485: serial.RS485Config{Enabled: true}}, h); !errors.Is(err, ErrConfigurationError) {
+		SerialRS485: serial.RS485Config{Enabled: true}, UnitIDs: units}, h); !errors.Is(err, ErrConfigurationError) {
 		t.Fatalf("ascii with RS-485 and RTS/CTS: %v", err)
 	}
 	// Start fails when the port, the socket or the listener cannot be had.
 	prev := openSerialPort
 	openSerialPort = func(*serial.Config) (serial.Port, error) { return nil, errors.New("no such port") }
 	defer func() { openSerialPort = prev }()
-	if srv, _ := NewServer(&ServerConfig{URL: "ascii:///dev/x"}, h); srv.Start() == nil {
+	if srv, _ := NewServer(&ServerConfig{URL: "ascii:///dev/x", UnitIDs: units}, h); srv.Start() == nil {
 		t.Fatal("an ascii port that does not open started")
 	}
 	for _, url := range []string{"udp://256.0.0.1:0", "rtuoverudp://nohost.invalid:x", "rtuovertcp://256.0.0.1:0"} {
@@ -614,11 +656,26 @@ type faultyPacketConn struct {
 	readErrs atomic.Int32
 	writeErr error
 	dlErr    error
+	// tooLarge: the next datagrams read fail as Windows fails a datagram
+	// larger than the buffer (all of it filled, WSAEMSGSIZE); with msgErr,
+	// a few bytes and that error instead.
+	tooLarge atomic.Int32
+	msgErr   error
 }
 
 func (c *faultyPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if c.readErrs.Add(-1) >= 0 {
 		return 0, nil, errors.New("transient")
+	}
+	if c.tooLarge.Add(-1) >= 0 {
+		_, addr, err := c.PacketConn.ReadFrom(p)
+		if err != nil {
+			return 0, addr, err
+		}
+		if c.msgErr != nil {
+			return 3, addr, c.msgErr
+		}
+		return len(p), addr, errors.New("wsarecvfrom: A message sent on a datagram socket was larger than the internal message buffer")
 	}
 	return c.PacketConn.ReadFrom(p)
 }
@@ -693,6 +750,31 @@ func TestUDPServerSocketFaults(t *testing.T) {
 	}
 }
 
+// A datagram larger than the read buffer, which Windows fails with
+// WSAEMSGSIZE and the buffer filled, is dropped and counted, without the pause
+// of a failing socket; so is a read that fails with EMSGSIZE.
+func TestUDPServerOversizedDatagramReadErrors(t *testing.T) {
+	for name, msgErr := range map[string]error{"buffer filled": nil, "EMSGSIZE": syscall.EMSGSIZE} {
+		t.Run(name, func(t *testing.T) {
+			l := &e2eLogger{}
+			srv := startFaultyUDP(t, &unitOneRegisters{}, l, func(c *faultyPacketConn) {
+				c.tooLarge.Store(1)
+				c.msgErr = msgErr
+			})
+			conn := dialUDP(t, srv)
+			if res := udpExchange(t, conn, rawRequestFrame(1, 1, 0x03, u16(0, 1)), 100*time.Millisecond); res != nil {
+				t.Fatalf("answered % X", res)
+			}
+			if res := udpExchange(t, conn, rawRequestFrame(2, 1, 0x03, u16(0, 1)), 2*time.Second); res == nil {
+				t.Fatal("the next request was not answered")
+			}
+			if srv.FramesDropped() != 1 || l.has("failed to read a datagram") || !l.has("dropped", "larger than the largest request") {
+				t.Fatalf("FramesDropped %d, log:\n%s", srv.FramesDropped(), l.dump())
+			}
+		})
+	}
+}
+
 // Requests still queued when the server stops are not dispatched.
 func TestUDPServerStopDropsQueuedRequests(t *testing.T) {
 	h := &blockingRegisters{release: make(chan struct{})}
@@ -760,5 +842,192 @@ func TestSerialServerLineFaults(t *testing.T) {
 	run.wg.Wait()
 	if !l.has("answer not written", "line busy") || !l.has("serial line", "framing broke") {
 		t.Fatalf("log:\n%s", l.dump())
+	}
+}
+
+// dialServer opens a raw TCP connection to srv, closed with the test.
+func dialServer(t *testing.T, srv *Server) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", srv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn
+}
+
+// wantClosedFor waits for the one close reported to rec and checks it.
+func wantClosedFor(t *testing.T, rec *transportRecorder, want CloseReason) {
+	t.Helper()
+	e2eEventually(t, "the close", func() bool {
+		_, _, closes, _ := rec.snapshot()
+		return len(closes) > 0
+	})
+	if _, _, closes, _ := rec.snapshot(); len(closes) != 1 || closes[0] != want {
+		t.Fatalf("closes %v, want [%v]", closes, want)
+	}
+}
+
+// The timeouts of a connection apply to rtuovertcp and asciiovertcp as to
+// tcp: FirstRequestTimeout, the idle Timeout after an answer, and FrameTimeout
+// once a frame has started.
+func TestTunnelServersConnectionTimeouts(t *testing.T) {
+	for _, scheme := range []string{"rtuovertcp", "asciiovertcp"} {
+		frame, partial := adu.AssembleRTUFrame(1, 0x03, []byte{0, 2, 0, 1}), []byte{1, 0x03, 0}
+		if scheme == "asciiovertcp" {
+			frame, partial = adu.AssembleASCIIFrame(1, 0x03, []byte{0, 2, 0, 1}), []byte(":0103")
+		}
+		for _, c := range []struct {
+			name string
+			mut  func(*ServerConfig)
+			send func(t *testing.T, conn net.Conn)
+			want CloseReason
+		}{
+			{"first request", func(c *ServerConfig) { c.FirstRequestTimeout = 100 * time.Millisecond },
+				func(*testing.T, net.Conn) {}, CloseFirstRequestTimeout},
+			{"idle", func(c *ServerConfig) { c.Timeout = 150 * time.Millisecond }, func(t *testing.T, conn net.Conn) {
+				if _, err := conn.Write(frame); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Read(make([]byte, 64)); err != nil {
+					t.Fatal(err)
+				}
+			}, CloseIdleTimeout},
+			{"frame", func(c *ServerConfig) { c.FrameTimeout = 100 * time.Millisecond }, func(t *testing.T, conn net.Conn) {
+				if _, err := conn.Write(partial); err != nil {
+					t.Fatal(err)
+				}
+			}, CloseFrameTimeout},
+		} {
+			t.Run(scheme+"/"+c.name, func(t *testing.T) {
+				rec := &transportRecorder{}
+				srv, _ := startScheme(t, scheme, &unitOneRegisters{}, func(conf *ServerConfig) {
+					conf.Metrics = rec
+					c.mut(conf)
+				})
+				conn := dialServer(t, srv)
+				c.send(t, conn)
+				wantClosedFor(t, rec, c.want)
+			})
+		}
+	}
+}
+
+// On asciiovertcp FrameTimeout runs from the ':' of the frame being read, not
+// from a frame dropped before it.
+func TestASCIIOverTCPFrameTimeoutRunsFromEachColon(t *testing.T) {
+	h := &unitOneRegisters{}
+	h.regs[2] = 0xBEEF
+	rec := &transportRecorder{}
+	srv, _ := startScheme(t, "asciiovertcp", h, func(c *ServerConfig) {
+		c.Metrics = rec
+		c.FrameTimeout = 400 * time.Millisecond
+	})
+	conn := dialServer(t, srv)
+	bad := adu.AssembleASCIIFrame(1, 0x03, []byte{0, 2, 0, 1})
+	bad[len(bad)-3] ^= 1
+	good := adu.AssembleASCIIFrame(1, 0x03, []byte{0, 2, 0, 1})
+	if _, err := conn.Write(bad); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err := conn.Write(good[:5]); err != nil {
+		t.Fatal(err)
+	}
+	// 500 ms after the dropped frame's ':', 200 ms after this one's.
+	time.Sleep(200 * time.Millisecond)
+	if _, err := conn.Write(good[5:]); err != nil {
+		t.Fatal(err)
+	}
+	want := adu.AssembleASCIIFrame(1, 0x03, []byte{2, 0xBE, 0xEF})
+	res := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, res); err != nil || !bytes.Equal(res, want) {
+		t.Fatalf("answer %q %v, want %q", res, err, want)
+	}
+	if _, _, closes, _ := rec.snapshot(); len(closes) != 0 {
+		t.Fatalf("closed: %v", closes)
+	}
+}
+
+// On asciiovertcp a PDU whose length disagrees with its function code, in a
+// frame whose LRC matches, is answered with Illegal Data Value and the next
+// frame is served: the frame's end is known. A handler that returns
+// ErrProtocolError still closes the connection.
+func TestASCIIOverTCPMalformedPDUKeepsTheConnection(t *testing.T) {
+	h := &unitOneRegisters{}
+	h.regs[2] = 0xBEEF
+	rec := &transportRecorder{}
+	srv, _ := startScheme(t, "asciiovertcp", h, func(c *ServerConfig) { c.Metrics = rec })
+	conn := dialServer(t, srv)
+	malformed := adu.AssembleASCIIFrame(1, 0x03, []byte{0, 2, 0, 1, 0, 0})
+	good := adu.AssembleASCIIFrame(1, 0x03, []byte{0, 2, 0, 1})
+	if _, err := conn.Write(append(append([]byte(nil), malformed...), good...)); err != nil {
+		t.Fatal(err)
+	}
+	want := append(adu.AssembleASCIIFrame(1, 0x83, []byte{3}), adu.AssembleASCIIFrame(1, 0x03, []byte{2, 0xBE, 0xEF})...)
+	res := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, res); err != nil || !bytes.Equal(res, want) {
+		t.Fatalf("answers %q %v, want %q", res, err, want)
+	}
+	_, _, closes, violations := rec.snapshot()
+	if len(closes) != 0 || len(violations) != 1 || violations[0].Closed || violations[0].Exception != 3 {
+		t.Fatalf("closes %v, violations %+v", closes, violations)
+	}
+
+	rec = &transportRecorder{}
+	srv, _ = startScheme(t, "asciiovertcp", &fnStopHandler{fn: func(context.Context) error { return ErrProtocolError }},
+		func(c *ServerConfig) { c.Metrics = rec })
+	conn = dialServer(t, srv)
+	if _, err := conn.Write(good); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 64)); err != io.EOF {
+		t.Fatalf("read %d, %v, want the connection closed", n, err)
+	}
+	wantClosedFor(t, rec, CloseProtocolError)
+}
+
+// rtuovertcp frames a reserved or vendor Diagnostics sub-function by its CRC,
+// as Return Query Data: the request reaches the server, which answers it, and
+// the request after it is served.
+func TestRTUOverTCPVendorDiagnostics(t *testing.T) {
+	h := &unitOneRegisters{}
+	h.regs[2] = 0xBEEF
+	srv, _ := startScheme(t, "rtuovertcp", h, nil)
+	conn := dialServer(t, srv)
+	vendor := adu.AssembleRTUFrame(1, 0x08, []byte{0x10, 0x01, 1, 2, 3})
+	good := adu.AssembleRTUFrame(1, 0x03, []byte{0, 2, 0, 1})
+	if _, err := conn.Write(append(append([]byte(nil), vendor...), good...)); err != nil {
+		t.Fatal(err)
+	}
+	// The handler does not serve Diagnostics: Illegal Function.
+	want := append(adu.AssembleRTUFrame(1, 0x88, []byte{1}), adu.AssembleRTUFrame(1, 0x03, []byte{2, 0xBE, 0xEF})...)
+	res := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, res); err != nil || !bytes.Equal(res, want) {
+		t.Fatalf("answers % X %v, want % X", res, err, want)
+	}
+}
+
+// A worker whose callback calls runtime.Goexit is replaced: after every
+// worker of the server has exited once, a request is still served.
+func TestDatagramServerReplacesWorkersThatExit(t *testing.T) {
+	var calls atomic.Int32
+	h := &fnStopHandler{fn: func(context.Context) error {
+		if calls.Add(1) <= datagramWorkers {
+			runtime.Goexit()
+		}
+		return nil
+	}}
+	srv, _ := startScheme(t, "udp", h, nil)
+	conn := dialUDP(t, srv)
+	for i := range datagramWorkers {
+		if _, err := conn.Write(rawRequestFrame(uint16(i), 1, 0x03, u16(0, 1))); err != nil {
+			t.Fatal(err)
+		}
+		e2eEventually(t, "the worker to exit", func() bool { return int(calls.Load()) == i+1 })
+	}
+	if res := udpExchange(t, conn, rawRequestFrame(99, 1, 0x03, u16(0, 1)), 2*time.Second); res == nil {
+		t.Fatalf("no answer after %d workers exited", datagramWorkers)
 	}
 }

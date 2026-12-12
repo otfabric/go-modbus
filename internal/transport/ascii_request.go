@@ -122,10 +122,9 @@ func NewASCIIStream(socket net.Conn, timeout time.Duration, log logging.Logger) 
 func (as *ASCIIStream) BadFrame() (BadFrame, bool) { return BadFrame{}, false }
 
 // ReadFrame reads the next request. The transaction ID is always 0. The
-// function set by SetOnFrameStart is called once, at the first byte read.
+// function set by SetOnFrameStart is called at each ':', the start of a frame.
 func (as *ASCIIStream) ReadFrame() (*adu.Request, uint16, error) {
 	l := as.readLog()
-	started := false
 	for {
 		b, err := as.r.ReadByte()
 		if err != nil {
@@ -135,8 +134,10 @@ func (as *ASCIIStream) ReadFrame() (*adu.Request, uint16, error) {
 			}
 			return nil, 0, err
 		}
-		if !started {
-			started = true
+		if b == adu.ASCIIFrameStart {
+			// Each ':' starts a frame (MODBUS over Serial Line V1.02,
+			// 2.5.2.1): the time a request takes to arrive runs from there,
+			// not from noise or a frame dropped before it.
 			as.frameStarted()
 		}
 		frame, dropped := as.asm.add(b)
