@@ -429,10 +429,12 @@ var ErrNoResponse = errors.New("modbus: no response")
 // accepting, cancels the context of every connection and closes the
 // listener and the client sockets. Then it waits for the server's goroutines,
 // the handlers running for other connections included, until at most one
-// connection (or the goroutine that reports the events of the accept loop,
-// for a ConnectionMetrics, ServerConnectionMetrics or AcceptErrorMetrics
-// method or a log entry of a refusal or a failed Accept) still runs: the one
-// it was called on. It leaves that one running and counts it in
+// connection (or a goroutine that delivers the events of the accept loop:
+// the one of its reports, for a ConnectionMetrics, ServerConnectionMetrics
+// or AcceptErrorMetrics method, or the one of its log entries, for a log
+// entry of a refusal or a failed Accept) still runs: the one it was called
+// on. Since v1.34.0 these are two goroutines: a Stop called from one waits
+// for the other, within ServerConfig.StopTimeout. It leaves that one running and counts it in
 // AbandonedCallbacks until it returns (and in AbandonedCallbacksTotal).
 // Stop returns then, and within ServerConfig.StopTimeout in any case.
 // Shutdown also returns when its context ends, and at once when that
@@ -635,10 +637,14 @@ type Server struct {
 	waitingBySource   map[string][]*serverConn
 	admitSeq          uint64
 
-	// acceptLogDropped counts the events of the accept loop (refused
-	// connections, failed accepts) dropped while the application was busy
-	// or after the run stopped (see acceptLog).
-	acceptLogDropped atomic.Uint64
+	// acceptLogDropped counts the log entries of the accept loop dropped
+	// while the Logger was busy or after the run stopped, and
+	// acceptReportsDropped the reports of the accept loop (refused
+	// connections, failed accepts), security events, dropped while the
+	// application's metrics were busy or after the run stopped (see
+	// acceptLane).
+	acceptLogDropped     atomic.Uint64
+	acceptReportsDropped atomic.Uint64
 
 	// readerLogDropped counts the log entries the readers of connections
 	// dropped (see serveConn).
@@ -681,18 +687,22 @@ type serverRun struct {
 	// closer ends what the run serves on: the listener, or an rtu server's
 	// serial port.
 	closer io.Closer
-	// wg counts the accept loop, the client goroutines and the goroutine
-	// that delivers the events of the accept loop (log) of this cycle.
+	// wg counts the accept loop, the client goroutines and the goroutines
+	// that deliver the events of the accept loop (reports, log) of this
+	// cycle.
 	wg *runGroup
-	// log takes the events of the accept loop to the application.
-	log acceptLog
+	// reports takes the reports of the accept loop to the application's
+	// metrics, log its log entries to the Logger (see acceptLane).
+	reports acceptLane
+	log     acceptLane
 	// abandoned is set when a Shutdown of this cycle returned because its
 	// context ended: what is still queued for the application is dropped.
 	abandoned atomic.Bool
 }
 
 // runShare is one count of serverRun.wg: one connection (its goroutine and
-// the goroutine that reads its requests), or the goroutine of serverRun.log.
+// the goroutine that reads its requests), or the goroutine of a lane of the
+// accept loop (serverRun.reports, serverRun.log).
 // Its fields other than wg are guarded by wg.mu.
 type runShare struct {
 	wg   *runGroup
@@ -934,7 +944,7 @@ func (ms *Server) Start() (err error) {
 // A Shutdown that returned because ctx ended, or StopTimeout passed, leaves
 // only the application's
 // callbacks that ignored the stop, each on its own goroutine (a connection's,
-// or the one that delivers the accept loop's events): no goroutine of the
+// or one that delivers the accept loop's events): no goroutine of the
 // library waits for them, and the connection's reader ends even when the
 // request queue is full. They are counted in AbandonedCallbacks until they
 // return. Since v1.29.0; up to v1.28.0 a goroutine waited for them on
@@ -959,8 +969,8 @@ func (ms *Server) Start() (err error) {
 // ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer, the Logger. It
 // then waits for the goroutines of the server until at most one connection,
-// or the goroutine that reports the events of the accept loop, still runs
-// (the one it was called on), and leaves that one running, counted in
+// or one of the goroutines that deliver the events of the accept loop, still
+// runs (the one it was called on), and leaves that one running, counted in
 // AbandonedCallbacks (see RequestHandler, "Stopping the server from a
 // handler"). When ctx is already
 // done once the listener and the client sockets are closed, as the context a
@@ -1053,14 +1063,36 @@ func (ms *Server) abandon(run *serverRun, closing *clientsClosing, release bool)
 
 // EventsDropped returns how many log entries and reports the server dropped
 // since NewServer, because a bounded queue was full while the application's
-// code was slow: the events of the accept loop beyond the 64 waiting for
-// delivery (ConnectionMetrics.OnConnectionRejected, AcceptErrorMetrics,
-// ServerConnectionMetrics for a refusal, and their log entries), and the log
-// entries of a connection's reader beyond 256 waiting for the connection's
-// goroutine. Each loss is also logged at warning level once delivery goes on.
-// Since v1.30.0.
+// code was slow, or because the run they belonged to had stopped: the reports
+// of the accept loop beyond the 64 waiting for delivery
+// (ConnectionMetrics.OnConnectionRejected and ServerConnectionMetrics for a
+// refusal, AcceptErrorMetrics), its log entries beyond the 64 waiting for the
+// Logger, and the log entries of a connection's reader beyond 256 waiting for
+// the connection's goroutine. It is the total: the reports it counts are
+// also counted in SecurityEventsDropped. Each loss is also logged at warning
+// level once delivery goes on. Since v1.30.0. Since v1.34.0 a refusal's
+// report and its log entry wait apart, each in its own queue of 64, and each
+// one dropped counts once (up to v1.33.x they waited together, and counted
+// once for both).
 func (ms *Server) EventsDropped() uint64 {
-	return ms.acceptLogDropped.Load() + ms.readerLogDropped.Load()
+	return ms.acceptLogDropped.Load() + ms.acceptReportsDropped.Load() + ms.readerLogDropped.Load()
+}
+
+// SecurityEventsDropped returns how many security reports the server dropped
+// since NewServer: the reports of the accept loop
+// (ConnectionMetrics.OnConnectionRejected and ServerConnectionMetrics for a
+// refused connection, AcceptErrorMetrics for a failed Accept) that found 64
+// waiting while the application's metrics were busy, or that were left when
+// the run stopped (see Server.Shutdown). Log entries, which the Logger takes
+// in a queue of their own, never take the places of these reports, and are
+// not counted here. A loss is counted when it happens; it is also logged at
+// warning level once the reports go on. EventsDropped includes it. The other
+// security reports of the server (TLSHandshakeMetrics,
+// ProtocolViolationMetrics, AuthorizationDecisionMetrics, those of a served
+// connection) are made on the connection's goroutine, without a queue, and
+// are not counted here. Since v1.34.0.
+func (ms *Server) SecurityEventsDropped() uint64 {
+	return ms.acceptReportsDropped.Load()
 }
 
 // AbandonedCallbacks returns how many of the application's callbacks are
@@ -1069,9 +1101,11 @@ func (ms *Server) EventsDropped() uint64 {
 // because it was called from a callback (since v1.32.0: it then leaves one
 // connection running, see RequestHandler, "Stopping the server from a
 // handler"). Those of a connection (its RequestHandler, ServerMetrics,
-// Authorizer, AllowClient, a Logger entry, …) count one per connection, and
-// the delivery of the accept loop's events (ConnectionMetrics,
-// AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one. Each is
+// Authorizer, AllowClient, a Logger entry, …) count one per connection, the
+// delivery of the accept loop's reports (ConnectionMetrics,
+// AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one, and the
+// delivery of its log entries one (since v1.34.0; up to v1.33.x one goroutine
+// delivered both). Each is
 // taken off when it returns, also after the server was started again. No
 // goroutine of the library runs beside them: each runs on its connection's
 // goroutine, or on the goroutine that delivered the event. Since v1.29.0.
@@ -1211,8 +1245,8 @@ func (ms *Server) Addr() net.Addr {
 // (ServerMetrics or one of its optional extensions),
 // ServerConfig.AllowClient, ServerConfig.PDUTap, ServerConfig.Authorizer,
 // ServerConfig.ConnectionAuthorizer or the Logger,
-// Stop returns once at most one connection, or the goroutine that reports
-// the events of the accept loop, still runs: the one it was called on, which
+// Stop returns once at most one connection, or one of the goroutines that
+// deliver the events of the accept loop, still runs: the one it was called on, which
 // it leaves running, counted in AbandonedCallbacks (see RequestHandler,
 // "Stopping the server from a handler").
 func (ms *Server) Stop() error {

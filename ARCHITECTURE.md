@@ -106,13 +106,16 @@ while a client socket is closed (`Shutdown` copies the list under it and closes 
 sockets after, the TLS ones concurrently, within its context; `CloseConnection` also closes
 after unlocking). Each
 `Start` creates a `serverRun` (stop context, listener, WaitGroup) that the accept loop,
-the connection goroutines and the goroutine that delivers the accept loop's events of
+the connection goroutines and the goroutines that deliver the accept loop's events of
 that cycle are counted in; `Shutdown` waits for that WaitGroup, which is why it cannot
 be waited for from a handler or a hook. The accept loop runs no application code
 (since v1.27.0): it gives a connection its slot and its goroutine, which asks
-`AllowClient`, and hands its refusals and failed `Accept` calls, with their log
-entries, to a bounded queue (64 events; more are dropped and counted) that one
-goroutine of the run delivers in order.
+`AllowClient`, and hands the reports of its refusals and failed `Accept` calls to
+one bounded queue (64 reports; more are dropped and counted as security events) and
+their log entries to another (64 entries; more are dropped and counted). A goroutine
+of the run delivers each queue in order; the one of the reports never calls the
+`Logger` (since v1.34.0, OBS-R03; up to v1.33.x one queue and one goroutine carried
+both, each entry before its report).
 
 ### Request/response flow
 

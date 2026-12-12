@@ -484,9 +484,14 @@ type Client struct {
 	// session.Gate): the one re-dial of the single connection, and the
 	// goroutines that run the client's transport code for a request.
 	gate *session.Gate
-	// eventsDropped counts the observations requests dropped (see
-	// deferred.Limit and ClientInfo.EventsDropped).
-	eventsDropped atomic.Uint64
+	// eventsDropped counts the ordinary observations and log entries the
+	// client dropped (see deferred.Limit and ClientInfo.EventsDropped), and
+	// securityEventsDropped the security observations: the connection events
+	// of ClientConnectionMetrics, and the TLSHandshakeMetrics and
+	// ResponseAnomalyMetrics reports of requests (see deferred.SecurityLimit
+	// and ClientInfo.SecurityEventsDropped).
+	eventsDropped         atomic.Uint64
+	securityEventsDropped atomic.Uint64
 	// transportFailures holds the failures of the methods of Config.Dialer
 	// connections until they can be logged (see callTransport).
 	transportFailures failureLog
@@ -536,7 +541,7 @@ func New(conf Config) (mc *Client, err error) {
 		mc.anomalyMetrics, _ = conf.Metrics.(ResponseAnomalyMetrics)
 	}
 	if fn := mc.connectionObserver(); fn != nil {
-		mc.connReporter = session.NewReporter(fn, lane.New(deferred.Limit, &mc.eventsDropped, mc.connectionEventsDropped))
+		mc.connReporter = session.NewReporter(fn, lane.New(deferred.Limit, &mc.securityEventsDropped, mc.connectionEventsDropped))
 	}
 
 	switch clientType {
@@ -848,8 +853,12 @@ func (mc *Client) open(ctx context.Context) error {
 		ResyncSuspect: mc.resyncSuspect(),
 		Reporter:      mc.connReporter,
 
-		Defer:        mc.defersObservations(),
-		OnDropped:    mc.observationsDropped,
+		Defer:     mc.defersObservations(),
+		OnDropped: mc.observationsDropped,
+
+		SecurityDropped:   &mc.securityEventsDropped,
+		OnSecurityDropped: mc.securityObservationsDropped,
+
 		DialBound:    mc.dialBound(),
 		Gate:         mc.gate,
 		AppTransport: mc.conf.Dialer != nil,
@@ -1465,8 +1474,21 @@ type ClientInfo struct {
 	// v1.32.0 it also counts the failures of a Config.Dialer connection's
 	// methods the failure log dropped (16 wait at most to be logged; each
 	// such loss is logged too), and every loss is counted when it happens,
-	// not once the callback that holds the lane returns.
+	// not once the callback that holds the lane returns. It is the total of
+	// every loss: the ones counted in SecurityEventsDropped are counted here
+	// too.
 	EventsDropped uint64
+	// SecurityEventsDropped counts, since New, the security observations
+	// the client dropped: the connection events ClientConnectionMetrics was
+	// too busy to take (256 wait at most), and the TLSHandshakeMetrics and
+	// ResponseAnomalyMetrics reports beyond the 64 one request can keep while
+	// it holds its connection. Each loss is counted when it happens and
+	// logged at warning level, off the goroutine that delivers the
+	// connection events. Log entries and ordinary metrics have capacity of
+	// their own and never take the places of these observations (see
+	// OBSERVABILITY.md, "Security-event capacity"). EventsDropped includes
+	// them. Since v1.34.0.
+	SecurityEventsDropped uint64
 	// AbandonedDial is true while a re-dial of the single connection runs
 	// that no request waits for any more: the request that started it stopped
 	// waiting at its context or at Config.DialTimeout, and Config.Dialer or
@@ -1534,6 +1556,8 @@ type ClientInfo struct {
 // It is safe for concurrent use.
 func (mc *Client) Info() ClientInfo {
 	dials := mc.gate.Abandoned()
+	// Loaded once: EventsDropped is never below SecurityEventsDropped.
+	securityDropped := mc.securityEventsDropped.Load()
 	mc.lock.Lock()
 	defer mc.lock.Unlock()
 	return ClientInfo{
@@ -1545,12 +1569,13 @@ func (mc *Client) Info() ClientInfo {
 
 		MetricsExtensions: mc.metricsExtensions(),
 
-		EventsDropped:       mc.eventsDropped.Load(),
-		AbandonedDial:       dials > 0,
-		AbandonedDials:      dials,
-		AbandonedDialsTotal: mc.gate.AbandonedTotal(),
-		AbandonedConns:      int(mc.abandonedConns.Load()),
-		AbandonedConnsTotal: mc.abandonedConnsTotal.Load(),
+		EventsDropped:         mc.eventsDropped.Load() + securityDropped,
+		SecurityEventsDropped: securityDropped,
+		AbandonedDial:         dials > 0,
+		AbandonedDials:        dials,
+		AbandonedDialsTotal:   mc.gate.AbandonedTotal(),
+		AbandonedConns:        int(mc.abandonedConns.Load()),
+		AbandonedConnsTotal:   mc.abandonedConnsTotal.Load(),
 
 		AbandonedRequests: mc.abandonedRequests.Load(),
 		AbandonedCloses:   mc.abandonedCloses.Load(),

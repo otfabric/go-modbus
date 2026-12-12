@@ -16,8 +16,9 @@ import (
 )
 
 // The server calls application code in these places, each through call, on
-// the goroutine of a connection or the goroutine that reports the events of
-// the accept loop (acceptLog), never on the accept loop itself:
+// the goroutine of a connection or a goroutine that delivers the events of
+// the accept loop (acceptLane: its report lane through callTo, which logs a
+// failure on its log lane), never on the accept loop itself:
 //
 //   - the RequestHandler methods (safeDispatch), and the methods of the error a
 //     handler returns, which choose the answer (answerFor);
@@ -89,11 +90,11 @@ var ErrCallbackExited = protocol.ErrCallbackExited
 // returned.
 func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID, reason RejectReason, err error) {
 	addr := sock.RemoteAddr().String()
-	ms.reportRejectedAddr(addr, reason)
+	ms.reportRejectedAddr(nil, addr, reason)
 	if share.released.Load() {
 		return
 	}
-	ms.reportServerConn(ServerConnectionEvent{
+	ms.reportServerConn(nil, ServerConnectionEvent{
 		Kind: ServerConnectionRejected, ConnectionID: id,
 		RemoteAddr: addr, LocalAddr: addrString(sock.LocalAddr()),
 		RejectReason: reason, Err: err,
@@ -104,21 +105,21 @@ func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID
 // ConnectionMetrics.OnConnectionRejected and then, unless a Shutdown was
 // called from it, to ServerConnectionMetrics, as reportRejected does.
 func (ms *Server) reportRejectedConn(share *runShare, ev ServerConnectionEvent) {
-	ms.reportRejectedAddr(ev.RemoteAddr, ev.RejectReason)
+	ms.reportRejectedAddr(nil, ev.RemoteAddr, ev.RejectReason)
 	if share.released.Load() {
 		return
 	}
-	ms.reportServerConn(ev)
+	ms.reportServerConn(nil, ev)
 }
 
 // reportRejectedAddr calls ConnectionMetrics.OnConnectionRejected, when
-// ServerConfig.Metrics implements it, through call.
-func (ms *Server) reportRejectedAddr(addr string, reason RejectReason) {
+// ServerConfig.Metrics implements it, through callTo with logFail.
+func (ms *Server) reportRejectedAddr(logFail func(string), addr string, reason RejectReason) {
 	cm, ok := ms.metrics.(ConnectionMetrics)
 	if !ok {
 		return
 	}
-	_ = ms.call("ConnectionMetrics.OnConnectionRejected", func() string {
+	_ = ms.callTo(logFail, "ConnectionMetrics.OnConnectionRejected", func() string {
 		return fmt.Sprintf("ConnectionMetrics.OnConnectionRejected for %s did not return normally", addr)
 	}, func() error {
 		cm.OnConnectionRejected(addr, reason)
@@ -198,13 +199,13 @@ func (ms *Server) reportClosed(addr string) {
 }
 
 // reportServerConn calls ServerConnectionMetrics.OnServerConnection, when
-// ServerConfig.Metrics implements it, through call.
-func (ms *Server) reportServerConn(ev ServerConnectionEvent) {
+// ServerConfig.Metrics implements it, through callTo with logFail.
+func (ms *Server) reportServerConn(logFail func(string), ev ServerConnectionEvent) {
 	cm := ms.connMetrics
 	if cm == nil {
 		return
 	}
-	_ = ms.call("ServerConnectionMetrics.OnServerConnection", func() string {
+	_ = ms.callTo(logFail, "ServerConnectionMetrics.OnServerConnection", func() string {
 		return fmt.Sprintf("ServerConnectionMetrics.OnServerConnection (%s) for %s did not return normally", ev.Kind, ev.RemoteAddr)
 	}, func() error {
 		cm.OnServerConnection(ev)
@@ -213,13 +214,13 @@ func (ms *Server) reportServerConn(ev ServerConnectionEvent) {
 }
 
 // reportAcceptError calls AcceptErrorMetrics.OnAcceptError, when
-// ServerConfig.Metrics implements it, through call.
-func (ms *Server) reportAcceptError(err error, retryIn time.Duration) {
+// ServerConfig.Metrics implements it, through callTo with logFail.
+func (ms *Server) reportAcceptError(logFail func(string), err error, retryIn time.Duration) {
 	am := ms.acceptMetrics
 	if am == nil {
 		return
 	}
-	_ = ms.call("AcceptErrorMetrics.OnAcceptError", func() string {
+	_ = ms.callTo(logFail, "AcceptErrorMetrics.OnAcceptError", func() string {
 		return "AcceptErrorMetrics.OnAcceptError did not return normally"
 	}, func() error {
 		am.OnAcceptError(err, retryIn)

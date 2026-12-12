@@ -695,9 +695,9 @@ func TestAcceptErrorMetrics_PanicIsContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms.reportAcceptError(errors.New("accept failed"), time.Millisecond) // no hook: nothing happens
+	ms.reportAcceptError(nil, errors.New("accept failed"), time.Millisecond) // no hook: nothing happens
 	ms.acceptMetrics = panickingAcceptMetrics{}
-	ms.reportAcceptError(errors.New("accept failed"), time.Millisecond)
+	ms.reportAcceptError(nil, errors.New("accept failed"), time.Millisecond)
 	if !logs.logged("AcceptErrorMetrics.OnAcceptError did not return normally") {
 		t.Errorf("panic not logged; logged %q", logs.errors)
 	}

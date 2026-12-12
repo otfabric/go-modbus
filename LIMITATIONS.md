@@ -310,8 +310,8 @@ by default) bounds all the connections of one source.
   `ServerConfig.AllowClient`, `ServerConfig.Authorizer`,
   `ServerConfig.ConnectionAuthorizer`, `ServerConfig.PDUTap` or the `Logger`
   do not wait for
-  the connection (or the goroutine that delivers the accept loop's events)
-  they were called on: when they return,
+  the connection (or the goroutine that delivers the accept loop's reports
+  or its log entries) they were called on: when they return,
   that connection's goroutines are still finishing the request in progress (its
   outcome hook included) and end afterwards
   ([API.md § 3.2](API.md#32-lifecycle)). Only the first `Stop` or `Shutdown`

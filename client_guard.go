@@ -83,32 +83,71 @@ func (mc *Client) callTransport(name string, fn func() error) error {
 	return err
 }
 
+// callOffLane is call for ClientConnectionMetrics, which runs on the lane
+// that delivers the connection events: a failure is not logged there, where
+// a Logger that blocks would hold the lane and the security observations
+// behind it, but kept in transportFailures and logged on the failure lane
+// (since v1.34.0).
+func (mc *Client) callOffLane(name string, fn func() error) error {
+	fail, err := callback.Run(name, fn)
+	if fail != nil {
+		if !mc.transportFailures.addObserver(fail) {
+			mc.eventsDropped.Add(1)
+		}
+		mc.logTransportFailures()
+	}
+	return err
+}
+
 // failureLogDepth is the number of failures failureLog keeps.
 const failureLogDepth = 16
 
-// failureLog holds failures of a Dialer connection's methods until they can
-// be logged; beyond failureLogDepth they are counted.
+// failureLog holds what the client logs on its failure lane until it can be
+// logged: the failures of a Dialer connection's methods and of
+// ClientConnectionMetrics (beyond failureLogDepth they are counted), and the
+// number of connection events the lane of ClientConnectionMetrics dropped.
 type failureLog struct {
-	mu      sync.Mutex
-	fails   []*callback.Failure
-	dropped int
-	// pending is set while fails or dropped is not empty.
+	mu    sync.Mutex
+	fails []*callback.Failure
+	// dropped counts the failures of Dialer connections, observerDropped
+	// those of ClientConnectionMetrics, beyond failureLogDepth;
+	// connDropped the connection events not reported.
+	dropped, observerDropped, connDropped int
+	// pending is set while there is something to log.
 	pending atomic.Bool
 }
 
-// add keeps f, and reports whether it did: beyond failureLogDepth it counts
-// it as dropped instead.
+// add keeps f, the failure of a Dialer connection's method, and reports
+// whether it did: beyond failureLogDepth it counts it as dropped instead.
 func (l *failureLog) add(f *callback.Failure) (kept bool) {
+	return l.keep(f, &l.dropped)
+}
+
+// addObserver is add for a failure of ClientConnectionMetrics.
+func (l *failureLog) addObserver(f *callback.Failure) (kept bool) {
+	return l.keep(f, &l.observerDropped)
+}
+
+func (l *failureLog) keep(f *callback.Failure, dropped *int) (kept bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.fails) < failureLogDepth {
 		l.fails = append(l.fails, f)
 		kept = true
 	} else {
-		l.dropped++
+		*dropped++
 	}
 	l.pending.Store(true)
 	return kept
+}
+
+// addConnDropped notes n connection events the lane of
+// ClientConnectionMetrics dropped, to be logged.
+func (l *failureLog) addConnDropped(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.connDropped += n
+	l.pending.Store(true)
 }
 
 // logTransportFailures has the failures transportFailures holds logged on
@@ -133,8 +172,8 @@ func (mc *Client) flushTransportFailures() {
 		return
 	}
 	l.mu.Lock()
-	fails, dropped := l.fails, l.dropped
-	l.fails, l.dropped = nil, 0
+	fails, dropped, observerDropped, connDropped := l.fails, l.dropped, l.observerDropped, l.connDropped
+	l.fails, l.dropped, l.observerDropped, l.connDropped = nil, 0, 0, 0
 	l.pending.Store(false)
 	l.mu.Unlock()
 	for _, f := range fails {
@@ -142,6 +181,13 @@ func (mc *Client) flushTransportFailures() {
 	}
 	if dropped > 0 {
 		mc.logger.Errorf("%d more calls of Dialer connections did not return normally", dropped)
+	}
+	if observerDropped > 0 {
+		mc.logger.Errorf("%d more calls of ClientConnectionMetrics did not return normally", observerDropped)
+	}
+	if connDropped > 0 {
+		mc.logger.Warningf("%d connection events were not reported: "+
+			"ClientConnectionMetrics had %d waiting", connDropped, deferred.Limit)
 	}
 }
 
@@ -160,19 +206,30 @@ func (mc *Client) defersObservations() bool {
 	return false
 }
 
-// connectionEventsDropped logs, on the lane of ClientConnectionMetrics, that
-// n of its events were dropped (counted in eventsDropped as they were).
+// connectionEventsDropped is told, on the lane of ClientConnectionMetrics,
+// that n of its events were dropped (counted in securityEventsDropped as they
+// were). It does not log there: a Logger that blocks would hold the lane. It
+// hands n to the failure lane, which logs it, and does not wait (since
+// v1.34.0; up to v1.33.x it logged on the lane).
 func (mc *Client) connectionEventsDropped(n int) {
-	mc.logger.Warningf("%d connection events were not reported: "+
-		"ClientConnectionMetrics had %d waiting", n, deferred.Limit)
+	mc.transportFailures.addConnDropped(n)
+	mc.logTransportFailures()
 }
 
-// observationsDropped counts n observations a request dropped (see
+// observationsDropped counts n ordinary observations a request dropped (see
 // deferred.Limit) and logs it.
 func (mc *Client) observationsDropped(n int) {
 	mc.eventsDropped.Add(uint64(n))
 	mc.logger.Warningf("%d events of a request were neither logged nor reported: "+
 		"it made more than %d before it let its connection go", n, deferred.Limit)
+}
+
+// securityObservationsDropped logs that a request dropped n security
+// observations (see deferred.SecurityLimit), counted in
+// securityEventsDropped as they were.
+func (mc *Client) securityObservationsDropped(n int) {
+	mc.logger.Warningf("%d security reports of a request (TLSHandshakeMetrics, ResponseAnomalyMetrics) were not made: "+
+		"it made more than %d before it let its connection go", n, deferred.SecurityLimit)
 }
 
 // dialBound is how long Open, the pool's dials and a request wait for a dial
@@ -328,7 +385,7 @@ func (mc *Client) dialApp(ctx context.Context, dial Dialer, network string) (net
 // reportTLSHandshake calls TLSHandshakeMetrics.OnTLSHandshake, when
 // Config.Metrics implements it, through call, for the handshake on sock that
 // took d and ended with err, through the Recorder of ctx (see package
-// deferred).
+// deferred), as a security observation.
 func (mc *Client) reportTLSHandshake(ctx context.Context, id ConnectionID, sock *tls.Conn, d time.Duration, err error) {
 	tm := mc.tlsMetrics
 	if tm == nil {
@@ -336,7 +393,7 @@ func (mc *Client) reportTLSHandshake(ctx context.Context, id ConnectionID, sock 
 	}
 	info := newTLSHandshakeInfo(sock, d, err)
 	info.ConnectionID = id
-	deferred.Do(ctx, func() {
+	deferred.DoSecurity(ctx, func() {
 		_ = mc.call("TLSHandshakeMetrics.OnTLSHandshake", func() error { tm.OnTLSHandshake(info); return nil })
 	})
 }

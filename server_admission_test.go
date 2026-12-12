@@ -333,9 +333,11 @@ func TestServerAdmission_SlotsTakenWhileAllowClientWaits(t *testing.T) {
 }
 
 // C5: while OnConnectionRejected waits, the server refuses 200 connections;
-// one report is in the observer, acceptLogDepth wait, the rest are dropped
-// and counted. Once the observer returns, the kept reports are delivered,
-// each to both observers, and the goroutine that delivered them ends.
+// one report is in the observer, acceptReportDepth wait, the rest are dropped
+// and counted as security events (since v1.34.0; up to v1.33.x in one count
+// with the log entries). Once the observer returns, the kept reports are
+// delivered, each to both observers, and the goroutine that delivered them
+// ends.
 func TestServerAdmission_RejectionReportsBoundedAndCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const refused = 200
@@ -353,19 +355,22 @@ func TestServerAdmission_RejectionReportsBoundedAndCounted(t *testing.T) {
 		if got := e2eServerConns(ms); got != 1 {
 			t.Fatalf("the server holds %d connections, want 1", got)
 		}
-		dropped := uint64(refused - 1 - acceptLogDepth)
-		if got := ms.acceptLogDropped.Load(); got != dropped {
+		dropped := uint64(refused - 1 - acceptReportDepth)
+		if got := ms.SecurityEventsDropped(); got != dropped {
 			t.Errorf("dropped reports = %d, want %d", got, dropped)
+		}
+		if got := ms.EventsDropped(); got != dropped {
+			t.Errorf("EventsDropped = %d, want the %d reports (no Logger)", got, dropped)
 		}
 
 		close(m.gate)
 		synctest.Wait()
 		rejected, connEvents, _, _, _ := m.snapshot()
-		if len(rejected) != 1+acceptLogDepth {
-			t.Errorf("%d rejections reported, want %d", len(rejected), 1+acceptLogDepth)
+		if len(rejected) != 1+acceptReportDepth {
+			t.Errorf("%d rejections reported, want %d", len(rejected), 1+acceptReportDepth)
 		}
-		if n := countKind(connEvents, ServerConnectionRejected); n != 1+acceptLogDepth {
-			t.Errorf("%d ServerConnectionRejected events, want %d", n, 1+acceptLogDepth)
+		if n := countKind(connEvents, ServerConnectionRejected); n != 1+acceptReportDepth {
+			t.Errorf("%d ServerConnectionRejected events, want %d", n, 1+acceptReportDepth)
 		}
 		if err := ms.Stop(); err != nil {
 			t.Fatalf("Stop: %v", err)
@@ -464,7 +469,7 @@ func TestServerAdmission_ShutdownWhileRejectionObserverWaits(t *testing.T) {
 		if n := m.late.Load(); n != 0 {
 			t.Errorf("%d callbacks after the Shutdown returned, want none", n)
 		}
-		if got := ms.acceptLogDropped.Load(); got != 1 {
+		if got := ms.SecurityEventsDropped(); got != 1 {
 			t.Errorf("dropped reports = %d, want the 1 queued", got)
 		}
 	})
@@ -483,8 +488,10 @@ func (l *stoppingLogger) Warnf(format string, args ...any) {
 	l.once.Do(func() { l.stopped <- l.srv.Load().Stop() })
 }
 
-// A Stop called from the Logger for the warning of a refusal returns, and
-// the report of that refusal, which would follow the warning, is not made.
+// A Stop called from the Logger for the warning of a refusal returns. Since
+// v1.34.0 the report of that refusal does not follow the warning: it is
+// delivered apart from it, and the Stop waits for its delivery (up to
+// v1.33.x the report followed the warning, and was not made after the Stop).
 func TestServerAdmission_StopFromRefusalWarning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newAdmissionMetrics()
@@ -508,30 +515,43 @@ func TestServerAdmission_StopFromRefusalWarning(t *testing.T) {
 		default:
 			t.Fatal("Stop from the Logger did not return")
 		}
-		if rejected, connEvents, _, _, _ := m.snapshot(); len(rejected) != 0 || countKind(connEvents, ServerConnectionRejected) != 0 {
-			t.Errorf("rejections %v, events %v reported after the Stop", rejected, connEvents)
+		if rejected, connEvents, _, _, _ := m.snapshot(); len(rejected) != 1 || countKind(connEvents, ServerConnectionRejected) != 1 {
+			t.Errorf("rejections %v, events %v once the Stop from the Logger returned, want the refusal's report", rejected, connEvents)
 		}
 	})
 }
 
-// Once nothing more is delivered for a run, an event of its accept loop is
-// dropped and counted, and no goroutine is started for it.
+// Once nothing more is delivered for a run, a report and a log entry of its
+// accept loop are dropped and counted, each in its own count, and no
+// goroutine is started for them.
 func TestServerAdmission_EventAfterDeliveryEnded(t *testing.T) {
 	m := newAdmissionMetrics()
-	ms, err := NewServer(&ServerConfig{URL: "tcp://127.0.0.1:0", Metrics: m}, holdingOne())
+	ms, err := NewServer(&ServerConfig{URL: "tcp://127.0.0.1:0", Metrics: m, Logger: NopLogger()}, holdingOne())
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	run := &serverRun{wg: &runGroup{}}
 	run.log.closed = true
+	run.reports.closed = true
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()
 	ms.acceptRefused(run, server, 1, RejectMaxClients, "rejecting %v", "pipe")
-	if got := ms.acceptLogDropped.Load(); got != 1 {
-		t.Errorf("dropped events = %d, want 1", got)
+	if got := ms.acceptReportsDropped.Load(); got != 1 {
+		t.Errorf("dropped reports = %d, want 1", got)
 	}
-	if run.log.writing || len(run.log.events) != 0 {
-		t.Errorf("writing %v, %d events queued; want nothing", run.log.writing, len(run.log.events))
+	if got := ms.acceptLogDropped.Load(); got != 1 {
+		t.Errorf("dropped log entries = %d, want 1", got)
+	}
+	if got := ms.SecurityEventsDropped(); got != 1 {
+		t.Errorf("SecurityEventsDropped = %d, want 1", got)
+	}
+	if got := ms.EventsDropped(); got != 2 {
+		t.Errorf("EventsDropped = %d, want 2", got)
+	}
+	for _, l := range []*acceptLane{&run.log, &run.reports} {
+		if l.writing || len(l.events) != 0 {
+			t.Errorf("writing %v, %d events queued; want nothing", l.writing, len(l.events))
+		}
 	}
 }
 

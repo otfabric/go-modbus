@@ -157,8 +157,9 @@ func TestServerReaderLog_WrittenWhenTheConnectionEnds(t *testing.T) {
 	})
 }
 
-// EventsDropped counts the accept loop's events and the reader's entries the
-// server dropped; each loss of reader entries is logged.
+// EventsDropped counts the accept loop's reports and log entries and the
+// reader's entries the server dropped, SecurityEventsDropped only the
+// reports; each loss of reader entries is logged.
 func TestServerEventsDropped(t *testing.T) {
 	log := &e2eLogger{}
 	ms, err := NewServer(&ServerConfig{URL: "tcp://127.0.0.1:0", Logger: log}, holdingOne())
@@ -170,8 +171,15 @@ func TestServerEventsDropped(t *testing.T) {
 	}
 	ms.acceptLogDropped.Add(2)
 	ms.readLogDropped(3)
-	if n := ms.EventsDropped(); n != 5 {
-		t.Fatalf("EventsDropped = %d, want 5", n)
+	if n := ms.SecurityEventsDropped(); n != 0 {
+		t.Fatalf("SecurityEventsDropped = %d after ordinary losses only, want 0", n)
+	}
+	ms.acceptReportsDropped.Add(7)
+	if n := ms.EventsDropped(); n != 12 {
+		t.Fatalf("EventsDropped = %d, want 12", n)
+	}
+	if n := ms.SecurityEventsDropped(); n != 7 {
+		t.Fatalf("SecurityEventsDropped = %d, want 7", n)
 	}
 	if !log.has("W ", "3 log entries of the connection's reader were dropped") {
 		t.Fatalf("no warning for the drop:\n%s", log.dump())

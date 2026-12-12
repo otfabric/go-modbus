@@ -63,7 +63,8 @@ func (id ConnectionID) String() string { return strconv.FormatUint(uint64(id), 1
 // RejectAdmissionEvicted): that
 // Rejected is delivered by the goroutine of the server that reports the
 // refusals of its accept loop, in order, after OnConnectionRejected (see
-// ConnectionMetrics). It should return quickly. One that
+// ConnectionMetrics; a Rejected that report drops is counted in
+// Server.SecurityEventsDropped). It should return quickly. One that
 // does not return normally is logged at error level with the stack, and the
 // server goes on as if it had returned. It may call Stop or Shutdown (see
 // RequestHandler).
@@ -343,7 +344,7 @@ func (mc *Client) connectionObserver() func(session.ConnEvent) {
 		case session.ConnClosed:
 			ev.Kind = ClientConnectionClosed
 		}
-		_ = mc.call("ClientConnectionMetrics.OnClientConnection", func() error { cm.OnClientConnection(ev); return nil })
+		_ = mc.callOffLane("ClientConnectionMetrics.OnClientConnection", func() error { cm.OnClientConnection(ev); return nil })
 	}
 }
 
