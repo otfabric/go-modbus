@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.33.2
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.1
+
+No library code changes.
+
+### Changed
+
+- `modbus-cli` is built on go-serial v0.7.0 (was v0.5.0) (go-serial RELEASE.md, v0.6.0 and v0.7.0). This reaches the serial Modbus transports (RTU, ASCII), through go-modbus. Both go-serial releases are additive and go-modbus opens the port with go-serial's defaults (no flow control), so a serial link behaves as before. On Linux, opening the port also reads the driver's error counters once (`TIOCGICOUNT`), ignoring a port that keeps none.
+
+---
+
 ## v1.33.1
 
 **Date:** 2026-12-12
