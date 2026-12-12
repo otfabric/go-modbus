@@ -24,7 +24,7 @@ Minor release: the server serves every framing the client has (#109). Beside `tc
 
 ### Breaking
 
-Behaviour changes of the `rtu://` server (since v1.34.0) in a minor, under the otfabric/engineering API design standard (behaviour that contradicts the specification or the library's documentation is corrected in a minor, with an option that restores the old behaviour where that is safe). Exported API is unchanged apart from the additions above.
+Behaviour changes of the `rtu://` server (relative to v1.34.x) in a minor, under the otfabric/engineering API design standard (behaviour that contradicts the specification or the library's documentation is corrected in a minor, with an option that restores the old behaviour where that is safe). Exported API is unchanged apart from the additions above.
 
 - **`PDUTap` is called on `rtu`.** The `ServerPDUTap` doc said it receives "every request a server dispatches"; up to v1.34.x an `rtu` server called it for none. Now it is called for each, a broadcast with a nil `Response`. Restore: a tap skips the exchanges whose `ClientAddr` is the device path (`ServerConfig.URL` without its scheme).
 - **A `ConnectionID` per `Start` on `rtu`.** The `ConnectionID` doc says a serial link has one and that 0 means no connection; up to v1.34.x the requests of an `rtu` server carried 0. They now carry one identifier per `Start`. Restore: none needed; code that took 0 for "the serial line" compares `ClientAddr` instead.

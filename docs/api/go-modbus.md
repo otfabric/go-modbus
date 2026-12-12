@@ -3596,21 +3596,20 @@ type ServerConfig struct {
 	SerialVerifySettings bool
 
 	// UnitIDs, when not empty, are the unit addresses this server is (built
-	// with NewUnitIDSet), as a slave
-	// on a serial line has one (MODBUS over Serial Line V1.02, 2.2: only
-	// the addressed slave answers). On rtu, ascii, rtuovertcp, rtuoverudp
-	// and asciiovertcp a frame whose unit id is neither 0 (a broadcast) nor
-	// one of them is dropped before it is served: the handler does not see
-	// it, it is not answered, tapped or reported to ServerMetrics, and it is
-	// counted in FramesDropped. NewUnitIDSet takes 1 to 247 (0 is the
-	// broadcast address, 248 to 255 are reserved), each once. ascii requires
-	// it. On rtu, the empty set (the zero value) serves every unit, as up to v1.34.x: on a line shared with
-	// other slaves that answers their requests too (a handler that returns
-	// ErrNoResponse for them avoids it), so set it there. On rtuovertcp,
-	// rtuoverudp and asciiovertcp the empty set serves every unit, as a
-	// gateway does. On tcp, tcp+tls and udp a set that is not empty is a
-	// configuration error. It is a set rather than a slice so that
-	// ServerConfig stays comparable with ==. Since v1.35.0.
+	// with NewUnitIDSet), as a slave on a serial line has one (MODBUS over
+	// Serial Line V1.02, 2.2: only the addressed slave answers). On rtu, ascii,
+	// rtuovertcp, rtuoverudp and asciiovertcp a frame whose unit id is neither
+	// 0 (a broadcast) nor one of them is dropped before it is served: the
+	// handler does not see it, it is not answered, tapped or reported to
+	// ServerMetrics, and it is counted in FramesDropped. NewUnitIDSet takes 1
+	// to 247 (0 is the broadcast address, 248 to 255 are reserved), each once.
+	// ascii requires it. On rtu, the empty set (the zero value) serves every
+	// unit, as up to v1.34.x: on a line shared with other slaves that answers
+	// their requests too (a handler that returns ErrNoResponse for them avoids
+	// it), so set it there. On rtuovertcp, rtuoverudp and asciiovertcp the
+	// empty set serves every unit, as a gateway does. On tcp, tcp+tls and udp a
+	// set that is not empty is a configuration error. It is a set rather than a
+	// slice so that ServerConfig stays comparable with ==. Since v1.35.0.
 	UnitIDs UnitIDSet
 }
 ```

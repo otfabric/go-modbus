@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//go:build !windows
+//go:build !windows && !plan9
 
 package modbus
 
