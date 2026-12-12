@@ -2613,13 +2613,13 @@ ProtocolViolationMetrics is an optional extension of ServerMetrics. A ServerConf
 
   - an MBAP header the server cannot frame: a length outside 2-254, or a protocol ID other than 0 (Err is ErrInvalidMBAPLength or ErrUnknownProtocolID; the connection is closed, nothing is answered);
   - on rtuovertcp (since v1.35.0), an RTU frame whose CRC does not match or that is longer than 256 bytes (Err is ErrBadCRC or matches ErrProtocolError; the connection is closed, nothing is answered);
-  - a request PDU shorter or longer than the fields of its function code or than its byte count announces, which on a TCP stream is what a wrong MBAP length looks like (Err matches ErrProtocolError and ErrIllegalDataValue; answered with exception 3, or 1 for a function code the server does not serve, and the connection is closed);
+  - a request PDU shorter or longer than the fields of its function code or than its byte count announces, which on a TCP stream is what a wrong MBAP length looks like (Err matches ErrProtocolError and ErrIllegalDataValue; answered with exception 3, or 1 for a function code the server does not serve, and on tcp and tcp+tls the connection is closed);
   - a complete PDU whose fields contradict one another or whose data is not what the function code takes (Err matches ErrProtocolError and ErrIllegalDataValue; answered with exception 3, the connection kept);
   - a request whose function code has the exception bit set, 0x80-0xFF (Err matches ErrIllegalFunction; not answered, the connection kept).
 
 Not reported here: a function code the server does not serve, a value out of range (a quantity of 0, an address beyond 0xFFFF) and the errors of the handlers, ErrProtocolError included. Those are ordinary outcomes, reported to ServerMetrics.OnError and ServerConfig.PDUTap. A request that is reported here is also reported there, when it was framed, and ConnectionCloseMetrics reports the close of a connection it ended.
 
-Until v1.34.x only tcp and tcp+tls reported here; since v1.35.0 every scheme reports the requests it framed. A frame a serial line, asciiovertcp or a datagram server drops without framing it (see Server.FramesDropped) is not reported. A server without connections (rtu, ascii, udp, rtuoverudp) closes nothing: Closed reports what a connection would have had.
+Every scheme reports the requests it framed: tcp and tcp+tls, rtu (since v1.34.0, with ConnectionID 0 up to v1.34.x) and, since v1.35.0, the other schemes. A frame a serial line, asciiovertcp or a datagram server drops without framing it (see Server.FramesDropped), or that is addressed to another unit (ServerConfig.UnitIDs), is not reported. On every scheme but tcp and tcp+tls the end of a frame is known, so a PDU whose length disagrees with its function code closes nothing (Closed is false; since v1.35.0, up to v1.34.x rtu reported true without closing anything).
 
 OnProtocolViolation runs on the connection's goroutine, after ServerMetrics.OnError for a framed request and before ConnectionLifecycleMetrics.OnConnectionClosed. It must not block; one that does not return normally is logged, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
@@ -3151,6 +3151,9 @@ type Server struct {
 	// framesDropped counts the request frames dropped without being served
 	// (see FramesDropped).
 
+	// filterUnits: ServerConfig.UnitIDs is not empty, and a frame for
+	// another unit is dropped (see otherUnit).
+
 	// evictedHandshakes counts the connections closed to make room for a
 	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
 	// their handshake may still be running the application's code. Guarded
@@ -3275,7 +3278,8 @@ func (ms *Server) FramesDropped() uint64
 FramesDropped returns how many request frames the server received and dropped, since NewServer, without serving them and without closing a connection for them (since v1.35.0):
 
   - on a serial line (rtu, ascii) and on asciiovertcp, a frame whose CRC or LRC does not match, or that is malformed, too long or cut short: the server answers nothing, as a device that detects a communication error does (Modbus Application Protocol V1.1b3, 7), and reads the next frame;
-  - on a datagram server (udp, rtuoverudp), a datagram that is not one well-formed request (it is larger than the largest request, shorter than a header, its MBAP length or CRC does not match), and a request that found 16 requests already waiting for a handler.
+  - on a datagram server (udp, rtuoverudp), a datagram that is not one well-formed request (it is larger than the largest request, shorter than a header, its MBAP length or CRC does not match), and a request that found 16 requests already waiting for a handler;
+  - with ServerConfig.UnitIDs, a frame for another unit (not logged: on a shared line it is ordinary traffic).
 
 A frame that ends a connection (an MBAP header the server cannot frame, an rtuovertcp frame whose CRC does not match) is not counted here: ConnectionCloseMetrics and ProtocolViolationMetrics report it.
 
@@ -3375,7 +3379,8 @@ type ServerConfig struct {
 	// to 10. It applies to every scheme with connections (tcp, tcp+tls,
 	// rtuovertcp, asciiovertcp), as AllowClient, AllowClientTimeout,
 	// MaxClientsPerHost, MaxPendingPerHost, FirstRequestTimeout and
-	// FrameTimeout do; a datagram server refuses them. On tcp+tls a connection whose TLS handshake has not completed
+	// FrameTimeout do; udp, rtuoverudp and ascii refuse them, rtu ignores
+	// them. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
@@ -3579,8 +3584,9 @@ type ServerConfig struct {
 	// whose writes it still serves (2.1). A frame it cannot use (bad CRC or
 	// LRC, malformed, cut short) is dropped and counted (FramesDropped). A
 	// callback that calls runtime.Goexit leaves its request unanswered; the
-	// server goes on serving the line from the next request. The other
-	// schemes ignore these fields.
+	// server goes on serving the line from the next request. tcp and tcp+tls
+	// ignore these fields; udp, rtuovertcp, rtuoverudp and asciiovertcp
+	// refuse them.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -3588,6 +3594,24 @@ type ServerConfig struct {
 	SerialFlowControl    serial.FlowControl
 	SerialRS485          serial.RS485Config
 	SerialVerifySettings bool
+
+	// UnitIDs, when not empty, are the unit addresses this server is (built
+	// with NewUnitIDSet), as a slave
+	// on a serial line has one (MODBUS over Serial Line V1.02, 2.2: only
+	// the addressed slave answers). On rtu, ascii, rtuovertcp, rtuoverudp
+	// and asciiovertcp a frame whose unit id is neither 0 (a broadcast) nor
+	// one of them is dropped before it is served: the handler does not see
+	// it, it is not answered, tapped or reported to ServerMetrics, and it is
+	// counted in FramesDropped. NewUnitIDSet takes 1 to 247 (0 is the
+	// broadcast address, 248 to 255 are reserved), each once. ascii requires
+	// it. On rtu, the empty set (the zero value) serves every unit, as up to v1.34.x: on a line shared with
+	// other slaves that answers their requests too (a handler that returns
+	// ErrNoResponse for them avoids it), so set it there. On rtuovertcp,
+	// rtuoverudp and asciiovertcp the empty set serves every unit, as a
+	// gateway does. On tcp, tcp+tls and udp a set that is not empty is a
+	// configuration error. It is a set rather than a slice so that
+	// ServerConfig stays comparable with ==. Since v1.35.0.
+	UnitIDs UnitIDSet
 }
 ```
 
@@ -3965,6 +3989,56 @@ const (
 	TransportASCIIOverTCP TransportKind = "asciiovertcp"
 )
 ```
+
+### type UnitIDSet
+
+```go
+type UnitIDSet struct {
+	// contains filtered or unexported fields
+}
+```
+
+UnitIDSet is a set of slave addresses, the units a server is (ServerConfig.UnitIDs). It is a value, comparable with ==, so that ServerConfig stays comparable; the zero value is the empty set. Build one with NewUnitIDSet. Since v1.35.0.
+
+#### func MustUnitIDSet
+
+```go
+func MustUnitIDSet(ids ...uint8) UnitIDSet
+```
+
+MustUnitIDSet is NewUnitIDSet for ids known to be valid: it panics where NewUnitIDSet returns an error.
+
+#### func NewUnitIDSet
+
+```go
+func NewUnitIDSet(ids ...uint8) (UnitIDSet, error)
+```
+
+NewUnitIDSet returns the set of ids. Each is a slave address, 1 to 247 (MODBUS over Serial Line V1.02, 2.2: 0 is the broadcast address, 248 to 255 are reserved), given once; anything else is refused with a \*ConfigurationError for the field UnitIDs.
+
+#### func (UnitIDSet) Contains
+
+```go
+func (s UnitIDSet) Contains(id uint8) bool
+```
+
+Contains reports whether id is in the set.
+
+#### func (UnitIDSet) IDs
+
+```go
+func (s UnitIDSet) IDs() []uint8
+```
+
+IDs returns the units of the set in ascending order, in a new slice.
+
+#### func (UnitIDSet) IsEmpty
+
+```go
+func (s UnitIDSet) IsEmpty() bool
+```
+
+IsEmpty reports whether the set holds no unit.
 
 ### type WordOrder
 

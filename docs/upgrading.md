@@ -2,16 +2,25 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
-## v1.35.0: the `rtu://` server reports like the others
+## v1.35.0: the `rtu://` server reports like the others and opens 8N2
 
 What changed, on `rtu://` servers only (the other new server schemes are new):
 
-- `ServerConfig.PDUTap` is called for every request the server serves (up to v1.34.x it was not called on `rtu`), a broadcast with a nil `Response`.
-- The requests of one `Start` carry a `ConnectionID` of their own in `ServerPDUExchange`, `AuthorizationRequest`, `ProtocolViolation` and the handler's request (up to v1.34.x 0).
+- `ServerConfig.PDUTap` is called for every request the server serves (up to v1.34.x it was not called on `rtu`, contrary to its doc), a broadcast with a nil `Response`.
+- The requests of one `Start` carry a `ConnectionID` of their own in `ServerPDUExchange`, `AuthorizationRequest`, `ProtocolViolation` and the handler's request (up to v1.34.x 0, which the doc reserves for "no connection").
+- Without parity and with `StopBits` 0 the port opens with 2 stop bits, as MODBUS over Serial Line V1.02 section 2.5.1 requires and the client does (up to v1.34.x the port's default, 1).
+- A reserved or vendor Diagnostics (FC08) sub-function ends at the line's silence instead of after 8 bytes; a two-byte one is read as before.
+- `ProtocolViolation.Closed` is false for a malformed PDU: nothing is closed on a serial line.
 - A frame dropped for a bad CRC (and the other frames the line drops) is counted in the new `Server.FramesDropped`, and still logged.
 - A `Stop` or `Shutdown` called from one of the server's callbacks returns at once, as on `tcp`; up to v1.34.x it waited for `StopTimeout` (10 s by default) and then returned an error matching `context.DeadlineExceeded`.
+- New, opt-in: `ServerConfig.UnitIDs`. Without it the server still serves every unit, which on a line shared with other slaves answers their requests too.
 
-What to do: nothing, unless an application treated `ConnectionID` 0 as "the serial line" (compare `ClientAddr`, the device path, instead), or set no `PDUTap` expecting `rtu` to skip it.
+What to do:
+
+- A device that expects 8N1 without parity: set `StopBits: 1`.
+- A tap that should not see the serial line: skip the exchanges whose `ClientAddr` is the device path.
+- Code that took `ConnectionID` 0 for "the serial line" compares `ClientAddr` instead.
+- On a shared line, set `UnitIDs: modbus.MustUnitIDSet(<address>)`.
 
 ## v1.34.0: security reports have capacity of their own
 

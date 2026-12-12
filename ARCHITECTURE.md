@@ -112,7 +112,11 @@ through `serveRequest`:
 
 Serial framings (every scheme but `tcp`, `tcp+tls` and `udp`) answer no
 broadcast; the decision is made after `serveRequest`, so the handler and the
-reports see the request.
+reports see the request. A frame for a unit outside `ServerConfig.UnitIDs` is dropped
+before `serveRequest` (by the connection's reader, the serial line's loop or
+the datagram reader), so nothing sees it. Every framing but `tcp` and
+`tcp+tls` delimits its frames (`framesDelimited`): a malformed PDU there is
+answered and the next frame read, never a reason to close.
 
 ### Locking model
 

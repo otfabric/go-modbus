@@ -92,7 +92,8 @@ type ServerConfig struct {
 	// to 10. It applies to every scheme with connections (tcp, tcp+tls,
 	// rtuovertcp, asciiovertcp), as AllowClient, AllowClientTimeout,
 	// MaxClientsPerHost, MaxPendingPerHost, FirstRequestTimeout and
-	// FrameTimeout do; a datagram server refuses them. On tcp+tls a connection whose TLS handshake has not completed
+	// FrameTimeout do; udp, rtuoverudp and ascii refuse them, rtu ignores
+	// them. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
@@ -296,8 +297,9 @@ type ServerConfig struct {
 	// whose writes it still serves (2.1). A frame it cannot use (bad CRC or
 	// LRC, malformed, cut short) is dropped and counted (FramesDropped). A
 	// callback that calls runtime.Goexit leaves its request unanswered; the
-	// server goes on serving the line from the next request. The other
-	// schemes ignore these fields.
+	// server goes on serving the line from the next request. tcp and tcp+tls
+	// ignore these fields; udp, rtuovertcp, rtuoverudp and asciiovertcp
+	// refuse them.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -1500,7 +1502,9 @@ func (ms *Server) Addr() net.Addr {
 //   - on a datagram server (udp, rtuoverudp), a datagram that is not one
 //     well-formed request (it is larger than the largest request, shorter
 //     than a header, its MBAP length or CRC does not match), and a request
-//     that found 16 requests already waiting for a handler.
+//     that found 16 requests already waiting for a handler;
+//   - with ServerConfig.UnitIDs, a frame for another unit (not logged: on a
+//     shared line it is ordinary traffic).
 //
 // A frame that ends a connection (an MBAP header the server cannot frame,
 // an rtuovertcp frame whose CRC does not match) is not counted here:

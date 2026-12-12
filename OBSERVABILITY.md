@@ -348,7 +348,8 @@ worker, with the context of the run. Neither has connections:
 `ServerConnectionMetrics`, `TLSHandshakeMetrics` and `CloseConnection` see
 nothing of them, and the requests of a `Start` share one `ConnectionID`.
 `ServerMetrics`, `Authorizer`, `AuthorizationDecisionMetrics`,
-`ProtocolViolationMetrics` (requests framed; there is nothing to close) and
+`ProtocolViolationMetrics` (requests framed; `Closed` is false: the end of
+each frame is known) and
 `PDUTap` (since v1.35.0 also on `rtu`) report their requests as on `tcp`. The
 log entries of a datagram server's reader (a failed read, a dropped
 datagram) go through the accept loop's log lane: at most 64 wait, more are
@@ -361,7 +362,8 @@ a server dropped without answering them and without closing a connection: on
 `rtu`, `ascii` and `asciiovertcp` a frame whose CRC or LRC does not match or
 that is malformed, too long or cut short (each also logged at warning level);
 on `udp` and `rtuoverudp` a datagram that is not one well-formed request and
-a request that found the queue full. A frame that closes a connection
+a request that found the queue full; and, with `ServerConfig.UnitIDs`, a frame
+for another unit (not logged: on a shared line it is ordinary traffic). A frame that closes a connection
 (`rtuovertcp` with a bad CRC, a malformed MBAP header) is not counted there:
 `ConnectionCloseMetrics` (`CloseMalformedFrame`) and
 `ProtocolViolationMetrics` report it.

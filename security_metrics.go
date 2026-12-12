@@ -181,7 +181,8 @@ type AcceptErrorMetrics interface {
 //     than its byte count announces, which on a TCP stream is what a wrong
 //     MBAP length looks like (Err matches ErrProtocolError and
 //     ErrIllegalDataValue; answered with exception 3, or 1 for a function
-//     code the server does not serve, and the connection is closed);
+//     code the server does not serve, and on tcp and tcp+tls the connection
+//     is closed);
 //   - a complete PDU whose fields contradict one another or whose data is
 //     not what the function code takes (Err matches ErrProtocolError and
 //     ErrIllegalDataValue; answered with exception 3, the connection kept);
@@ -195,12 +196,14 @@ type AcceptErrorMetrics interface {
 // is reported here is also reported there, when it was framed, and
 // ConnectionCloseMetrics reports the close of a connection it ended.
 //
-// Until v1.34.x only tcp and tcp+tls reported here; since v1.35.0 every
-// scheme reports the requests it framed. A frame a serial line, asciiovertcp
-// or a datagram server drops without framing it (see Server.FramesDropped)
-// is not reported. A server without connections (rtu, ascii, udp,
-// rtuoverudp) closes nothing: Closed reports what a connection would have
-// had.
+// Every scheme reports the requests it framed: tcp and tcp+tls, rtu (since
+// v1.34.0, with ConnectionID 0 up to v1.34.x) and, since v1.35.0, the other
+// schemes. A frame a serial line, asciiovertcp or a datagram server drops
+// without framing it (see Server.FramesDropped), or that is addressed to
+// another unit (ServerConfig.UnitIDs), is not reported. On every scheme but
+// tcp and tcp+tls the end of a frame is known, so a PDU whose length
+// disagrees with its function code closes nothing (Closed is false; since
+// v1.35.0, up to v1.34.x rtu reported true without closing anything).
 //
 // OnProtocolViolation runs on the connection's goroutine, after
 // ServerMetrics.OnError for a framed request and before

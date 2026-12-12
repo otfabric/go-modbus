@@ -233,7 +233,8 @@ or `ServerConfig.URL`.
 >
 > The server serves every scheme (UDP, ASCII and the tunnelled framings since
 > v1.35.0). A UDP server answers whatever source a datagram names; serve it on
-> a trusted network only ([SECURITY.md](SECURITY.md)). The settings each server
+> a trusted network only ([SECURITY.md](SECURITY.md)). On a serial line shared
+> with other slaves, set `ServerConfig.UnitIDs` (required for `ascii://`). The settings each server
 > scheme takes are in [API.md § 3.1.1](API.md#311-server-transports).
 >
 > Standard ports: use `modbus.PortModbusTCP` (502) or `modbus.PortModbusTLS` (802) in URLs or docs; RTU over TCP has no standard port.

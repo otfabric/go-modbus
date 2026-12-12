@@ -14,14 +14,30 @@ What it implements, function by function, is in
   ([API.md](API.md#311-server-transports)).
 - **UDP servers admit no source.** A `udp` or `rtuoverudp` server cannot tell
   a spoofed source address from a real one, so it keeps no per-source limit,
-  and its answers (up to about 21 times the size of a request) can be sent to
-  a forged source. It is for trusted networks; `ServerConfig.Authorizer` can
-  refuse requests by `ClientAddr`, but not stop a request from being read.
+  and its answers can be sent to a forged source: up to about 32 times the
+  size of the request on `udp` and about 64 times on `rtuoverudp` (Report
+  Server ID, FC17), depending on the function codes the handler serves. It is
+  for trusted networks. `ServerConfig.Authorizer` can refuse requests by
+  `ClientAddr`, but that authenticates nothing: it can refuse sources, never
+  grant them, since a datagram that forges an allowed source has its writes
+  executed. Every datagram is still read.
 - **RTU over TCP cannot resynchronise.** An `rtuovertcp` frame whose CRC does
   not match closes the connection, as there is no silence on a stream to find
-  the next frame by. A Return Query Data request (or a function code the
-  server does not frame) ends at the first length whose CRC matches, which
-  data that contains its own CRC can end early (1 in 65536 per length tried).
+  the next frame by. A Return Query Data request, a reserved or vendor
+  Diagnostics sub-function, or a function code the server does not frame ends
+  at the first length whose CRC matches, which data that contains its own CRC
+  can end early (1 in 65536 per length tried).
+- **An `rtu://` server without `UnitIDs` does not conform on a shared line.**
+  As up to v1.34.x it serves every unit id, so on a line with other slaves it
+  answers their requests (a function its handler lacks with Illegal Function,
+  a malformed request with Illegal Data Value), which only the addressed slave
+  may do (MODBUS over Serial Line V1.02, 2.2). Set `ServerConfig.UnitIDs`
+  there; `ascii://` requires it. The tunnels (`rtuovertcp`, `asciiovertcp`,
+  `rtuoverudp`) serve every unit without it, as a gateway does.
+- **The ASCII end of frame is LF.** The server does not honour Change ASCII
+  Input Delimiter (FC08 sub-function 00 03, MODBUS over Serial Line V1.02,
+  2.5.2.1): the request reaches the handler, which should answer it with
+  `ErrIllegalFunction`.
 - **Vendor and user-defined function codes.** The client has no call that
   sends an arbitrary PDU, and the server answers them with exception 1
   (illegal function).
