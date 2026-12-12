@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-serial"
 
 	"github.com/otfabric/go-modbus/internal/appframe"
+	"github.com/otfabric/go-modbus/internal/connid"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -618,6 +619,14 @@ type Server struct {
 	// listen opens the listener of Start; nil is net.Listen. Tests replace it
 	// with an in-memory listener.
 	listen func(network, address string) (net.Listener, error)
+	// listenPacket opens the socket of a datagram server in Start; nil is
+	// net.ListenPacket. udpConn is the socket the last Start opened.
+	listenPacket func(network, address string) (net.PacketConn, error)
+	udpConn      net.PacketConn
+
+	// framesDropped counts the request frames dropped without being served
+	// (see FramesDropped).
+	framesDropped atomic.Uint64
 
 	// evictedHandshakes counts the connections closed to make room for a
 	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
@@ -838,12 +847,24 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		}
 		ms.transportType = modbusTCPOverTLS
 
-	case "rtu":
-		if ms.conf.ConnectionAuthorizer != nil {
-			return nil, newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
+	case "rtuovertcp", "asciiovertcp":
+		if ms.conf.Timeout == 0 {
+			ms.conf.Timeout = 120 * time.Second
 		}
-		if ms.conf.ConfigureTLS != nil {
-			return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+		if ms.conf.MaxClients == 0 {
+			ms.conf.MaxClients = 10
+		}
+		if err = refuseTLS(&ms.conf); err != nil {
+			return nil, err
+		}
+		ms.transportType = modbusRTUOverTCP
+		if serverType == "asciiovertcp" {
+			ms.transportType = modbusASCIIOverTCP
+		}
+
+	case "rtu", "ascii":
+		if err = refuseTLS(&ms.conf); err != nil {
+			return nil, err
 		}
 		if ms.conf.Timeout == 0 {
 			ms.conf.Timeout = time.Second
@@ -855,6 +876,33 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 			return nil, err
 		}
 		ms.transportType = modbusRTU
+		if serverType == "ascii" {
+			// The client's defaults: the 10-bit character of ASCII mode,
+			// 7 data bits, with 2 stop bits when no parity is used (MODBUS
+			// over Serial Line V1.02, 2.5.2).
+			if ms.conf.DataBits == 0 {
+				ms.conf.DataBits = 7
+			}
+			if ms.conf.StopBits == 0 {
+				ms.conf.StopBits = 1
+				if ms.conf.Parity == ParityNone {
+					ms.conf.StopBits = 2
+				}
+			}
+			ms.transportType = modbusASCII
+		}
+
+	case "udp", "rtuoverudp":
+		if err = refuseConnectionSettings(&ms.conf); err != nil {
+			return nil, err
+		}
+		if ms.conf.Timeout == 0 {
+			ms.conf.Timeout = time.Second
+		}
+		ms.transportType = modbusTCPOverUDP
+		if serverType == "rtuoverudp" {
+			ms.transportType = modbusRTUOverUDP
+		}
 
 	default:
 		err = newConfigurationError("URL", fmt.Sprintf("unsupported scheme %q", serverType))
@@ -862,6 +910,51 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 	}
 
 	return
+}
+
+// refuseTLS returns a configuration error when conf sets a hook of the
+// tcp+tls scheme: ConnectionAuthorizer and ConfigureTLS decide on, and
+// configure, the TLS of a connection, which no other scheme has.
+func refuseTLS(conf *ServerConfig) error {
+	if conf.ConnectionAuthorizer != nil {
+		return newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
+	}
+	if conf.ConfigureTLS != nil {
+		return newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+	}
+	return nil
+}
+
+// refuseConnectionSettings returns a configuration error when conf, the
+// configuration of a datagram server (udp, rtuoverudp), sets what applies to
+// connections only: a datagram server admits no connection (MaxClients,
+// MaxClientsPerHost, MaxPendingPerHost), has none to filter by its address
+// (AllowClient: the source address of a datagram is not authenticated, and
+// the Authorizer, which sees it with each request, decides instead), to time
+// out (FirstRequestTimeout, FrameTimeout) or to secure with TLS.
+func refuseConnectionSettings(conf *ServerConfig) error {
+	const why = "does not apply to a datagram server (udp, rtuoverudp): it has no connections"
+	for _, f := range []struct {
+		field string
+		set   bool
+	}{
+		{"MaxClients", conf.MaxClients != 0},
+		{"MaxClientsPerHost", conf.MaxClientsPerHost != 0},
+		{"MaxPendingPerHost", conf.MaxPendingPerHost != 0},
+		{"AllowClient", conf.AllowClient != nil},
+		{"AllowClientTimeout", conf.AllowClientTimeout != 0},
+		{"FirstRequestTimeout", conf.FirstRequestTimeout != 0},
+		{"FrameTimeout", conf.FrameTimeout != 0},
+		{"TLSServerCert", conf.TLSServerCert != nil},
+		{"TLSClientCAs", conf.TLSClientCAs != nil},
+		{"TLSHandshakeTimeout", conf.TLSHandshakeTimeout != 0},
+		{"ConnectionAuthorizerTimeout", conf.ConnectionAuthorizerTimeout != 0},
+	} {
+		if f.set {
+			return newConfigurationError(f.field, why)
+		}
+	}
+	return refuseTLS(conf)
 }
 
 // Start begins accepting client connections. It is safe to call multiple times;
@@ -880,7 +973,7 @@ func (ms *Server) Start() (err error) {
 	ms.stopCtx, ms.stopCancel = run.ctx, run.cancel
 
 	switch ms.transportType {
-	case modbusTCP, modbusTCPOverTLS:
+	case modbusTCP, modbusTCPOverTLS, modbusRTUOverTCP, modbusASCIIOverTCP:
 		listen := ms.listen
 		if listen == nil {
 			listen = net.Listen
@@ -897,7 +990,7 @@ func (ms *Server) Start() (err error) {
 		go ms.acceptTCPClients(run)
 		run.closer = run.listener
 
-	case modbusRTU:
+	case modbusRTU, modbusASCII:
 		spw := newSerialPortWrapper(&serialPortConfig{
 			Device: ms.conf.URL, Speed: ms.conf.Speed, DataBits: ms.conf.DataBits, Parity: ms.conf.Parity,
 			StopBits: ms.conf.StopBits, VerifySettings: ms.conf.SerialVerifySettings,
@@ -911,10 +1004,34 @@ func (ms *Server) Start() (err error) {
 		// The transport is made here, before Start returns: making it
 		// discards what the port received before (stale bytes), and a
 		// request the master sends once Start returned must not be.
-		rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
-			newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+		var lt lineTransport
+		if ms.transportType == modbusRTU {
+			rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
+				newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+			rt.OnDropped = ms.frameDropped
+			lt = rt
+		} else {
+			al := inttrans.NewASCIILine(spw, ms.conf.Timeout,
+				newLogger(fmt.Sprintf("ascii-server(%s)", ms.conf.URL), ms.conf.Logger))
+			al.OnDropped = ms.frameDropped
+			lt = al
+		}
 		run.wg.Add(1)
-		go ms.serveRTU(run, rt)
+		go ms.serveLine(run, lt, ConnectionID(connid.Next()), new(uint64))
+
+	case modbusTCPOverUDP, modbusRTUOverUDP:
+		listen := ms.listenPacket
+		if listen == nil {
+			listen = net.ListenPacket
+		}
+		pc, lerr := listen("udp", ms.conf.URL)
+		if lerr != nil {
+			run.cancel(ErrServerStopped)
+			return lerr
+		}
+		ms.udpConn = pc
+		run.closer = pc
+		ms.startDatagrams(run, pc)
 
 	default:
 		run.cancel(ErrServerStopped)
@@ -1230,10 +1347,38 @@ func (ms *Server) abandonCloses(c *clientsClosing) {
 func (ms *Server) Addr() net.Addr {
 	ms.lock.Lock()
 	defer ms.lock.Unlock()
+	if ms.udpConn != nil {
+		return ms.udpConn.LocalAddr()
+	}
 	if ms.tcpListener == nil {
 		return nil
 	}
 	return ms.tcpListener.Addr()
+}
+
+// FramesDropped returns how many request frames the server received and
+// dropped, since NewServer, without serving them and without closing a
+// connection for them (since v1.35.0):
+//
+//   - on a serial line (rtu, ascii) and on asciiovertcp, a frame whose CRC
+//     or LRC does not match, or that is malformed, too long or cut short: the
+//     server answers nothing, as a device that detects a communication error
+//     does (Modbus Application Protocol V1.1b3, 7), and reads the next frame;
+//   - on a datagram server (udp, rtuoverudp), a datagram that is not one
+//     well-formed request (it is larger than the largest request, shorter
+//     than a header, its MBAP length or CRC does not match), and a request
+//     that found datagramQueue requests waiting for a handler.
+//
+// A frame that ends a connection (an MBAP header the server cannot frame,
+// an rtuovertcp frame whose CRC does not match) is not counted here:
+// ConnectionCloseMetrics and ProtocolViolationMetrics report it.
+func (ms *Server) FramesDropped() uint64 {
+	return ms.framesDropped.Load()
+}
+
+// frameDropped counts a request frame dropped for err (see FramesDropped).
+func (ms *Server) frameDropped(error) {
+	ms.framesDropped.Add(1)
 }
 
 // Stop stops the server and blocks until all handler goroutines have exited,

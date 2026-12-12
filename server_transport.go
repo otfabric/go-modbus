@@ -116,7 +116,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 		default:
 			if limit > 0 {
 				evicted, evictedID, evictedCancel = ms.evictOverShareLocked()
-				if evicted != nil && ms.transportType == modbusTCP {
+				if evicted != nil && ms.transportType != modbusTCPOverTLS {
 					evictedReason = RejectAdmissionEvicted
 				}
 			}
@@ -620,7 +620,7 @@ func (ms *Server) handleTCPClient(run *serverRun, share *runShare, sock net.Conn
 			return
 		}
 	}
-	if ms.transportType == modbusTCP {
+	if ms.transportType != modbusTCPOverTLS {
 		// Admitted: AllowClient allowed it, or there is none.
 		ms.lock.Lock()
 		ms.endAdmissionLocked(sc)
@@ -628,10 +628,9 @@ func (ms *Server) handleTCPClient(run *serverRun, share *runShare, sock net.Conn
 	}
 
 	switch ms.transportType {
-	case modbusTCP:
+	case modbusTCP, modbusRTUOverTCP, modbusASCIIOverTCP:
 		ms.serveConn(run, share, withConn(connCtx, st), connCancel,
-			newTCPTransport(sock, ms.conf.Timeout, ms.conf.Logger),
-			sock.RemoteAddr().String(), "")
+			ms.newServerStream(sock), sock.RemoteAddr().String(), "")
 
 	case modbusTCPOverTLS:
 		start := time.Now()
@@ -691,8 +690,7 @@ func (ms *Server) handleTCPClient(run *serverRun, share *runShare, sock net.Conn
 				break
 			}
 			ms.serveConn(run, share, ctx, connCancel,
-				newTCPTransport(tlsSock, ms.conf.Timeout, ms.conf.Logger),
-				sock.RemoteAddr().String(), clientRole)
+				ms.newServerStream(tlsSock), sock.RemoteAddr().String(), clientRole)
 		}
 
 	default:
@@ -733,7 +731,7 @@ const answeredCloseDrain = 100 * time.Millisecond
 // connection, so it must not run the application's code again after the
 // callback that called Shutdown, apart from the outcome of the request that
 // callback belongs to.
-func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelCauseFunc, t *inttrans.TCP, clientAddr, clientRole string) {
+func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelCauseFunc, t inttrans.ServerStream, clientAddr, clientRole string) {
 	type inbound struct {
 		req      *adu.Request
 		txnID    uint16
@@ -742,10 +740,6 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		// reading its PDU (inttrans.RequestLengthError); req has no payload.
 		lengthErr *inttrans.RequestLengthError
 	}
-	// A request of a fixed-size function code whose MBAP length disagrees is
-	// rejected as soon as its function code is read (see
-	// malformedRequestError).
-	t.RequestPDULength = requestPDULength
 	// readLog: the reader never runs the application's Logger. It records
 	// its entries here, at most deferred.Limit of them, dropping and counting
 	// the others, and this goroutine writes them before it dispatches the
@@ -753,8 +747,11 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	var readLog *deferred.Recorder
 	if ms.conf.Logger != nil && !logging.IsNop(ms.conf.Logger) {
 		readLog = deferred.New(ms.readLogDropped)
-		t.ReadLogger = deferred.Logger(readLog, t.Logger)
+		t.RecordReads(func(l logging.Logger) logging.Logger { return deferred.Logger(readLog, l) })
 	}
+	// serial: the requests are frames of a serial line (rtuovertcp,
+	// asciiovertcp), whose broadcasts (unit id 0) are not answered.
+	serial := ms.transportType == modbusRTUOverTCP || ms.transportType == modbusASCIIOverTCP
 	queue := make(chan inbound, serverPipelineDepth)
 	quit := make(chan struct{})
 	readerDone := make(chan struct{})
@@ -766,10 +763,11 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// cause is the first reason the connection ended for, set by the reader or
 	// by the loop below.
 	var cause closeCause
-	// badHeader is the MBAP header the reader could not frame, written by the
-	// reader before it ends (hasBadHeader), read once it has.
-	var badHeader [adu.MBAPHeaderLength]byte
-	hasBadHeader := false
+	// badFrame is the frame the reader could not frame (an MBAP header, the
+	// start of an RTU frame), written by the reader before it ends
+	// (hasBadFrame), read once it has.
+	var badFrame inttrans.BadFrame
+	hasBadFrame := false
 	// lifecycleOpened and eventOpened: OnConnectionOpened and the
 	// ServerConnectionOpened event were reported (a callback that exits in
 	// one of them has been told), so the close is reported to the same
@@ -786,19 +784,21 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		if share.released.Load() {
 			return
 		}
-		if hasBadHeader && ms.violationMetrics != nil {
+		if hasBadFrame && ms.violationMetrics != nil {
 			reason, err := cause.get()
 			if reason == CloseMalformedFrame {
 				ms.reportViolation(ProtocolViolation{
-					ConnectionID:  st.id,
-					ClientAddr:    clientAddr,
-					ClientRole:    clientRole,
-					TransactionID: adu.BytesToUint16(adu.BigEndian, badHeader[0:2]),
-					ProtocolID:    adu.BytesToUint16(adu.BigEndian, badHeader[2:4]),
-					Length:        adu.BytesToUint16(adu.BigEndian, badHeader[4:6]),
-					UnitID:        badHeader[6],
-					Err:           err,
-					Closed:        true,
+					ConnectionID:    st.id,
+					ClientAddr:      clientAddr,
+					ClientRole:      clientRole,
+					TransactionID:   badFrame.TransactionID,
+					ProtocolID:      badFrame.ProtocolID,
+					Length:          badFrame.Length,
+					UnitID:          badFrame.UnitID,
+					FunctionCode:    FunctionCode(badFrame.FunctionCode),
+					HasFunctionCode: badFrame.HasFunctionCode,
+					Err:             err,
+					Closed:          true,
 				})
 				if share.released.Load() {
 					return
@@ -888,12 +888,12 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	armLocked()
 	mu.Unlock()
 	if ms.conf.FrameTimeout > 0 {
-		t.OnFrameStart = func() {
+		t.SetOnFrameStart(func() {
 			mu.Lock()
 			inFrame, frameDeadline = true, time.Now().Add(ms.conf.FrameTimeout)
 			armLocked()
 			mu.Unlock()
-		}
+		})
 	}
 
 	go func() {
@@ -905,7 +905,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 			if err != nil && !errors.As(err, &lengthErr) {
 				// Disconnected, idle for too long, not speaking Modbus/TCP, or
 				// closed by the server.
-				badHeader, hasBadHeader = t.LastBadHeader()
+				badFrame, hasBadFrame = t.BadFrame()
 				reason, rerr := readCloseReason(run.ctx, st.sc, err)
 				if reason == CloseIdleTimeout {
 					// Which of the limits ran out.
@@ -992,6 +992,11 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		} else {
 			res, closeLink = ms.serveRequest(connCtx, in.req, in.txnID, clientAddr, clientRole)
 		}
+		if serial && in.req.UnitID == 0 {
+			// A broadcast is not answered (MODBUS over Serial Line V1.02,
+			// 2.1).
+			res = nil
+		}
 		if !share.released.Load() {
 			ms.tapServerExchange(connCtx, in.req, res, clientAddr, clientRole, in.received)
 		}
@@ -1041,7 +1046,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		// (the reader, until it stops at its next handover, then here), so
 		// that closing does not reset the connection under the answer. What
 		// is read is not served.
-		if hc, ok := t.Socket.(interface{ CloseWrite() error }); ok {
+		if hc, ok := t.Conn().(interface{ CloseWrite() error }); ok {
 			_ = hc.CloseWrite()
 		}
 		mu.Lock()
@@ -1049,7 +1054,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		_ = t.SetReadDeadline(time.Now().Add(answeredCloseDrain))
 		mu.Unlock()
 		<-readerDone
-		_, _ = io.Copy(io.Discard, t.Socket)
+		_, _ = io.Copy(io.Discard, t.Conn())
 	}
 	_ = t.Close()
 	<-readerDone
@@ -1094,7 +1099,9 @@ func readCloseReason(runCtx context.Context, sc *serverConn, err error) (CloseRe
 		return CloseClientClosed, err
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		return CloseIdleTimeout, err
-	case errors.Is(err, ErrInvalidMBAPLength), errors.Is(err, ErrUnknownProtocolID):
+	case errors.Is(err, ErrInvalidMBAPLength), errors.Is(err, ErrUnknownProtocolID),
+		errors.Is(err, ErrBadCRC), errors.Is(err, ErrProtocolError):
+		// An MBAP header, or an rtuovertcp frame, the reader cannot frame.
 		return CloseMalformedFrame, err
 	default:
 		return CloseReadFailed, err
