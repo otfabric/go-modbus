@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-serial"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
 // Tests of the server framings beside tcp and tcp+tls that look at the wire:
@@ -842,6 +843,59 @@ func TestSerialServerLineFaults(t *testing.T) {
 	run.wg.Wait()
 	if !l.has("answer not written", "line busy") || !l.has("serial line", "framing broke") {
 		t.Fatalf("log:\n%s", l.dump())
+	}
+}
+
+// countingLine is a fakeLine that counts the answers written.
+type countingLine struct {
+	fakeLine
+	writes int
+}
+
+func (c *countingLine) WriteResponse(*adu.Response) error {
+	c.writes++
+	return nil
+}
+
+// A request read from the line after Stop began, or after a Shutdown from a
+// callback released the line's share, is neither dispatched nor answered:
+// the share makes no callback the stop did not wait for.
+func TestSerialServerLineReadAfterStop(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(run *serverRun, share *runShare)
+	}{
+		{"run stopped", func(run *serverRun, _ *runShare) { run.cancel(ErrServerStopped) }},
+		{"share released", func(_ *serverRun, share *runShare) { share.released.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &unitOneRegisters{}
+			srv, err := NewServer(&ServerConfig{URL: "rtu:///dev/x"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := &serverRun{wg: &runGroup{}}
+			run.ctx, run.cancel = context.WithCancelCause(context.Background())
+			defer run.cancel(nil)
+			share := run.wg.newShare()
+			defer run.wg.doneShare(share)
+			line := &countingLine{fakeLine: fakeLine{
+				reqs: []*adu.Request{{UnitID: 1, FunctionCode: 3, Payload: []byte{0, 0, 0, 1}}},
+				err:  inttrans.ErrLinkClosed,
+			}}
+			tc.stop(run, share)
+			seq := new(uint64)
+			srv.serveLineRequests(run, share, line, 1, seq)
+			h.mu.Lock()
+			seen := len(h.seen)
+			h.mu.Unlock()
+			if seen != 0 || line.writes != 0 || *seq != 0 {
+				t.Fatalf("handler calls %d, answers %d, seq %d: want none", seen, line.writes, *seq)
+			}
+			if len(line.reqs) != 0 {
+				t.Fatalf("the request was not read")
+			}
+		})
 	}
 }
 
