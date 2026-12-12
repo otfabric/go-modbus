@@ -46,6 +46,11 @@ const acceptReportDepth = 64
 // without blocking. The count of what a lane dropped is logged after what it
 // kept.
 //
+// A lane checks whether the run has stopped before it takes each event, and
+// the report lane again between OnConnectionRejected and
+// ServerConnectionMetrics: an event whose delivery began before a stop was
+// seen is delivered, as a callback already running is.
+//
 // The goroutine of each lane is one of the run's (a share of its WaitGroup,
 // registered as a connection's goroutine is): Stop and Shutdown wait for what
 // was queued before them, and a Stop or Shutdown called from a callback of a
@@ -255,13 +260,20 @@ func (ms *Server) writeAcceptLane(run *serverRun, reports bool, share *runShare)
 
 // deliverAcceptReport makes the report of ev, on the goroutine of share,
 // unless the run has stopped meanwhile. A callback that does not return
-// normally is logged on the log lane of run.
+// normally is logged on the log lane of run. When the run stops during
+// OnConnectionRejected, the ServerConnectionMetrics report of the same
+// refusal is not made and counted in acceptReportsDropped.
 func (ms *Server) deliverAcceptReport(run *serverRun, share *runShare, ev acceptEvent) {
 	logFail := func(line string) { ms.acceptLogLine(run, line, true) }
 	switch ev.kind {
 	case acceptRejected:
 		ms.reportRejectedAddr(logFail, ev.rejected.RemoteAddr, ev.rejected.RejectReason)
 		if run.stopped(share) {
+			// The ServerConnectionMetrics half of the refusal is not made:
+			// it is counted as a report dropped.
+			if ms.connMetrics != nil {
+				ms.acceptReportsDropped.Add(1)
+			}
 			return
 		}
 		ms.reportServerConn(logFail, ev.rejected)

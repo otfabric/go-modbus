@@ -1083,7 +1083,10 @@ func (ms *Server) EventsDropped() uint64 {
 // (ConnectionMetrics.OnConnectionRejected and ServerConnectionMetrics for a
 // refused connection, AcceptErrorMetrics for a failed Accept) that found 64
 // waiting while the application's metrics were busy, or that were left when
-// the run stopped (see Server.Shutdown). Log entries, which the Logger takes
+// the run stopped (see Server.Shutdown). A refusal counts once for both of
+// its reports; when the run stops while OnConnectionRejected runs, the
+// ServerConnectionMetrics report that would follow it is not made and counts
+// once. Log entries, which the Logger takes
 // in a queue of their own, never take the places of these reports, and are
 // not counted here. A loss is counted when it happens; it is also logged at
 // warning level once the reports go on. EventsDropped includes it. The other

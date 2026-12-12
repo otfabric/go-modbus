@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/otfabric/go-modbus/internal/deferred"
 )
@@ -179,4 +180,46 @@ func TestClientInfo_SecurityEventsDropped(t *testing.T) {
 		!log.has("W ", "2 security reports of a request (TLSHandshakeMetrics, ResponseAnomalyMetrics) were not made") {
 		t.Fatalf("no warnings for the drops:\n%s", log.dump())
 	}
+}
+
+// A ClientConnectionMetrics that fails on the close Close reports, while
+// Close waits for its lane, has its failure logged on the failure lane, and
+// Close waits for that too: with a Logger that blocks there, Close counts the
+// failure lane in AbandonedDeliveries. Close takes the failure lane's mark
+// only once the connection lane has delivered.
+func TestClientOBSR03_CloseWaitsForTheObserverFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &gatingLogger{match: "ClientConnectionMetrics.OnClientConnection did not return normally", release: make(chan struct{})}
+		d := &isoDialer{}
+		c, err := New(Config{URL: "tcp://device:502", Timeout: isoTimeout, DialTimeout: isoDialTimeout,
+			Dialer: d.Dial, Logger: log, Metrics: &isoMetrics{conn: func(ev ClientConnectionEvent) {
+				if ev.Kind == ClientConnectionClosed {
+					// Close is waiting for this lane by then.
+					time.Sleep(time.Millisecond)
+					panic("connection observer failed")
+				}
+			}}})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := c.Open(); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := isoRead(c); err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		synctest.Wait()
+		_ = c.Close()
+		if !log.entered.Load() {
+			t.Error("the observer's failure was not logged before Close returned")
+		}
+		if info := c.Info(); info.AbandonedDeliveries != 1 {
+			t.Errorf("AbandonedDeliveries = %d with the Logger blocked on the failure, want 1", info.AbandonedDeliveries)
+		}
+		close(log.release)
+		synctest.Wait()
+		if info := c.Info(); info.AbandonedDeliveries != 0 {
+			t.Errorf("AbandonedDeliveries = %d once the Logger returned, want 0", info.AbandonedDeliveries)
+		}
+	})
 }

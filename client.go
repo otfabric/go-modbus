@@ -1382,12 +1382,14 @@ func (mc *Client) Close() error {
 // application's code. Called from a callback (inside), it does not wait, as
 // the callback may run on one of the lanes: it counts the lanes that have
 // not delivered them yet.
+//
+// The lanes are taken in turn, and the mark of each is taken once the one
+// before it has delivered (or the bound has passed): what the lane of
+// ClientConnectionMetrics hands to the failure lane while Close waits for it
+// (the failure of an observer that does not return normally) is waited for
+// too (since v1.34.0, when that failure moved to the failure lane).
 func (mc *Client) settleLanes(deadline time.Time, inside bool) {
 	lanes := [...]*lane.Lane{mc.connReporter.Lane(), mc.failureLane, mc.sessionLane}
-	var marks [len(lanes)]uint64
-	for i, l := range lanes {
-		marks[i] = l.Mark()
-	}
 	var expired <-chan time.Time
 	if !inside {
 		t := time.NewTimer(time.Until(deadline))
@@ -1396,8 +1398,8 @@ func (mc *Client) settleLanes(deadline time.Time, inside bool) {
 	} else {
 		expired = closedTime
 	}
-	for i, l := range lanes {
-		reached := l.Reached(marks[i])
+	for _, l := range lanes {
+		reached := l.Reached(l.Mark())
 		select {
 		case <-reached:
 			continue

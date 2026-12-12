@@ -469,8 +469,10 @@ func TestServerAdmission_ShutdownWhileRejectionObserverWaits(t *testing.T) {
 		if n := m.late.Load(); n != 0 {
 			t.Errorf("%d callbacks after the Shutdown returned, want none", n)
 		}
-		if got := ms.SecurityEventsDropped(); got != 1 {
-			t.Errorf("dropped reports = %d, want the 1 queued", got)
+		// The report queued, and the ServerConnectionMetrics half of the
+		// refusal in the observer (counted since v1.34.0).
+		if got := ms.SecurityEventsDropped(); got != 2 {
+			t.Errorf("dropped reports = %d, want the 1 queued and the Rejected not made", got)
 		}
 	})
 }

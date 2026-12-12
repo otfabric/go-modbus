@@ -674,15 +674,19 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	// A Dialer (or the connection's code, or a TLS callback) that ends this
 	// goroutine with runtime.Goexit must not leave the re-dial running for
 	// good: it ends with ErrCallbackExited, and the next request dials again.
-	ended := false
-	defer func() {
-		if !ended {
-			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
-		}
-	}()
 	// Its drops are told of by the request's Recorder it is appended to;
 	// the security ones are counted here, as they happen.
 	local := deferred.New(nil).WithSecurity(e.cfg.SecurityDropped, nil)
+	ended := false
+	defer func() {
+		if !ended {
+			// What the dial recorded is not delivered: the security
+			// observations among it (a TLS handshake) are counted as
+			// dropped; the log entries are lost, as the goroutine is.
+			local.Discard()
+			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
+		}
+	}()
 	cctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(e.closedCtx, func() { cancel(protocol.ErrClientNotOpen) })

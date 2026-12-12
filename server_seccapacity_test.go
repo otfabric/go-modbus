@@ -144,6 +144,9 @@ func TestServerOBSR03_SecurityFloodBounded(t *testing.T) {
 			ln.offer(t)
 		}
 		synctest.Wait()
+		// Under synctest this catches a wait on a timer only; that the accept
+		// loop waits for no consumer is shown by the queue lengths and the
+		// goroutine count below, with both consumers blocked.
 		if d := time.Since(start); d != 0 {
 			t.Errorf("the refusals took %v, want no wait", d)
 		}
@@ -236,7 +239,9 @@ func TestServerOBSR03_ReportFailureLoggedOffTheReportLane(t *testing.T) {
 
 // A Shutdown that returns at its context while a report and a log entry are
 // in the application's code: what waits behind each is dropped once it
-// returns, each counted in its own count, and nothing more is delivered.
+// returns, each counted in its own count, and nothing more is delivered. The
+// ServerConnectionMetrics half of the refusal whose OnConnectionRejected was
+// running is not made, and counted as a report dropped.
 func TestServerOBSR03_ShutdownCountsLeftoversApart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log := newGatedLogger()
@@ -267,11 +272,14 @@ func TestServerOBSR03_ShutdownCountsLeftoversApart(t *testing.T) {
 		if lines, _ := log.snapshot(); len(lines) != 1 {
 			t.Errorf("%d lines logged, want the one in the Logger:\n%s", len(lines), strings.Join(lines, "\n"))
 		}
-		if got := ms.SecurityEventsDropped(); got != 2 {
-			t.Errorf("SecurityEventsDropped = %d, want the 2 reports queued", got)
+		if _, connEvents, _, _, _ := m.snapshot(); countKind(connEvents, ServerConnectionRejected) != 0 {
+			t.Errorf("events %v: a Rejected reported after the Shutdown returned", connEvents)
 		}
-		if got := ms.EventsDropped(); got != 4 {
-			t.Errorf("EventsDropped = %d, want the 2 reports and the 2 log entries queued", got)
+		if got := ms.SecurityEventsDropped(); got != 3 {
+			t.Errorf("SecurityEventsDropped = %d, want the 2 reports queued and the Rejected not made", got)
+		}
+		if got := ms.EventsDropped(); got != 5 {
+			t.Errorf("EventsDropped = %d, want the 3 reports and the 2 log entries queued", got)
 		}
 		if got := ms.AbandonedCallbacks(); got != 0 {
 			t.Errorf("AbandonedCallbacks = %d once both returned, want 0", got)

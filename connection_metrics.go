@@ -172,8 +172,9 @@ type ServerConnectionEvent struct {
 //
 // OnClientConnection may call any method of the client, Close included, and
 // should return at once: while it runs, the events of other requests wait
-// for it (at most 256; the others are dropped and counted in
-// ClientInfo.EventsDropped as they are dropped). The connections a Close
+// for it (at most 256; the others are dropped and counted, as they are
+// dropped, in ClientInfo.SecurityEventsDropped and in EventsDropped, the
+// total, since v1.34.0; up to v1.33.x in EventsDropped only). The connections a Close
 // closes are reported once that Close has closed them all and no longer
 // counts as closing: a Close called from OnClientConnection then returns at
 // once. Close waits for the events to be delivered until its bound (twice
@@ -181,8 +182,14 @@ type ServerConnectionEvent struct {
 // then is counted in ClientInfo.AbandonedDeliveries until it returns, and in
 // AbandonedDeliveriesTotal (since v1.32.0). A Close called from a callback of
 // the library does not wait for the delivery, and counts it the same way when
-// it is not done. One that does not return normally is logged at error level
-// with the stack, and the client goes on as if it had returned.
+// it is not done, and Close waits, within the same bound, for the failure
+// lane to log what the delivery handed it. One that does not return normally
+// is logged at error level with the stack, on the client's failure lane, not
+// on the goroutine that delivers the events (since v1.34.0), and the client
+// goes on as if it had returned; a failure beyond the 16 the failure lane
+// keeps is not logged but counted in ClientInfo.EventsDropped, as an
+// ordinary loss, and in one line. The count of the events dropped is logged
+// on the failure lane too.
 type ClientConnectionMetrics interface {
 	OnClientConnection(ev ClientConnectionEvent)
 }
