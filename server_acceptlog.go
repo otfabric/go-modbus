@@ -5,33 +5,59 @@ package modbus
 import (
 	"fmt"
 	"net"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/otfabric/go-modbus/internal/callback"
 )
 
-// acceptLogDepth is the number of events of the accept loop that wait for
-// the application at most; an event beyond it is dropped and counted.
+// acceptLogDepth is the number of log entries of the accept loop that wait
+// for the Logger at most; an entry beyond it is dropped and counted.
 const acceptLogDepth = 64
 
-// acceptLog delivers what the accept loop of a run reports to the
-// application off the accept loop, so that admitting connections never waits
-// for application code. An event is a connection the accept loop refused
-// (ConnectionMetrics.OnConnectionRejected, then ServerConnectionMetrics) or
-// an Accept that failed (AcceptErrorMetrics.OnAcceptError), each with its
-// warning for the Logger. The accept loop builds an event and hands it over
-// without blocking; one goroutine of the run, started when there is an event
-// and ended when there is none, delivers the events in order, the warning of
-// each before its report. While the application is slow, at most
-// acceptLogDepth events wait and the others are dropped and counted; the
-// count is logged after the events that were kept.
+// acceptReportDepth is the number of reports of the accept loop that wait for
+// the application's metrics at most; a report beyond it is dropped and
+// counted as a security event (Server.SecurityEventsDropped).
+const acceptReportDepth = 64
+
+// acceptLane is one of the two lanes that deliver what the accept loop of a
+// run reports to the application, off the accept loop, so that admitting
+// connections never waits for application code (since v1.34.0; up to
+// v1.33.x one goroutine delivered both, each warning before its report):
 //
-// The goroutine that delivers is one of the run's (a share of its WaitGroup,
-// registered as a connection's goroutine is): Stop and Shutdown wait for the
-// events reported before them, and a Stop or Shutdown called from one of its
-// callbacks does not wait for itself, after which nothing more is delivered
-// for the run. Nothing is delivered either once a Shutdown has returned
-// because its context ended: the events left are dropped and counted.
-type acceptLog struct {
+//   - the report lane (serverRun.reports) carries the security reports: a
+//     connection the accept loop refused (ConnectionMetrics.
+//     OnConnectionRejected, then ServerConnectionMetrics) and an Accept that
+//     failed (AcceptErrorMetrics.OnAcceptError). At most acceptReportDepth
+//     wait; the others are dropped and counted in acceptReportsDropped, apart
+//     from the log entries (Server.SecurityEventsDropped);
+//   - the log lane (serverRun.log) carries the warnings of the same events
+//     for the Logger, the count of the reports the report lane dropped, and
+//     the failures of the report lane's callbacks. At most acceptLogDepth
+//     wait; the others are dropped and counted in acceptLogDropped.
+//
+// Each lane has a goroutine of its own, started when there is something to
+// deliver and ended when there is nothing, that delivers in order. Neither
+// waits for the other: a Logger that blocks holds the log lane only, and the
+// report lane never calls the Logger (a callback of it that does not return
+// normally is logged on the log lane). The accept loop hands an event over
+// without blocking. The count of what a lane dropped is logged after what it
+// kept.
+//
+// A lane checks whether the run has stopped before it takes each event, and
+// the report lane again between OnConnectionRejected and
+// ServerConnectionMetrics: an event whose delivery began before a stop was
+// seen is delivered, as a callback already running is.
+//
+// The goroutine of each lane is one of the run's (a share of its WaitGroup,
+// registered as a connection's goroutine is): Stop and Shutdown wait for what
+// was queued before them, and a Stop or Shutdown called from a callback of a
+// lane does not wait for itself, after which nothing more is delivered for
+// the run. Nothing is delivered either once a Shutdown has returned because
+// its context ended: what is left is dropped and counted.
+type acceptLane struct {
 	mu     sync.Mutex
 	events []acceptEvent
 	// writing: the goroutine that delivers the events is running.
@@ -42,10 +68,12 @@ type acceptLog struct {
 	dropped uint64
 }
 
-// acceptEvent is one event of the accept loop: warning for the Logger (""
-// for none), then the report of kind.
+// acceptEvent is one event of a lane: on the log lane, line, written at
+// warning level (error level with isError); on the report lane, the report of
+// kind.
 type acceptEvent struct {
-	warning string
+	line    string
+	isError bool
 	kind    acceptEventKind
 	// rejected is the event of acceptRejected.
 	rejected ServerConnectionEvent
@@ -54,43 +82,40 @@ type acceptEvent struct {
 	retryIn time.Duration
 }
 
+// acceptEventKind is the report of an event of the report lane; zero on the
+// log lane.
 type acceptEventKind uint8
 
 const (
-	// acceptLogOnly: the warning only.
-	acceptLogOnly acceptEventKind = iota
 	// acceptRejected: ConnectionMetrics.OnConnectionRejected, then
 	// ServerConnectionMetrics.
-	acceptRejected
+	acceptRejected acceptEventKind = iota + 1
 	// acceptFailed: AcceptErrorMetrics.OnAcceptError.
 	acceptFailed
 )
 
 // acceptRefused hands the refusal of sock, the connection id closed for
-// reason, with its warning, to the goroutine that delivers the events of
-// run. It never waits for the application.
+// reason, to the report lane of run, and its warning to the log lane. It
+// never waits for the application.
 func (ms *Server) acceptRefused(run *serverRun, sock net.Conn, id ConnectionID, reason RejectReason, format string, args ...any) {
-	ev := acceptEvent{kind: acceptLogOnly}
 	if ms.reportsRejections() {
-		ev.kind = acceptRejected
-		ev.rejected = ServerConnectionEvent{
+		ms.queueAccept(run, true, acceptEvent{kind: acceptRejected, rejected: ServerConnectionEvent{
 			Kind: ServerConnectionRejected, ConnectionID: id,
 			RemoteAddr: addrString(sock.RemoteAddr()), LocalAddr: addrString(sock.LocalAddr()),
 			RejectReason: reason,
-		}
+		}})
 	}
-	ms.acceptEventf(run, ev, format, args...)
+	ms.acceptLogf(run, format, args...)
 }
 
 // acceptFailedf hands err, an Accept that failed and is tried again in
-// retryIn, with its warning, to the goroutine that delivers the events of
-// run. It never waits for the application.
+// retryIn, to the report lane of run, and its warning to the log lane. It
+// never waits for the application.
 func (ms *Server) acceptFailedf(run *serverRun, err error, retryIn time.Duration, format string, args ...any) {
-	ev := acceptEvent{kind: acceptLogOnly}
 	if ms.acceptMetrics != nil {
-		ev = acceptEvent{kind: acceptFailed, err: err, retryIn: retryIn}
+		ms.queueAccept(run, true, acceptEvent{kind: acceptFailed, err: err, retryIn: retryIn})
 	}
-	ms.acceptEventf(run, ev, format, args...)
+	ms.acceptLogf(run, format, args...)
 }
 
 // reportsRejections reports whether ServerConfig.Metrics takes the report
@@ -100,27 +125,57 @@ func (ms *Server) reportsRejections() bool {
 	return ok || ms.connMetrics != nil
 }
 
-// acceptEventf completes ev with its warning, format and args, when there is
-// a Logger, and queues it unless there is nothing to deliver: with neither a
-// Logger nor a metric to report to, nothing is allocated.
-func (ms *Server) acceptEventf(run *serverRun, ev acceptEvent, format string, args ...any) {
-	if ms.conf.Logger != nil {
-		ev.warning = fmt.Sprintf(format, args...)
-	}
-	if ev.warning == "" && ev.kind == acceptLogOnly {
+// acceptLogf hands the warning format, args to the log lane of run, when
+// there is a Logger: without one nothing is allocated.
+func (ms *Server) acceptLogf(run *serverRun, format string, args ...any) {
+	if ms.conf.Logger == nil {
 		return
 	}
-	l := &run.log
+	ms.queueAccept(run, false, acceptEvent{line: fmt.Sprintf(format, args...)})
+}
+
+// acceptLogLine hands line to the log lane of run, at error level with
+// isError, when there is a Logger.
+func (ms *Server) acceptLogLine(run *serverRun, line string, isError bool) {
+	if ms.conf.Logger == nil {
+		return
+	}
+	ms.queueAccept(run, false, acceptEvent{line: line, isError: isError})
+}
+
+// lane returns the report lane of run (reports) or its log lane.
+func (run *serverRun) lane(reports bool) *acceptLane {
+	if reports {
+		return &run.reports
+	}
+	return &run.log
+}
+
+// laneDropped returns the counter of the events the report lane (reports) or
+// the log lane drops, and how many of them wait at most.
+func (ms *Server) laneDropped(reports bool) (*atomic.Uint64, int) {
+	if reports {
+		return &ms.acceptReportsDropped, acceptReportDepth
+	}
+	return &ms.acceptLogDropped, acceptLogDepth
+}
+
+// queueAccept queues ev on the report lane of run (reports) or on its log
+// lane, and starts the lane's goroutine if it is not running. An event that
+// finds the lane full, or closed, is dropped and counted.
+func (ms *Server) queueAccept(run *serverRun, reports bool, ev acceptEvent) {
+	l := run.lane(reports)
+	dropped, depth := ms.laneDropped(reports)
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
-		ms.acceptLogDropped.Add(1)
+		dropped.Add(1)
 		return
 	}
-	if len(l.events) >= acceptLogDepth {
+	if len(l.events) >= depth {
 		l.dropped++
 		l.mu.Unlock()
-		ms.acceptLogDropped.Add(1)
+		dropped.Add(1)
 		return
 	}
 	l.events = append(l.events, ev)
@@ -128,9 +183,10 @@ func (ms *Server) acceptEventf(run *serverRun, ev acceptEvent, format string, ar
 	l.writing = true
 	l.mu.Unlock()
 	if start {
-		// The accept loop holds a count of run.wg: this Add cannot race
-		// with a Wait that has seen it at zero.
-		go ms.writeAcceptLog(run, run.wg.newShare())
+		// The caller, the accept loop or the goroutine of the other lane,
+		// holds a count of run.wg: this Add cannot race with a Wait that has
+		// seen it at zero.
+		go ms.writeAcceptLane(run, reports, run.wg.newShare())
 	}
 }
 
@@ -141,18 +197,20 @@ func (run *serverRun) stopped(share *runShare) bool {
 	return share.released.Load() || run.abandoned.Load()
 }
 
-// writeAcceptLog delivers the events of run.log until there are none, as a
-// goroutine of run. A callback that does not return normally ends the
-// goroutine; the events left are then delivered by a new one.
-func (ms *Server) writeAcceptLog(run *serverRun, share *runShare) {
-	l := &run.log
+// writeAcceptLane delivers the events of the report lane of run (reports) or
+// of its log lane until there are none, as a goroutine of run. A callback
+// that does not return normally ends the goroutine; the events left are then
+// delivered by a new one.
+func (ms *Server) writeAcceptLane(run *serverRun, reports bool, share *runShare) {
+	l := run.lane(reports)
+	dropped, depth := ms.laneDropped(reports)
 	defer func() {
 		stopped := run.stopped(share)
 		l.mu.Lock()
 		restart := !stopped && (len(l.events) > 0 || l.dropped > 0)
 		if stopped {
 			l.closed = true
-			ms.acceptLogDropped.Add(uint64(len(l.events)))
+			dropped.Add(uint64(len(l.events)))
 		}
 		if !restart {
 			l.events, l.dropped = nil, 0
@@ -161,13 +219,14 @@ func (ms *Server) writeAcceptLog(run *serverRun, share *runShare) {
 		l.mu.Unlock()
 		if restart {
 			// This goroutine still holds its count of run.wg.
-			go ms.writeAcceptLog(run, run.wg.newShare())
+			go ms.writeAcceptLane(run, reports, run.wg.newShare())
 		}
 		share.done()
 	}()
 	for !run.stopped(share) {
 		l.mu.Lock()
 		var ev acceptEvent
+		var lost uint64
 		switch {
 		case len(l.events) > 0:
 			ev = l.events[0]
@@ -175,36 +234,71 @@ func (ms *Server) writeAcceptLog(run *serverRun, share *runShare) {
 			l.events = l.events[1:]
 		case l.dropped > 0:
 			// After the events that were kept, which came before them.
-			ev.warning = fmt.Sprintf("%d events of the accept loop (refused connections, failed accepts) "+
-				"were neither logged nor reported while the application was busy", l.dropped)
+			lost = l.dropped
 			l.dropped = 0
 		default:
 			l.mu.Unlock()
 			return
 		}
 		l.mu.Unlock()
-		ms.deliverAcceptEvent(run, share, ev)
+		switch {
+		case lost > 0 && reports:
+			ms.acceptLogLine(run, fmt.Sprintf("%d reports of the accept loop (refused connections, failed accepts) "+
+				"were not made: the application's metrics had %d waiting", lost, depth), false)
+		case lost > 0:
+			ms.logger.Warning(fmt.Sprintf("%d log entries of the accept loop (refused connections, failed accepts) "+
+				"were not written: the Logger had %d waiting", lost, depth))
+		case reports:
+			ms.deliverAcceptReport(run, share, ev)
+		case ev.isError:
+			ms.logger.Error(ev.line)
+		default:
+			ms.logger.Warning(ev.line)
+		}
 	}
 }
 
-// deliverAcceptEvent logs the warning of ev and then reports ev, on the
-// goroutine of share, unless the run has stopped meanwhile.
-func (ms *Server) deliverAcceptEvent(run *serverRun, share *runShare, ev acceptEvent) {
-	if ev.warning != "" {
-		ms.logger.Warning(ev.warning)
-		if run.stopped(share) {
-			return
-		}
-	}
+// deliverAcceptReport makes the report of ev, on the goroutine of share,
+// unless the run has stopped meanwhile. A callback that does not return
+// normally is logged on the log lane of run. When the run stops during
+// OnConnectionRejected, the ServerConnectionMetrics report of the same
+// refusal is not made and counted in acceptReportsDropped.
+func (ms *Server) deliverAcceptReport(run *serverRun, share *runShare, ev acceptEvent) {
+	logFail := func(line string) { ms.acceptLogLine(run, line, true) }
 	switch ev.kind {
-	case acceptLogOnly:
 	case acceptRejected:
-		ms.reportRejectedAddr(ev.rejected.RemoteAddr, ev.rejected.RejectReason)
+		ms.reportRejectedAddr(logFail, ev.rejected.RemoteAddr, ev.rejected.RejectReason)
 		if run.stopped(share) {
+			// The ServerConnectionMetrics half of the refusal is not made:
+			// it is counted as a report dropped.
+			if ms.connMetrics != nil {
+				ms.acceptReportsDropped.Add(1)
+			}
 			return
 		}
-		ms.reportServerConn(ev.rejected)
+		ms.reportServerConn(logFail, ev.rejected)
 	case acceptFailed:
-		ms.reportAcceptError(ev.err, ev.retryIn)
+		ms.reportAcceptError(logFail, ev.err, ev.retryIn)
 	}
+}
+
+// callTo is call with the failure of fn handed to logFail, as the line call
+// would log, instead of the Logger; with a nil logFail it is call. The report
+// lane of the accept loop logs through its log lane (see acceptLane).
+func (ms *Server) callTo(logFail func(string), name string, line func() string, fn func() error) error {
+	if logFail == nil {
+		return ms.call(name, line, fn)
+	}
+	returned := false
+	defer func() {
+		if !returned {
+			logFail(fmt.Sprintf("%s: runtime.Goexit\n%s", line(), debug.Stack()))
+		}
+	}()
+	fail, err := callback.Run(name, fn)
+	returned = true
+	if fail != nil {
+		logFail(fmt.Sprintf("%s: %v\n%s", line(), fail.Value, fail.Stack))
+	}
+	return err
 }

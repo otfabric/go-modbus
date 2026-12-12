@@ -479,8 +479,14 @@ type ClientInfo struct {
     // request made more than 256 while it held its connection. Since v1.29.0.
     // Also the events a lane dropped (connection events, TLS session tickets,
     // and since v1.32.0 the failure log of Dialer connections), counted when
-    // they are dropped.
+    // they are dropped. The total: it includes SecurityEventsDropped.
     EventsDropped uint64
+    // SecurityEventsDropped: the security observations among them, counted
+    // when they are dropped: connection events beyond the 256 waiting for
+    // ClientConnectionMetrics, and TLSHandshakeMetrics and
+    // ResponseAnomalyMetrics reports beyond the 64 one request keeps apart
+    // from its 256 log entries and ordinary observations. Since v1.34.0.
+    SecurityEventsDropped uint64
     // AbandonedDial: a dial runs that nothing waits for any more
     // (AbandonedDials > 0). Since v1.29.0.
     AbandonedDial bool
@@ -1557,6 +1563,7 @@ func (ms *Server) CloseConnection(id ConnectionID) bool            // since v1.2
 func (ms *Server) MetricsExtensions() ServerMetricsExtensions      // since v1.24.0
 func (ms *Server) AbandonedCallbacks() int                         // since v1.29.0
 func (ms *Server) EventsDropped() uint64                            // since v1.30.0
+func (ms *Server) SecurityEventsDropped() uint64                    // since v1.34.0
 func (ms *Server) AbandonedCallbacksTotal() uint64                  // since v1.32.0
 func (ms *Server) DecisionStats() ServerDecisionStats               // since v1.32.0
 func (ms *Server) TLSHandshakesPastDeadline() int                   // since v1.33.0
@@ -1576,12 +1583,17 @@ accept loop and all handler goroutines exit or `ctx` expires (returning
 `ctx.Err()`). When `ctx` expires first, what is left running is the
 application's callbacks that ignored the stop, each on its own goroutine, and
 nothing of the library beside them; `AbandonedCallbacks` counts them (one per
-connection, one for the delivery of the accept loop's events) until they
+connection, one for the delivery of the accept loop's reports and, since
+v1.34.0, one for its log entries) until they
 return, also after the server was started again (since v1.29.0), and
 `AbandonedCallbacksTotal` counts every one ever abandoned (since v1.32.0).
 `EventsDropped` counts the log entries and reports the server dropped because
 their goroutine was still in a callback: of the accept loop beyond 64 waiting,
-of a connection's reader beyond 256 (since v1.30.0).
+of a connection's reader beyond 256 (since v1.30.0). Since v1.34.0 the
+accept loop's reports and its log entries wait apart, 64 each, and
+`SecurityEventsDropped` counts the reports dropped (refusals of the accept
+loop, failed accepts), which `EventsDropped` includes
+([OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity-since-v1340)).
 `TLSHandshakesPastDeadline` counts the TLS handshakes still running more than
 `TLSHandshakeTimeout` plus 100 ms after they began, which only the
 application's code (a verification callback of `ConfigureTLS`, the key of
@@ -2541,15 +2553,20 @@ method that logs, on a server from the server's own goroutines (per connection
 the goroutine that serves it and the one that reads its requests). Since
 v1.26.0 the entries of the accept loop (a refused or replaced connection, a
 failed `Accept`) are written by a goroutine of the server instead, in order, so
-that admitting connections never waits for the Logger. Since v1.27.0 the same
-goroutine delivers the metrics reports of these events, each after its log
-entry: while the application is busy at most 64 events wait, the others are
-dropped, and their number is logged at warning level once it takes events
-again. `Stop` and `Shutdown` wait for that goroutine as for the server's
-others, so the events handed over before them are delivered first; called
-from a callback on it, they do not wait for it, and the events still waiting
-are not delivered, nor are they after a `Shutdown` that returned because its
-context ended. Up to v1.25.0 the accept loop called the Logger
+that admitting connections never waits for the Logger. From v1.27.0 to
+v1.33.x the same goroutine delivered the metrics reports of these events,
+each after its log entry. Since v1.34.0 the reports are delivered by a
+goroutine of their own, which never waits for the Logger, so an entry is no
+longer written before the report of its event: while the Logger is busy at
+most 64 entries wait, the others are dropped, counted in
+`Server.EventsDropped`, and their number is logged at warning level once it
+takes entries again; the reports have their own 64 places and their own
+count, `Server.SecurityEventsDropped`. `Stop` and `Shutdown` wait for both
+goroutines as for the server's others, so the events handed over before them
+are delivered first; called from a callback on one of them, they do not wait
+for that one (they wait for the other within `StopTimeout`), and the events
+still waiting are not delivered, nor are they after a `Shutdown` that
+returned because its context ended. Up to v1.25.0 the accept loop called the Logger
 itself, and a call that waited held every new connection. A method that does not return normally is stopped there: its entry is
 lost, the library goes on, and the failure is written once, at error level with
 the stack, through the same Logger's `Errorf` (on the formatted path, whatever
@@ -2663,9 +2680,9 @@ on a buffered channel).
 | Interface | Runs on | A method that does not return normally |
 |---|---|---|
 | `ClientMetrics`, `AttemptMetrics` | the goroutine that called the client method | is stopped there and logged at error level with its stack, through `Config.Logger`. The request goes on as if the method had returned; its result is unchanged. Up to v1.15.3 it unwound into the caller |
-| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; for `ConnectionMetrics`, a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) is reported by the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
+| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; for `ConnectionMetrics`, a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) is reported by the goroutine that delivers the accept loop's reports (up to v1.26.0, the accept loop) | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
 | `TLSHandshakeMetrics`, `ProtocolViolationMetrics` (server) | the connection's goroutine | is stopped there and logged; the server goes on as if it had returned |
-| `AcceptErrorMetrics` | the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
+| `AcceptErrorMetrics` | the goroutine that delivers the accept loop's reports (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `TLSHandshakeMetrics` (client), `ResponseAnomalyMetrics` | the goroutine that dials, or that runs the request | is stopped there and logged through `Config.Logger`; the dial or the request goes on unchanged |
 | `ServerConnectionMetrics` | the connection's goroutine; for a refusal of the accept loop, the goroutine that delivers its events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `AuthorizationDecisionMetrics` | the connection's goroutine | is stopped there and logged; the request is served or refused as decided |
@@ -2792,9 +2809,11 @@ reason, are not reported. The method runs after the connection was closed,
 with no lock held. `RejectNotAllowed` and `RejectNotAuthorized` are reported on
 the connection's goroutine. Since v1.27.0 the refusals of the accept loop
 (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`,
-`RejectAdmissionEvicted`) are reported in order by the goroutine that delivers the accept loop's events
+`RejectAdmissionEvicted`) are reported in order by the goroutine that delivers the accept loop's reports
 (see `Logger`), which the accept loop does not wait for: at most 64 wait while
-the method is slow, the others are dropped and counted. Up to v1.26.0 they ran
+the method is slow, the others are dropped and counted in
+`Server.SecurityEventsDropped` (since v1.34.0; up to v1.33.x in one count with
+the log entries). Up to v1.26.0 they ran
 on the accept loop and delayed it. It should return quickly. `RejectReason` has a `String` method (`"max clients"`, `"tls handshake
 evicted"`, `"not allowed"`, `"per-host limit"`, `"not authorized"`, `"admission evicted"`).
 
@@ -3015,9 +3034,10 @@ type AcceptErrorMetrics interface {
 
 Called for every failed `Accept` while the server is not stopping (no file
 descriptors left, for example), with the wait before the next attempt. Since
-v1.27.0 it is called by the goroutine that delivers the accept loop's events
+v1.27.0 it is called by the goroutine that delivers the accept loop's reports
 (see `Logger`), which the accept loop does not wait for; up to v1.26.0 it ran
-on the accept loop and delayed it.
+on the accept loop and delayed it. A report beyond the 64 waiting is dropped
+and counted in `Server.SecurityEventsDropped` (since v1.34.0).
 
 ### `ProtocolViolationMetrics` (optional, server)
 

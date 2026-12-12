@@ -53,7 +53,9 @@ func recordTo(r *deferred.Recorder, l logging.Logger, f AnomalyFunc) (logging.Lo
 	}
 	if f != nil {
 		inner := f
-		f = func(req *adu.Request, a Anomaly) { r.Do(func() { inner(req, a) }) }
+		// A security observation: it has capacity of its own in r, which
+		// log entries do not take (see deferred.SecurityLimit).
+		f = func(req *adu.Request, a Anomaly) { r.DoSecurity(func() { inner(req, a) }) }
 	}
 	return deferred.Logger(r, l), f
 }

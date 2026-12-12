@@ -2,6 +2,34 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.34.0: security reports have capacity of their own
+
+What changed (otfabric/engineering OBS-R03):
+
+- **Server.** The reports of the accept loop (`ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a refusal of the accept loop, `AcceptErrorMetrics`) and the log entries of the same events are delivered by two goroutines, each with a queue of 64. Up to v1.33.x one goroutine wrote each warning and then made its report, and the two shared the 64 places. A refusal is therefore no longer logged before it is reported: the two arrive in no fixed order. A `Logger` that blocks no longer holds the reports, and metrics that block no longer hold the log entries. A report dropped is counted in the new `Server.SecurityEventsDropped`; `EventsDropped` stays the total, and now counts a refusal whose report and log entry were both dropped twice. A `Stop` or `Shutdown` called from one of these callbacks waits for the other goroutine within `StopTimeout`, and `AbandonedCallbacks` counts each of the two. The count of dropped events is logged in two lines: "N log entries of the accept loop (refused connections, failed accepts) were not written: the Logger had 64 waiting" and "N reports of the accept loop (refused connections, failed accepts) were not made: the application's metrics had 64 waiting"; the v1.27.0 line "N events of the accept loop … were neither logged nor reported" is gone.
+- **Client.** The goroutine that delivers `ClientConnectionMetrics` events no longer calls the `Logger`: the line that counts the events it dropped, and the failure of a `ClientConnectionMetrics` that does not return normally, are logged on the client's failure lane. A request keeps at most 64 `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports apart from its 256 log entries and ordinary observations. Dropped connection events and dropped reports are counted in the new `ClientInfo.SecurityEventsDropped`; `ClientInfo.EventsDropped` stays the total. A failure of `ClientConnectionMetrics` beyond the 16 the failure log keeps is counted in `EventsDropped` and logged as "N more calls of ClientConnectionMetrics did not return normally".
+
+What to do:
+
+- Nothing, for callbacks that return at once and a `Logger` that does not block.
+- Code that relied on a refusal's warning reaching the `Logger` before its `OnConnectionRejected` (to join the two, for example) joins them by the remote address and the `RejectReason` instead, or uses `ServerConnectionMetrics`, whose event carries the `ConnectionID`.
+- Alerting on lost security reports reads the new counters rather than `EventsDropped` or the log lines:
+
+```go
+if n := srv.SecurityEventsDropped(); n > lastSecurityDrops {
+	log.Printf("%d refusals or accept failures not reported", n-lastSecurityDrops)
+	lastSecurityDrops = n
+}
+if n := client.Info().SecurityEventsDropped; n > lastClientSecurityDrops {
+	log.Printf("%d connection events or TLS and response anomaly reports not made", n-lastClientSecurityDrops)
+	lastClientSecurityDrops = n
+}
+```
+
+- Alerting that matched the v1.27.0 line "events of the accept loop (refused connections, failed accepts) were neither logged nor reported" matches the two lines above.
+
+No option restores the shared queue: it would let ordinary traffic take the places of security reports again.
+
 ## v1.33.0: caps on `DialTimeout` and `TLSHandshakeTimeout`
 
 What changed: `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout` above `MaxTimeout` (10 min) are configuration errors: `New`, `NewServer` and the `Validate` functions return a `*ConfigurationError` naming the field. Up to v1.32.0 they took any value.

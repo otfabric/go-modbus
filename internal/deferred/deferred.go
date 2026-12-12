@@ -13,42 +13,78 @@
 // which travels in the request's context, and the request runs the functions
 // in order, on its own goroutine, once it has released the turn or slot.
 //
-// A Recorder keeps at most Limit functions between two deliveries; it drops
-// the others and counts them, and its owner reports the count.
+// A Recorder keeps at most Limit ordinary functions (log entries, metrics)
+// and, apart from them, at most SecurityLimit security observations
+// (TLSHandshakeMetrics, ResponseAnomalyMetrics) between two deliveries: the
+// one never takes the capacity of the other (otfabric/engineering OBS-R03,
+// since v1.34.0; up to v1.33.x the two shared Limit). It drops what is
+// beyond and counts it: a security observation in the owner's counter at
+// once, and both kinds in the counts its owner is told after the delivery.
+// What it keeps is delivered in the order it was recorded, on the goroutine
+// of the request it belongs to.
 package deferred
 
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/otfabric/go-modbus/internal/logging"
 )
 
-// Limit is the number of observations a Recorder keeps between two
+// Limit is the number of ordinary observations a Recorder keeps between two
 // deliveries. A request makes a few dozen per attempt at most (the frames it
 // skipped are capped per attempt), so the limit is a bound, not a size that
 // is reached in normal operation.
 const Limit = 256
 
+// SecurityLimit is the number of security observations a Recorder keeps
+// between two deliveries, apart from Limit. A request makes at most one TLS
+// handshake and a dozen anomalies per attempt (internal/transport caps the
+// frames it skips at 10), so the limit is a bound, not a size that is reached
+// in normal operation.
+const SecurityLimit = 64
+
+// entry is one recorded function; security marks a security observation.
+type entry struct {
+	fn       func()
+	security bool
+}
+
 // Recorder holds a request's observations until the request delivers them.
 // Do may be called from any goroutine; Flush and Close only by the request
 // that owns the Recorder.
 type Recorder struct {
-	mu      sync.Mutex
-	events  []func()
-	dropped int
+	mu     sync.Mutex
+	events []entry
+	// held and heldSecurity count the entries of events of each kind;
+	// dropped and droppedSecurity the ones dropped since the last delivery.
+	held, heldSecurity       int
+	dropped, droppedSecurity int
 	// closed: the request has delivered everything and returned; Do runs its
 	// function at once.
 	closed bool
-	// onDrop is told, after a delivery, how many observations were dropped
-	// since the last one.
-	onDrop func(n int)
+	// onDrop is told, after a delivery, how many ordinary observations were
+	// dropped since the last one, onSecurityDrop how many security ones.
+	onDrop, onSecurityDrop func(n int)
+	// securityDropped counts the security observations dropped, as they are
+	// dropped (nil: not counted).
+	securityDropped *atomic.Uint64
 }
 
 // New returns a Recorder that reports to onDrop (nil: nothing) how many
-// observations it dropped.
+// ordinary observations it dropped.
 func New(onDrop func(n int)) *Recorder {
 	return &Recorder{onDrop: onDrop}
+}
+
+// WithSecurity sets the counter of the security observations r drops, which
+// it counts as it drops them, and the function it tells after a delivery how
+// many it dropped since the last one (each nil: none), and returns r. It is
+// called before r is used.
+func (r *Recorder) WithSecurity(dropped *atomic.Uint64, onDrop func(n int)) *Recorder {
+	r.securityDropped, r.onSecurityDrop = dropped, onDrop
+	return r
 }
 
 type key struct{}
@@ -64,26 +100,61 @@ func From(ctx context.Context) *Recorder {
 	return r
 }
 
-// Do records fn, to be run when r is delivered. With a nil or closed r it
-// runs fn at once. Beyond Limit functions, fn is dropped and counted.
-func (r *Recorder) Do(fn func()) {
+// Do records fn, an ordinary observation, to be run when r is delivered.
+// With a nil or closed r it runs fn at once. Beyond Limit ordinary
+// functions, fn is dropped and counted.
+func (r *Recorder) Do(fn func()) { r.do(entry{fn: fn}) }
+
+// DoSecurity records fn, a security observation, to be run when r is
+// delivered, in order with what Do records. With a nil or closed r it runs
+// fn at once. Beyond SecurityLimit security functions, fn is dropped and
+// counted; ordinary functions never take its place.
+func (r *Recorder) DoSecurity(fn func()) { r.do(entry{fn: fn, security: true}) }
+
+func (r *Recorder) do(e entry) {
 	if r == nil {
-		fn()
+		e.fn()
 		return
 	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		fn()
+		e.fn()
 		return
 	}
-	if len(r.events) >= Limit {
-		r.dropped++
-		r.mu.Unlock()
-		return
-	}
-	r.events = append(r.events, fn)
+	r.admitLocked(e)
 	r.mu.Unlock()
+}
+
+// admitLocked appends e to the entries, or drops and counts it when the
+// entries of its kind are at their limit. r.mu is held.
+func (r *Recorder) admitLocked(e entry) {
+	switch {
+	case e.security && r.heldSecurity >= SecurityLimit:
+		r.droppedSecurity++
+		if r.securityDropped != nil {
+			r.securityDropped.Add(1)
+		}
+		return
+	case e.security:
+		r.heldSecurity++
+	case r.held >= Limit:
+		r.dropped++
+		return
+	default:
+		r.held++
+	}
+	r.events = append(r.events, e)
+}
+
+// Len returns how many ordinary and security observations r holds.
+func (r *Recorder) Len() (n, security int) {
+	if r == nil {
+		return 0, 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.held, r.heldSecurity
 }
 
 // Do is From(ctx).Do(fn).
@@ -91,80 +162,121 @@ func Do(ctx context.Context, fn func()) {
 	From(ctx).Do(fn)
 }
 
+// DoSecurity is From(ctx).DoSecurity(fn).
+func DoSecurity(ctx context.Context, fn func()) {
+	From(ctx).DoSecurity(fn)
+}
+
+// drops are the counts of what a Recorder dropped since its last delivery.
+type drops struct{ n, security int }
+
+func (d drops) any() bool { return d.n > 0 || d.security > 0 }
+
 // Append records the observations of from in r, in order, and returns the
 // ones it could not record because r was closed meanwhile (nil r: all of
-// them). The caller runs those itself. from is left empty.
+// them). The caller runs those itself. from is left empty. The security
+// observations from dropped were counted by from already.
 func (r *Recorder) Append(from *Recorder) (left []func()) {
-	from.mu.Lock()
-	events, dropped := from.events, from.dropped
-	from.events, from.dropped = nil, 0
-	from.mu.Unlock()
+	events, d, _ := from.take(false)
 	if r == nil {
-		return events
+		return fns(events)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		if dropped > 0 && r.onDrop != nil {
-			left = append(events, func() { r.onDrop(dropped) })
-			return left
+		left = fns(events)
+		if d.any() {
+			left = append(left, func() { r.report(d) })
 		}
-		return events
+		return left
 	}
-	r.dropped += dropped
-	for _, fn := range events {
-		if len(r.events) >= Limit {
-			r.dropped++
-			continue
-		}
-		r.events = append(r.events, fn)
+	r.dropped += d.n
+	r.droppedSecurity += d.security
+	for _, e := range events {
+		r.admitLocked(e)
 	}
 	return nil
 }
 
-// take returns what r holds and empties it; with close set and nothing held,
-// it closes r.
-func (r *Recorder) take(close bool) (events []func(), dropped int, done bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	events, dropped = r.events, r.dropped
-	r.events, r.dropped = nil, 0
-	if close && len(events) == 0 && dropped == 0 {
-		r.closed = true
-		return nil, 0, true
+// fns returns the functions of events.
+func fns(events []entry) []func() {
+	out := make([]func(), len(events))
+	for i, e := range events {
+		out[i] = e.fn
 	}
-	return events, dropped, false
+	return out
 }
 
-// run runs events, then reports dropped. When one of them does not return
-// (it called runtime.Goexit), the ones after it and the drop count go back
-// into r, ahead of what was recorded meanwhile, for Discard to count.
-func (r *Recorder) run(events []func(), dropped int) {
+// report tells the owner of r what it dropped.
+func (r *Recorder) report(d drops) {
+	if d.n > 0 && r.onDrop != nil {
+		r.onDrop(d.n)
+	}
+	if d.security > 0 && r.onSecurityDrop != nil {
+		r.onSecurityDrop(d.security)
+	}
+}
+
+// take returns what r holds and empties it; with close set and nothing held,
+// it closes r.
+func (r *Recorder) take(close bool) (events []entry, d drops, done bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events, d = r.events, drops{r.dropped, r.droppedSecurity}
+	r.events, r.held, r.heldSecurity, r.dropped, r.droppedSecurity = nil, 0, 0, 0, 0
+	if close && len(events) == 0 && !d.any() {
+		r.closed = true
+		return nil, drops{}, true
+	}
+	return events, d, false
+}
+
+// run runs events, then reports d. When one of them does not return (it
+// called runtime.Goexit), the ones after it and the drop counts go back into
+// r, ahead of what was recorded meanwhile, for Discard to count.
+func (r *Recorder) run(events []entry, d drops) {
 	i := 0
 	defer func() {
 		if i < len(events) {
 			r.mu.Lock()
-			r.events = append(events[i+1:], r.events...)
-			r.dropped += dropped
+			rest := events[i+1:]
+			for _, e := range rest {
+				if e.security {
+					r.heldSecurity++
+				} else {
+					r.held++
+				}
+			}
+			r.events = append(rest, r.events...)
+			r.dropped += d.n
+			r.droppedSecurity += d.security
 			r.mu.Unlock()
 		}
 	}()
 	for ; i < len(events); i++ {
-		events[i]()
+		events[i].fn()
 	}
-	if dropped > 0 && r.onDrop != nil {
-		r.onDrop(dropped)
-	}
+	r.report(d)
 }
 
 // Discard drops what r holds without running it and returns how many
-// observations that was, those dropped before included. A nil r returns 0.
+// ordinary observations that was, those dropped before included. The
+// security observations it held are counted as dropped in the counter of
+// WithSecurity. A nil r returns 0.
 func (r *Recorder) Discard() int {
 	if r == nil {
 		return 0
 	}
-	events, dropped, _ := r.take(false)
-	return len(events) + dropped
+	events, d, _ := r.take(false)
+	n := d.n
+	for _, e := range events {
+		if !e.security {
+			n++
+		} else if r.securityDropped != nil {
+			r.securityDropped.Add(1)
+		}
+	}
+	return n
 }
 
 // Flush runs the observations recorded so far, in order, on the calling
@@ -173,8 +285,8 @@ func (r *Recorder) Flush() {
 	if r == nil {
 		return
 	}
-	events, dropped, _ := r.take(false)
-	r.run(events, dropped)
+	events, d, _ := r.take(false)
+	r.run(events, d)
 }
 
 // Close flushes r until it holds nothing, then closes it: Do runs its
@@ -184,11 +296,11 @@ func (r *Recorder) Close() {
 		return
 	}
 	for {
-		events, dropped, done := r.take(true)
+		events, d, done := r.take(true)
 		if done {
 			return
 		}
-		r.run(events, dropped)
+		r.run(events, d)
 	}
 }
 

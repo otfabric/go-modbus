@@ -188,11 +188,12 @@ func TestServerMaxClientsPerHost_Churn(t *testing.T) {
 	// Every connection the server accepted is reported closed or rejected,
 	// or its refusal is counted as dropped: since v1.27.0 the accept loop's
 	// refusals are delivered by a goroutine of their own, and those beyond
-	// the 64 that wait for it are counted, not reported. A burst of refusals
-	// faster than that goroutine runs (a busy machine) drops some.
+	// the 64 that wait for it are counted, not reported (since v1.34.0 in
+	// SecurityEventsDropped, apart from the log entries). A burst of
+	// refusals faster than that goroutine runs (a busy machine) drops some.
 	accounted := func() (reported, rejected int, dropped uint64, ok bool) {
 		reported, rejected = len(m.reasonsSnapshot()), len(m.rejections())
-		dropped = p.server.acceptLogDropped.Load()
+		dropped = p.server.SecurityEventsDropped()
 		return reported, rejected, dropped, int64(reported+rejected)+int64(dropped) == ln.accepted.Load()
 	}
 	deadline := time.Now().Add(e2eWait)

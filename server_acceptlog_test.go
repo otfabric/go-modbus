@@ -111,9 +111,10 @@ func TestServerAcceptLog_LoggerThatWaitsDoesNotHoldAdmission(t *testing.T) {
 
 // C5: while the Logger waits, the accept loop refuses 200 connections; one
 // entry is in the Logger, acceptLogDepth wait, the rest are dropped and
-// counted. Once the Logger returns, the kept entries are written in order,
-// then the count of the dropped ones, and the goroutine that wrote them
-// ends.
+// counted, as ordinary losses: no report is lost (there is no metric to
+// report to). Once the Logger returns, the kept entries are written in
+// order, then the count of the dropped ones, and the goroutine that wrote
+// them ends.
 func TestServerAcceptLog_EntriesBoundedAndCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const refused = 200
@@ -135,6 +136,9 @@ func TestServerAcceptLog_EntriesBoundedAndCounted(t *testing.T) {
 		if got := ms.acceptLogDropped.Load(); got != dropped {
 			t.Errorf("dropped entries = %d, want %d", got, dropped)
 		}
+		if got := ms.SecurityEventsDropped(); got != 0 {
+			t.Errorf("SecurityEventsDropped = %d, want 0", got)
+		}
 
 		close(log.gate)
 		synctest.Wait()
@@ -147,7 +151,7 @@ func TestServerAcceptLog_EntriesBoundedAndCounted(t *testing.T) {
 				t.Fatalf("line %d = %q, want a refusal", i, line)
 			}
 		}
-		want := fmt.Sprintf("%d events of the accept loop (refused connections, failed accepts) were neither logged nor reported", dropped)
+		want := fmt.Sprintf("%d log entries of the accept loop (refused connections, failed accepts) were not written: the Logger had %d waiting", dropped, acceptLogDepth)
 		if last := lines[len(lines)-1]; !strings.Contains(last, want) {
 			t.Errorf("last line = %q, want %q", last, want)
 		}
