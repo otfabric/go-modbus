@@ -5,6 +5,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -107,5 +108,43 @@ func FuzzHostileASCIIResponse(f *testing.F) {
 		if !bytes.Contains(bytes.ToUpper(data), frame) {
 			t.Fatalf("accepted %q, which the input %q does not contain", frame, data)
 		}
+	})
+}
+
+// FuzzHostileRTURequest feeds a line's bytes to the server's request reader:
+// it never panics, ends when the line does, and every request it returns is a
+// frame of at most MaxRTUFrameLength bytes, with a matching CRC, found whole
+// in the input.
+func FuzzHostileRTURequest(f *testing.F) {
+	f.Add(adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}))
+	f.Add(adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}))
+	f.Add(adu.AssembleRTUFrame(1, 0x17, []byte{0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 9}))
+	f.Add(adu.AssembleRTUFrame(1, 0x08, []byte{0, 0, 1, 2, 3, 4}))
+	f.Add(adu.AssembleRTUFrame(1, 0x08, []byte{0, 0x0B, 0, 0}))
+	f.Add(adu.AssembleRTUFrame(1, 0x14, []byte{7, 6, 0, 1, 0, 0, 0, 1}))
+	f.Add(adu.AssembleRTUFrame(1, 0x2B, []byte{0x0E, 1, 0}))
+	f.Add(adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}))
+	f.Add([]byte{1, 0x10, 0, 0, 0, 0x7B, 0xFF})
+	f.Add([]byte{1, 0x03, 0, 1})
+	f.Add(append([]byte{0xFF, 0x00}, adu.AssembleRTUFrame(1, 0x06, []byte{0, 1, 0, 2})...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		rt := rawRTU(&queueLink{data: append([]byte(nil), data...)})
+		for range len(data) + 1 {
+			req, _, err := rt.ReadRequest()
+			if err != nil {
+				if !errors.Is(err, ErrLinkClosed) {
+					t.Fatalf("ended with %v, want ErrLinkClosed", err)
+				}
+				return
+			}
+			frame := adu.AssembleRTUFrame(req.UnitID, req.FunctionCode, req.Payload)
+			if len(frame) > adu.MaxRTUFrameLength {
+				t.Fatalf("returned a %d-byte RTU frame", len(frame))
+			}
+			if !bytes.Contains(data, frame) {
+				t.Fatalf("returned % X, which is not in the input % X", frame, data)
+			}
+		}
+		t.Fatalf("more requests than input bytes from % X", data)
 	})
 }
