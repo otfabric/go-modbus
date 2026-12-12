@@ -920,6 +920,8 @@ func (mc *Client) SerialPort() serial.Port
 
 SerialPort returns the serial port of an rtu:// or ascii:// client while it is open, and nil otherwise: another transport, or no connection open. It is there to read the port's state when a request failed — its modem lines (serial.ModemLines) or the errors its receiver flagged — and not to read, write or close it: those take bytes from the client or end its connection.
 
+The port is the client's and is lent: it stays valid until the client's connection closes (Close, or a failed request that ends the connection), and a later Open opens a new port that SerialPort then returns. Calls on a port the client has closed return go-serial's error for a closed port. Since v1.34.0.
+
 #### func (Client) SupportsDeviceIdentification
 
 ```go

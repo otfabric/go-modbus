@@ -370,7 +370,8 @@ is open, and nil otherwise (another transport, or no connection open). It is for
 reading the port's state when a request failed: its modem lines
 (`serial.ModemLines`, e.g. CTS held low under RTS/CTS flow control) or what its
 receiver flagged. Reading, writing or closing it takes bytes from the client or
-ends its connection.
+ends its connection. The port is lent: it stays valid until the client's
+connection closes, and a later `Open` opens a new one.
 
 **`Close` drains, then aborts (since v1.31.0).** Modbus has no release service,
 so `Close` is an abort with a bounded graceful drain. Callers waiting for the
