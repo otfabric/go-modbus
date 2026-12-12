@@ -23,6 +23,7 @@ import (
 // wire.
 var e2eNonRequestMethods = map[string]bool{
 	"Open": true, "OpenContext": true, "Close": true, "Info": true, "LastObservedTransactionID": true,
+	"SerialPort": true,
 }
 
 // The guard: every exported Client method that sends a request is in

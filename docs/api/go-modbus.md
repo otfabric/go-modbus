@@ -451,6 +451,8 @@ The server gives unit id 0 (broadcast) no meaning of its own: the authorizer see
 
 ```go
 type Client struct {
+	// serial is the port wrapper of an rtu:// or ascii:// client's last
+	// connection (SerialPort).
 
 	// allowedFCs is the function code allow-list built by New from
 	// Config.AllowedFunctionCodes. Nil means no restriction. It is never
@@ -909,6 +911,16 @@ func (mc *Client) ReportServerID(ctx context.Context, unitID uint8) (rs *ReportS
 ```
 
 ReportServerID requests the Report Server ID (FC 0x11). The response contains device-specific server ID, run indicator status, and optional additional data.
+
+#### func (Client) SerialPort
+
+```go
+func (mc *Client) SerialPort() serial.Port
+```
+
+SerialPort returns the serial port of an rtu:// or ascii:// client while it is open, and nil otherwise: another transport, or no connection open. It is there to read the port's state when a request failed — its modem lines (serial.ModemLines) or the errors its receiver flagged — and not to read, write or close it: those take bytes from the client or end its connection.
+
+The port is the client's and is lent: it stays valid until the client's connection closes (Close, or a failed request that ends the connection), and a later Open opens a new port that SerialPort then returns. Calls on a port the client has closed return go-serial's error for a closed port. Since v1.34.0.
 
 #### func (Client) SupportsDeviceIdentification
 
