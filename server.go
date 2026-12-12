@@ -9,6 +9,7 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -16,7 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-serial"
+
 	"github.com/otfabric/go-modbus/internal/appframe"
+	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
 // Modbus Role PEM OID (see R-21 of the MBAPS spec).
@@ -256,6 +260,24 @@ type ServerConfig struct {
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
+
+	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
+	// (default 19200), data bits (default 8), parity (default even) and stop
+	// bits (default 1), its flow control and RS-485 mode, and whether the
+	// port's settings are read back after it opens. An rtu:// server is one
+	// slave on the line: it reads each request, answers those its handler
+	// answers (a handler returns ErrNoResponse for a unit it does not serve,
+	// as a slave stays silent for another slave's unit id) and answers no
+	// broadcast (unit id 0), whose writes it still serves. A callback that
+	// calls runtime.Goexit leaves its request unanswered; the server goes on
+	// serving the line from the next request.
+	Speed                uint
+	DataBits             uint
+	Parity               Parity
+	StopBits             uint
+	SerialFlowControl    serial.FlowControl
+	SerialRS485          serial.RS485Config
+	SerialVerifySettings bool
 }
 
 // CoilsRequest is passed to HandleCoils for both read (FC01) and write (FC05/FC15) requests.
@@ -656,6 +678,9 @@ type serverRun struct {
 	// cancel cancels ctx with ErrServerStopped as its cause (Shutdown).
 	cancel   context.CancelCauseFunc
 	listener net.Listener
+	// closer ends what the run serves on: the listener, or an rtu server's
+	// serial port.
+	closer io.Closer
 	// wg counts the accept loop, the client goroutines and the goroutine
 	// that delivers the events of the accept loop (log) of this cycle.
 	wg *runGroup
@@ -803,6 +828,24 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		}
 		ms.transportType = modbusTCPOverTLS
 
+	case "rtu":
+		if ms.conf.ConnectionAuthorizer != nil {
+			return nil, newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
+		}
+		if ms.conf.ConfigureTLS != nil {
+			return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+		}
+		if ms.conf.Timeout == 0 {
+			ms.conf.Timeout = time.Second
+		}
+		if ms.conf.Speed == 0 {
+			ms.conf.Speed = 19200
+		}
+		if err = checkSerialLine(ms.conf.SerialFlowControl, ms.conf.SerialRS485); err != nil {
+			return nil, err
+		}
+		ms.transportType = modbusRTU
+
 	default:
 		err = newConfigurationError("URL", fmt.Sprintf("unsupported scheme %q", serverType))
 		return
@@ -842,6 +885,26 @@ func (ms *Server) Start() (err error) {
 		// runs no application code.
 		run.wg.Add(1)
 		go ms.acceptTCPClients(run)
+		run.closer = run.listener
+
+	case modbusRTU:
+		spw := newSerialPortWrapper(&serialPortConfig{
+			Device: ms.conf.URL, Speed: ms.conf.Speed, DataBits: ms.conf.DataBits, Parity: ms.conf.Parity,
+			StopBits: ms.conf.StopBits, VerifySettings: ms.conf.SerialVerifySettings,
+			FlowControl: ms.conf.SerialFlowControl, RS485: ms.conf.SerialRS485,
+		})
+		if err = spw.Open(); err != nil {
+			run.cancel(ErrServerStopped)
+			return
+		}
+		run.closer = spw
+		// The transport is made here, before Start returns: making it
+		// discards what the port received before (stale bytes), and a
+		// request the master sends once Start returned must not be.
+		rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
+			newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+		run.wg.Add(1)
+		go ms.serveRTU(run, rt)
 
 	default:
 		run.cancel(ErrServerStopped)
@@ -917,7 +980,7 @@ func (ms *Server) Shutdown(ctx context.Context) error {
 	run := ms.run
 	run.cancel(ErrServerStopped)
 
-	listenErr := run.listener.Close()
+	listenErr := run.closer.Close()
 	socks := slices.Clone(ms.tcpClients)
 	ms.lock.Unlock()
 

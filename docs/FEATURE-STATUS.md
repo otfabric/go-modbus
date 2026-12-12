@@ -29,7 +29,8 @@ Security fixes: see [SECURITY.md](../SECURITY.md).
 |---|:---:|:---:|:---:|---|
 | Modbus TCP (MBAP), IPv4 and IPv6 | ✅ | ✅ | ✅ e2e, chaos, stress | libmodbus, PyModbus, digitalpetri/modbus, NModbus, tokio-modbus, j2mod, jsmodbus, modbus-esp8266 (client and server); modbus4j |
 | Modbus over TLS (MBAPS) | ✅ | ✅ | ✅ e2e | none |
-| Modbus RTU, Modbus ASCII | ✅ | — | ✅ pseudo-terminal | none |
+| Modbus RTU | ✅ | ✅ one slave on a serial line | ✅ pseudo-terminal; server on an in-memory line | none |
+| Modbus ASCII | ✅ | — | ✅ pseudo-terminal | none |
 | RTU over TCP | ✅ | — | ✅ | client: j2mod, jsmodbus, modbus-esp8266; modbus4j |
 | Modbus UDP | ✅ | — | ✅ | client: j2mod; modbus4j |
 | RTU over UDP, ASCII over TCP | ✅ | — | ✅ | none |

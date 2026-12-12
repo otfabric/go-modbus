@@ -49,7 +49,7 @@ transport type and the address using the `<scheme>://<address>` format.
 
 | Scheme | Transport | Client | Server |
 |---|---|---|---|
-| `rtu://<device>` | Modbus RTU over serial | ✓ | — |
+| `rtu://<device>` | Modbus RTU over serial | ✓ | ✓ |
 | `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | — |
 | `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | — |
 | `ascii://<device>` | Modbus ASCII over serial | ✓ | — |
@@ -96,6 +96,16 @@ type Config struct {
     // instead of accepting a device name only (rtu and ascii only; go-serial
     // Config.UncheckedAddress). Default: false. See "Serial port checks" below.
     SerialUncheckedAddress bool
+
+    // SerialFlowControl is the serial line's flow control (rtu and ascii
+    // only; go-serial Config.FlowControl). Default: none. See "Serial line"
+    // below. Since v1.34.0.
+    SerialFlowControl serial.FlowControl
+
+    // SerialRS485 puts the port in RS-485 mode, RTS driven around each frame
+    // sent (rtu and ascii only; go-serial Config.RS485). Default: off. See
+    // "Serial line" below. Since v1.34.0.
+    SerialRS485 serial.RS485Config
 
     // Timeout is the per-request I/O deadline. If 0, a sensible default is applied:
     // 300 ms for RTU, 1 s for all TCP/UDP modes. A context deadline that comes
@@ -188,7 +198,7 @@ type Config struct {
 ```text
 type TransportConfig struct {
     URL, Speed, DataBits, Parity, StopBits, DialTimeout, Dialer, TLSClientCert, TLSRootCAs,
-    SerialVerifySettings, SerialUncheckedAddress
+    SerialVerifySettings, SerialUncheckedAddress, SerialFlowControl, SerialRS485
 }
 
 type ExecutionConfig struct {
@@ -322,6 +332,16 @@ passed through to its `serial.Config`. Both are false by default, and a
   there: an RTU line at 8E1 through socat, for example, or `ascii` with its
   default of 7 data bits. A macOS pseudo-terminal keeps the settings.
 
+**Serial line** — two more go-serial settings reach the port of `rtu` and
+`ascii` as they are (since v1.34.0). `New` and `ValidateConfig` refuse what
+the port cannot take with a `*ConfigurationError` (`ErrConfigurationError`)
+naming the field, before anything is opened:
+
+| Field | go-serial field | What it does | Refused |
+|---|---|---|---|
+| `SerialFlowControl` | `serial.Config.FlowControl` | `serial.FlowRTSCTS` (hardware, RTS and CTS), `serial.FlowXONXOFF` (software) or `serial.FlowDTRDSR` (Windows only; elsewhere the open fails with `serial.ErrUnsupportedPlatform`). Empty or `serial.FlowNone`: none | A value go-serial does not name; `serial.FlowRTSCTS` with `SerialRS485.Enabled`, as RS-485 drives RTS |
+| `SerialRS485` | `serial.Config.RS485` | With `Enabled`, the driver raises and drops RTS around each frame sent: `RtsHighDuringSend` and `RtsHighAfterSend` are RTS's level while and after a frame is sent, `DelayRtsBeforeSend` and `DelayRtsAfterSend` the time between RTS and the frame, `RxDuringTx` keeps the receiver on while sending. Linux and the BSDs whose driver supports it; elsewhere the open fails with `serial.ErrUnsupportedPlatform` | A delay below 0 or above `serial.MaxRS485Delay`, with `Enabled` |
+
 ### 2.2 Lifecycle
 
 ```go
@@ -333,6 +353,7 @@ func (mc *Client) OpenContext(ctx context.Context) error
 func (mc *Client) Close() error
 func (mc *Client) Info() ClientInfo
 func (mc *Client) LastObservedTransactionID() uint16
+func (mc *Client) SerialPort() serial.Port
 ```
 
 `New` validates the URL and configuration but does **not** open a network
@@ -343,6 +364,14 @@ sub-configurations — a convenience alternative to the flat struct literal.
 Call `Open` to establish the transport. `Open` is idempotent — calling it on an
 already-open client is a no-op. `Close` closes all connections, including the
 ones requests are running on.
+
+`SerialPort` returns the go-serial port of an `rtu` or `ascii` client while it
+is open, and nil otherwise (another transport, or no connection open). It is for
+reading the port's state when a request failed: its modem lines
+(`serial.ModemLines`, e.g. CTS held low under RTS/CTS flow control) or what its
+receiver flagged. Reading, writing or closing it takes bytes from the client or
+ends its connection. The port is lent: it stays valid until the client's
+connection closes, and a later `Open` opens a new one.
 
 **`Close` drains, then aborts (since v1.31.0).** Modbus has no release service,
 so `Close` is an abort with a bounded graceful drain. Callers waiting for the
@@ -1295,7 +1324,8 @@ is offered for Restart Communications Option (0x0001) or Change ASCII Input Deli
 
 ```go
 type ServerConfig struct {
-    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802"
+    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802",
+    // or the serial port an rtu:// server is a slave on: "rtu:///dev/ttyUSB0"
     URL string
 
     // Timeout is the idle session timeout: a connection on which no complete
@@ -1487,6 +1517,28 @@ discusses how to choose them.
 // As ServerConfig.MaxPendingPerHost: no source has a share (since v1.28.0).
 const UnlimitedPendingPerHost = ^uint(0)
 ```
+
+**An `rtu://` server** is one slave on a serial line. `Speed` (default 19200),
+`DataBits` (default 8), `Parity` (default even), `StopBits` (default 1),
+`SerialFlowControl`, `SerialRS485` and `SerialVerifySettings` set its port as
+the client's fields of the same names do; `Timeout` (default 1 s) bounds how
+long the rest of a frame may take once its first byte arrived. The server reads
+each request by the length its frame says (a function this library does not
+serve ends at the line's silence, t3.5), drops a frame whose CRC does not match
+with what follows it until the line is silent, serves each request in turn and
+writes its answer, except to a broadcast (unit id 0), whose writes it serves
+without answering. Every unit id reaches the handler: a handler returns
+`ErrNoResponse` for a unit it does not serve, as a slave stays silent for
+another slave's requests. `MaxClients`, the per-host limits, `AllowClient` and
+the TLS settings do not apply to it; `ConnectionAuthorizer` and `ConfigureTLS`
+are configuration errors. A Diagnostics request (FC08) has two bytes of data
+except Return Query Data (sub-function 00 00), whose data of any N x 2 bytes
+ends at the line's silence (Modbus Application Protocol V1.1b3 section
+6.8.1). What the port received before `Start` is discarded in `Start`: a
+request the master sends once `Start` returned is served. A callback that calls
+`runtime.Goexit` leaves its request unanswered and is reported to
+`ServerMetrics.OnError` as `ErrCallbackExited`; the server goes on serving the
+line from the next request.
 
 ### 3.2 Lifecycle
 

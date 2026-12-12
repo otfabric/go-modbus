@@ -451,6 +451,8 @@ The server gives unit id 0 (broadcast) no meaning of its own: the authorizer see
 
 ```go
 type Client struct {
+	// serial is the port wrapper of an rtu:// or ascii:// client's last
+	// connection (SerialPort).
 
 	// allowedFCs is the function code allow-list built by New from
 	// Config.AllowedFunctionCodes. Nil means no restriction. It is never
@@ -909,6 +911,16 @@ func (mc *Client) ReportServerID(ctx context.Context, unitID uint8) (rs *ReportS
 ```
 
 ReportServerID requests the Report Server ID (FC 0x11). The response contains device-specific server ID, run indicator status, and optional additional data.
+
+#### func (Client) SerialPort
+
+```go
+func (mc *Client) SerialPort() serial.Port
+```
+
+SerialPort returns the serial port of an rtu:// or ascii:// client while it is open, and nil otherwise: another transport, or no connection open. It is there to read the port's state when a request failed — its modem lines (serial.ModemLines) or the errors its receiver flagged — and not to read, write or close it: those take bytes from the client or end its connection.
+
+The port is the client's and is lent: it stays valid until the client's connection closes (Close, or a failed request that ends the connection), and a later Open opens a new port that SerialPort then returns. Calls on a port the client has closed return go-serial's error for a closed port. Since v1.34.0.
 
 #### func (Client) SupportsDeviceIdentification
 
@@ -1477,6 +1489,24 @@ type Config struct {
 	// to before the transport can tell whether it is a serial port: set it
 	// only for a device from a trusted source. No effect on other systems.
 	SerialUncheckedAddress bool
+	// SerialFlowControl sets the serial line's flow control (rtu and ascii
+	// only; go-serial Config.FlowControl): serial.FlowRTSCTS (hardware, RTS
+	// and CTS), serial.FlowXONXOFF (software) or serial.FlowDTRDSR (Windows
+	// only: elsewhere the open fails with serial.ErrUnsupportedPlatform).
+	// Empty or serial.FlowNone (the default) uses none. A value go-serial does
+	// not know, or serial.FlowRTSCTS with SerialRS485.Enabled (RS-485 drives
+	// RTS), is a configuration error. Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	// SerialRS485 puts the serial line's port in RS-485 mode (rtu and ascii
+	// only; go-serial Config.RS485), where the driver raises and drops RTS
+	// around each frame it sends: RtsHighDuringSend and RtsHighAfterSend give
+	// RTS's level while and after a frame is sent, DelayRtsBeforeSend and
+	// DelayRtsAfterSend the time between RTS and the frame, RxDuringTx keeps
+	// the receiver on while sending. Ignored unless Enabled. A negative delay
+	// or one above serial.MaxRS485Delay is a configuration error. Linux and
+	// the BSDs the driver supports it on; elsewhere the open fails with
+	// serial.ErrUnsupportedPlatform. Since v1.34.0.
+	SerialRS485 serial.RS485Config
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -3458,6 +3488,24 @@ type ServerConfig struct {
 	// request the server dispatches, with the client's address and role (see
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
+
+	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
+	// (default 19200), data bits (default 8), parity (default even) and stop
+	// bits (default 1), its flow control and RS-485 mode, and whether the
+	// port's settings are read back after it opens. An rtu:// server is one
+	// slave on the line: it reads each request, answers those its handler
+	// answers (a handler returns ErrNoResponse for a unit it does not serve,
+	// as a slave stays silent for another slave's unit id) and answers no
+	// broadcast (unit id 0), whose writes it still serves. A callback that
+	// calls runtime.Goexit leaves its request unanswered; the server goes on
+	// serving the line from the next request.
+	Speed                uint
+	DataBits             uint
+	Parity               Parity
+	StopBits             uint
+	SerialFlowControl    serial.FlowControl
+	SerialRS485          serial.RS485Config
+	SerialVerifySettings bool
 }
 ```
 
@@ -3804,6 +3852,10 @@ type TransportConfig struct {
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
 	SerialUncheckedAddress bool
+	// SerialFlowControl and SerialRS485: see the Config fields of the same
+	// name (rtu and ascii only). Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	SerialRS485       serial.RS485Config
 }
 ```
 

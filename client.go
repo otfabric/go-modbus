@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-serial"
+
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/appframe"
 	"github.com/otfabric/go-modbus/internal/deferred"
@@ -92,6 +94,24 @@ type Config struct {
 	// to before the transport can tell whether it is a serial port: set it
 	// only for a device from a trusted source. No effect on other systems.
 	SerialUncheckedAddress bool
+	// SerialFlowControl sets the serial line's flow control (rtu and ascii
+	// only; go-serial Config.FlowControl): serial.FlowRTSCTS (hardware, RTS
+	// and CTS), serial.FlowXONXOFF (software) or serial.FlowDTRDSR (Windows
+	// only: elsewhere the open fails with serial.ErrUnsupportedPlatform).
+	// Empty or serial.FlowNone (the default) uses none. A value go-serial does
+	// not know, or serial.FlowRTSCTS with SerialRS485.Enabled (RS-485 drives
+	// RTS), is a configuration error. Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	// SerialRS485 puts the serial line's port in RS-485 mode (rtu and ascii
+	// only; go-serial Config.RS485), where the driver raises and drops RTS
+	// around each frame it sends: RtsHighDuringSend and RtsHighAfterSend give
+	// RTS's level while and after a frame is sent, DelayRtsBeforeSend and
+	// DelayRtsAfterSend the time between RTS and the frame, RxDuringTx keeps
+	// the receiver on while sending. Ignored unless Enabled. A negative delay
+	// or one above serial.MaxRS485Delay is a configuration error. Linux and
+	// the BSDs the driver supports it on; elsewhere the open fails with
+	// serial.ErrUnsupportedPlatform. Since v1.34.0.
+	SerialRS485 serial.RS485Config
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -311,6 +331,10 @@ type TransportConfig struct {
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
 	SerialUncheckedAddress bool
+	// SerialFlowControl and SerialRS485: see the Config fields of the same
+	// name (rtu and ascii only). Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	SerialRS485       serial.RS485Config
 }
 
 // ExecutionConfig groups execution and retry settings. Use with NewConfig
@@ -358,6 +382,8 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 
 		SerialVerifySettings:   tc.SerialVerifySettings,
 		SerialUncheckedAddress: tc.SerialUncheckedAddress,
+		SerialFlowControl:      tc.SerialFlowControl,
+		SerialRS485:            tc.SerialRS485,
 	}
 }
 
@@ -411,6 +437,10 @@ func (c *clientClosing) wait() bool {
 
 // Modbus client object.
 type Client struct {
+	// serial is the port wrapper of an rtu:// or ascii:// client's last
+	// connection (SerialPort).
+	serial atomic.Pointer[serialPortWrapper]
+
 	conf          Config
 	endpoint      string
 	logger        *logger
@@ -681,6 +711,10 @@ func New(conf Config) (mc *Client, err error) {
 	// As many as the client keeps of its Dialer's connections.
 	mc.retryHook.limit = mc.abandonedConnLimit()
 
+	if err = checkSerialLine(mc.conf.SerialFlowControl, mc.conf.SerialRS485); err != nil {
+		return nil, err
+	}
+
 	if len(mc.conf.AllowedFunctionCodes) > 0 {
 		// Own copy: the caller's slice must not change the list later.
 		mc.conf.AllowedFunctionCodes = append([]FunctionCode(nil), mc.conf.AllowedFunctionCodes...)
@@ -698,6 +732,31 @@ func New(conf Config) (mc *Client, err error) {
 	}
 
 	return
+}
+
+// checkSerialLine checks Config.SerialFlowControl and Config.SerialRS485: a
+// flow control go-serial knows, not RTS/CTS on an RS-485 line (which drives
+// RTS itself), and RTS delays go-serial takes.
+func checkSerialLine(flow serial.FlowControl, rs485 serial.RS485Config) error {
+	if f, err := serial.ParseFlowControl(string(flow)); err != nil || (flow != "" && f != flow) {
+		return newConfigurationError("SerialFlowControl",
+			fmt.Sprintf("%q is not a flow control (valid: none, rts-cts, dtr-dsr, xon-xoff)", string(flow)))
+	}
+	if !rs485.Enabled {
+		return nil
+	}
+	if flow == serial.FlowRTSCTS {
+		return newConfigurationError("SerialFlowControl", "rts-cts with SerialRS485.Enabled: RS-485 drives RTS")
+	}
+	for _, d := range []struct {
+		name string
+		v    time.Duration
+	}{{"SerialRS485.DelayRtsBeforeSend", rs485.DelayRtsBeforeSend}, {"SerialRS485.DelayRtsAfterSend", rs485.DelayRtsAfterSend}} {
+		if d.v < 0 || d.v > serial.MaxRS485Delay {
+			return newConfigurationError(d.name, fmt.Sprintf("%v is outside 0..%v", d.v, serial.MaxRS485Delay))
+		}
+	}
+	return nil
 }
 
 // ValidateConfig checks the configuration for errors without creating a
@@ -1052,6 +1111,27 @@ func (mc *Client) tlsConfig() *tls.Config {
 	return c
 }
 
+// SerialPort returns the serial port of an rtu:// or ascii:// client while it
+// is open, and nil otherwise: another transport, or no connection open. It is
+// there to read the port's state when a request failed — its modem lines
+// (serial.ModemLines) or the errors its receiver flagged — and not to read,
+// write or close it: those take bytes from the client or end its connection.
+//
+// The port is the client's and is lent: it stays valid until the client's
+// connection closes (Close, or a failed request that ends the connection), and
+// a later Open opens a new port that SerialPort then returns. Calls on a port
+// the client has closed return go-serial's error for a closed port. Since
+// v1.34.0.
+func (mc *Client) SerialPort() serial.Port {
+	spw := mc.serial.Load()
+	if spw == nil {
+		return nil
+	}
+	spw.mu.Lock()
+	defer spw.mu.Unlock()
+	return spw.port
+}
+
 // dialSessionTransport dials and returns a new internal transport for the session engine.
 // Safe to call without mc.lock because it only reads immutable config fields set at construction time.
 func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*adu.Request, *adu.Response], error) {
@@ -1066,10 +1146,13 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 
 			VerifySettings:   mc.conf.SerialVerifySettings,
 			UncheckedAddress: mc.conf.SerialUncheckedAddress,
+			FlowControl:      mc.conf.SerialFlowControl,
+			RS485:            mc.conf.SerialRS485,
 		})
 		if err := spw.Open(); err != nil {
 			return nil, err
 		}
+		mc.serial.Store(spw)
 		rt := inttrans.NewRTU(
 			spw, mc.endpoint, mc.conf.Speed, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("rtu-transport(%s)", mc.endpoint), mc.conf.Logger))
@@ -1109,10 +1192,13 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 
 			VerifySettings:   mc.conf.SerialVerifySettings,
 			UncheckedAddress: mc.conf.SerialUncheckedAddress,
+			FlowControl:      mc.conf.SerialFlowControl,
+			RS485:            mc.conf.SerialRS485,
 		})
 		if err := spw.Open(); err != nil {
 			return nil, err
 		}
+		mc.serial.Store(spw)
 		at := inttrans.NewASCII(
 			spw, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("ascii-transport(%s)", mc.endpoint), mc.conf.Logger))

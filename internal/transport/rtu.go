@@ -4,6 +4,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -260,9 +261,103 @@ func (rt *RTU) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Respo
 	return res, err
 }
 
-// ReadRequest is not supported for RTU client; returns unimplemented error.
+// ReadRequest reads the next request on the line (server use). It waits for
+// a frame's first byte as long as the link lets it, then reads the rest by the
+// length the frame says (its function code and byte count), within the time
+// the longest frame takes plus Timeout; a request whose length the frame does
+// not say ends at the line's silence (t3.5). A frame cut short or whose CRC
+// does not match is dropped, with what follows it until the line is silent,
+// and the next frame is read.
 func (rt *RTU) ReadRequest() (*adu.Request, uint16, error) {
-	return nil, 0, fmt.Errorf("unimplemented")
+	buf := make([]byte, adu.MaxRTUFrameLength)
+	for {
+		if err := rt.Link.SetDeadline(time.Time{}); err != nil {
+			return nil, 0, err
+		}
+		if err := readSome(rt.Link, buf[:1]); err != nil {
+			return nil, 0, err
+		}
+		deadline := time.Now().Add(rt.t1*adu.MaxRTUFrameLength + rt.Timeout)
+		if err := rt.Link.SetDeadline(deadline); err != nil {
+			return nil, 0, err
+		}
+		n, err := rt.readRequestFrame(buf)
+		if err == nil && !adu.ValidateRTUCRC(buf[:n]) {
+			err = protocol.ErrBadCRC
+		}
+		if err != nil {
+			if errors.Is(err, ErrLinkClosed) {
+				return nil, 0, err
+			}
+			rt.Logger.Warnf("request frame dropped: %v (% X)", err, buf[:max(n, 1)])
+			drainLink(context.Background(), rt.Link, rt.t35, rt.t35, rt.Timeout)
+			continue
+		}
+		unitID, fc, payload := adu.ParseRTUFrame(buf[:n])
+		rt.Logger.Debugf("RX: % X", buf[:n])
+		return &adu.Request{UnitID: unitID, FunctionCode: fc, Payload: payload}, 0, nil
+	}
+}
+
+// ErrLinkClosed is the error ReadRequest returns once its link was closed.
+var ErrLinkClosed = errors.New("modbus: the serial line was closed")
+
+// readSome fills b from link, which may return no bytes and no error while it
+// waits; a link that fails ends it with ErrLinkClosed wrapping the error.
+func readSome(link RTULink, b []byte) error {
+	if _, err := io.ReadFull(link, b); err != nil {
+		return fmt.Errorf("%w: %w", ErrLinkClosed, err)
+	}
+	return nil
+}
+
+// readRequestFrame reads the rest of a request frame whose first byte is in
+// buf, and returns its length.
+func (rt *RTU) readRequestFrame(buf []byte) (int, error) {
+	have := 1
+	for {
+		total, need := protocol.RTURequestLength(buf[:have])
+		if total == protocol.RTURequestLengthVariable {
+			return rt.readUntilSilence(buf, have)
+		}
+		if total == 0 {
+			if _, err := io.ReadFull(rt.Link, buf[have:need]); err != nil {
+				return have, midFrameErr(err)
+			}
+			have = need
+			continue
+		}
+		if total > len(buf) || total < 4 {
+			return have, protocol.ErrProtocolError
+		}
+		if _, err := io.ReadFull(rt.Link, buf[have:total]); err != nil {
+			return have, midFrameErr(err)
+		}
+		return total, nil
+	}
+}
+
+// readUntilSilence reads a frame of a length it does not know until the line
+// is silent for t3.5.
+func (rt *RTU) readUntilSilence(buf []byte, have int) (int, error) {
+	silence := max(rt.t35, 20*time.Millisecond)
+	for have < len(buf) {
+		if err := rt.Link.SetDeadline(time.Now().Add(silence)); err != nil {
+			return have, err
+		}
+		n, err := rt.Link.Read(buf[have:])
+		for n == 0 && err == nil {
+			n, err = rt.Link.Read(buf[have:])
+		}
+		have += n
+		if err != nil {
+			break
+		}
+	}
+	if have < 4 {
+		return have, protocol.ErrShortFrame
+	}
+	return have, nil
 }
 
 // WriteResponse writes a response (server use).

@@ -216,7 +216,7 @@ or `ServerConfig.URL`.
 | `tcp://<host:port>` | Modbus TCP (MBAP) | ✓ | ✓ |
 | `tcp+tls://<host:port>` | Modbus TCP over TLS (MBAPS / Modbus Security) | ✓ | ✓ |
 | `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | — |
-| `rtu://<device>` | Modbus RTU over serial (RS-232 / RS-485) | ✓ | — |
+| `rtu://<device>` | Modbus RTU over serial (RS-232 / RS-485) | ✓ | ✓ |
 | `rtuovertcp://<host:port>` | Modbus RTU framing tunnelled over TCP | ✓ | — |
 | `rtuoverudp://<host:port>` | Modbus RTU framing tunnelled over UDP | ✓ | — |
 | `ascii://<device>` | Modbus ASCII over serial (RS-232 / RS-485) | ✓ | — |
@@ -714,7 +714,7 @@ Create a client with a `tcp://`, `rtu://` or other transport URL, call `Open()`,
 
 ### Does go-modbus support Modbus TCP, RTU, ASCII and TLS?
 
-Yes. Modbus TCP, serial RTU and ASCII (RS-232/RS-485), Modbus TCP over TLS (MBAPS), UDP, RTU-over-TCP, RTU-over-UDP and ASCII-over-TCP are supported by the client. The server supports TCP and TLS. See [Transport modes](#transport-modes).
+Yes. Modbus TCP, serial RTU and ASCII (RS-232/RS-485), Modbus TCP over TLS (MBAPS), UDP, RTU-over-TCP, RTU-over-UDP and ASCII-over-TCP are supported by the client. The server supports TCP, TLS and RTU on a serial line (one slave on the line). See [Transport modes](#transport-modes).
 
 ### Can I run a Modbus server in Go for testing or simulation?
 

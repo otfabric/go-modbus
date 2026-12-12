@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -48,17 +49,48 @@ func TestRTUWriteResponse(t *testing.T) {
 
 // --- RTU ReadRequest ---
 
-func TestRTUReadRequest(t *testing.T) {
-	p1, p2 := net.Pipe()
-	rt := NewRTU(p2, "", 9600, 50*time.Millisecond, logging.NopLogger())
+// queueLink hands over the bytes it holds, then reports the line closed.
+type queueLink struct{ data []byte }
 
-	_, _, err := rt.ReadRequest()
-	if err == nil {
-		t.Error("ReadRequest should return error (unimplemented)")
+func (l *queueLink) Close() error                { return nil }
+func (l *queueLink) Write(p []byte) (int, error) { return len(p), nil }
+func (l *queueLink) SetDeadline(time.Time) error { return nil }
+func (l *queueLink) Read(p []byte) (int, error) {
+	if len(l.data) == 0 {
+		return 0, io.EOF
 	}
+	n := copy(p, l.data)
+	l.data = l.data[n:]
+	return n, nil
+}
 
-	_ = p1.Close()
-	_ = p2.Close()
+func TestRTUReadRequest(t *testing.T) {
+	for name, c := range map[string]struct {
+		frame   []byte
+		fc      byte
+		payload int
+	}{
+		"fixed length":            {adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2}), 0x03, 4},
+		"by its byte count":       {adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}), 0x10, 9},
+		"read/write multiple":     {adu.AssembleRTUFrame(1, 0x17, []byte{0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 9}), 0x17, 11},
+		"until the line is quiet": {adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}), 0x41, 3},
+		// Return Query Data loops back any N x 2 bytes (section 6.8.1).
+		"return query data":   {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0, 1, 2, 3, 4, 5, 6}), 0x08, 8},
+		"other sub-functions": {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0x0B, 0, 0}), 0x08, 4},
+	} {
+		rt := rawRTU(&queueLink{data: c.frame})
+		req, _, err := rt.ReadRequest()
+		if err != nil || req.UnitID != 1 || req.FunctionCode != c.fc || len(req.Payload) != c.payload {
+			t.Errorf("%s: %+v %v", name, req, err)
+		}
+	}
+	bad := adu.AssembleRTUFrame(1, 0x03, []byte{0, 1, 0, 2})
+	bad[len(bad)-1] ^= 0xFF
+	for name, data := range map[string][]byte{"bad CRC": bad, "cut short": bad[:5], "nothing": nil} {
+		if _, _, err := rawRTU(&queueLink{data: data}).ReadRequest(); !errors.Is(err, ErrLinkClosed) {
+			t.Errorf("%s: %v, want the frame dropped and then ErrLinkClosed", name, err)
+		}
+	}
 }
 
 // --- RTU readVariableLengthResponse (diagnostics path) ---
