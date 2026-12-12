@@ -49,7 +49,8 @@ func nextAcceptBackoff(prev time.Duration) time.Duration {
 // slot (MaxClients, MaxClientsPerHost) here and is handed to its own
 // goroutine, which asks ServerConfig.AllowClient before anything is read. The
 // refusals it decides here and the Accept calls that fail are logged and
-// reported through run.log, which never waits for the application.
+// reported through the lanes of run (acceptLane), which never wait for the
+// application.
 func (ms *Server) acceptTCPClients(run *serverRun) {
 	defer run.wg.Done()
 	var backoff time.Duration
@@ -816,7 +817,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 			}
 		}
 		if eventOpened {
-			ms.reportServerConn(ServerConnectionEvent{
+			ms.reportServerConn(nil, ServerConnectionEvent{
 				Kind: ServerConnectionClosed, ConnectionID: st.id,
 				RemoteAddr: clientAddr, LocalAddr: st.localAddr,
 				Role: clientRole, RoleErr: st.roleErr,
@@ -837,7 +838,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	}
 	opened = time.Now()
 	eventOpened = true
-	ms.reportServerConn(ServerConnectionEvent{
+	ms.reportServerConn(nil, ServerConnectionEvent{
 		Kind: ServerConnectionOpened, ConnectionID: st.id,
 		RemoteAddr: clientAddr, LocalAddr: st.localAddr,
 		Role: clientRole, RoleErr: st.roleErr,

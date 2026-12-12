@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"sync/atomic"
 	"testing"
 )
 
@@ -232,5 +233,134 @@ func TestFlushThatDoesNotReturnAndDiscard(t *testing.T) {
 	var none *Recorder
 	if n := none.Discard(); n != 0 {
 		t.Fatalf("nil Discard = %d", n)
+	}
+}
+
+// Security observations have capacity of their own (OBS-R03): ordinary ones
+// beyond Limit never take their places, and those beyond SecurityLimit are
+// dropped, counted at once in the counter of WithSecurity, and reported after
+// the delivery apart from the ordinary drops. What is kept runs in the order
+// it was recorded.
+func TestSecurityCapacity(t *testing.T) {
+	var reported, reportedSecurity []int
+	var counted atomic.Uint64
+	r := New(func(n int) { reported = append(reported, n) }).
+		WithSecurity(&counted, func(n int) { reportedSecurity = append(reportedSecurity, n) })
+	var got []string
+	ctx := With(context.Background(), r)
+	DoSecurity(ctx, func() { got = append(got, "s0") })
+	for range Limit + 4 {
+		r.Do(func() { got = append(got, "o") })
+	}
+	for i := range SecurityLimit + 2 {
+		r.DoSecurity(func() { got = append(got, fmt.Sprintf("s%d", i+1)) })
+	}
+	if n, s := r.Len(); n != Limit || s != SecurityLimit {
+		t.Fatalf("Len = %d, %d; want %d, %d", n, s, Limit, SecurityLimit)
+	}
+	if c := counted.Load(); c != 3 {
+		t.Fatalf("security drops counted before the delivery = %d, want 3", c)
+	}
+	r.Flush()
+	if len(got) != 1+Limit+SecurityLimit-1 || got[0] != "s0" || got[1] != "o" || got[Limit+1] != "s1" {
+		t.Fatalf("ran %d, first %q, %q; want s0 first, then the ordinary ones, then s1…", len(got), got[0], got[1])
+	}
+	if !reflect.DeepEqual(reported, []int{4}) || !reflect.DeepEqual(reportedSecurity, []int{3}) {
+		t.Fatalf("reported %v and %v, want [4] and [3]", reported, reportedSecurity)
+	}
+	if c := counted.Load(); c != 3 {
+		t.Fatalf("security drops counted = %d after the delivery, want still 3", c)
+	}
+	var none *Recorder
+	if n, s := none.Len(); n != 0 || s != 0 {
+		t.Fatalf("nil Len = %d, %d", n, s)
+	}
+	// Without a counter or a function, a security drop is only not run.
+	r = New(nil)
+	for range SecurityLimit + 1 {
+		r.DoSecurity(func() {})
+	}
+	r.Close()
+}
+
+// Append carries the kind of what it moves: in the target each kind is held
+// up to its own limit, and the source's drops of both kinds are reported by
+// the target; into a closed target they are handed back, with both reports.
+func TestAppendSecurity(t *testing.T) {
+	var reported, reportedSecurity []int
+	var counted atomic.Uint64
+	onDrop := func(n int) { reported = append(reported, n) }
+	onSecDrop := func(n int) { reportedSecurity = append(reportedSecurity, n) }
+
+	from := New(nil).WithSecurity(&counted, nil)
+	for range SecurityLimit + 1 {
+		from.DoSecurity(func() {})
+	}
+	to := New(onDrop).WithSecurity(&counted, onSecDrop)
+	to.DoSecurity(func() {})
+	if left := to.Append(from); left != nil {
+		t.Fatalf("left %d", len(left))
+	}
+	if n, s := to.Len(); n != 0 || s != SecurityLimit {
+		t.Fatalf("Len = %d, %d; want 0, %d", n, s, SecurityLimit)
+	}
+	if c := counted.Load(); c != 2 {
+		t.Fatalf("counted %d, want 2: one dropped by the source, one by the target", c)
+	}
+	to.Flush()
+	if len(reported) != 0 || !reflect.DeepEqual(reportedSecurity, []int{2}) {
+		t.Fatalf("reported %v and %v, want none and [2]", reported, reportedSecurity)
+	}
+
+	reported, reportedSecurity = nil, nil
+	for range Limit + 1 {
+		from.Do(func() {})
+	}
+	for range SecurityLimit + 1 {
+		from.DoSecurity(func() {})
+	}
+	to = New(onDrop).WithSecurity(&counted, onSecDrop)
+	to.Close()
+	left := to.Append(from)
+	if len(left) != Limit+SecurityLimit+1 {
+		t.Fatalf("left %d, want %d and the drop report", len(left), Limit+SecurityLimit+1)
+	}
+	for _, fn := range left {
+		fn()
+	}
+	if !reflect.DeepEqual(reported, []int{1}) || !reflect.DeepEqual(reportedSecurity, []int{1}) {
+		t.Fatalf("reported %v and %v, want [1] and [1]", reported, reportedSecurity)
+	}
+}
+
+// A security observation that ends its goroutine during Flush leaves the
+// ones after it in the Recorder with their kind; Discard counts the ordinary
+// ones it returns, and the security ones in the counter of WithSecurity.
+func TestFlushThatDoesNotReturnSecurity(t *testing.T) {
+	var counted atomic.Uint64
+	r := New(nil).WithSecurity(&counted, nil)
+	r.DoSecurity(func() { runtime.Goexit() })
+	r.DoSecurity(func() {})
+	r.Do(func() {})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Flush()
+	}()
+	<-done
+	if n, s := r.Len(); n != 1 || s != 1 {
+		t.Fatalf("Len = %d, %d after the Goexit; want 1, 1", n, s)
+	}
+	if n := r.Discard(); n != 1 {
+		t.Fatalf("Discard = %d, want the 1 ordinary", n)
+	}
+	if c := counted.Load(); c != 1 {
+		t.Fatalf("counted %d, want the 1 security observation discarded", c)
+	}
+	// Without a counter, a security observation discarded is not counted.
+	r = New(nil)
+	r.DoSecurity(func() {})
+	if n := r.Discard(); n != 0 {
+		t.Fatalf("Discard = %d, want 0", n)
 	}
 }

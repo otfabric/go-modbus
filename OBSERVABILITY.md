@@ -110,12 +110,15 @@ before anything is read from it, and holds its `MaxClients` slot only while
 without being reported. The method runs after the connection is closed:
 `RejectNotAllowed` on the connection's goroutine; the refusals of the accept
 loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`), in
-order, on the goroutine that delivers the accept loop's events, after their
-log entry. The accept loop does not wait for it: while it is slow at most 64
-events wait, the others are dropped, and their number is logged at warning
-level (since v1.27.0; up to v1.26.0 it ran on the accept loop and delayed the
-next `Accept`). These connections are also logged at warning level, as
-before.
+order, on the goroutine that delivers the accept loop's reports. The accept
+loop does not wait for it: while it is slow at most 64 reports wait, the
+others are dropped, counted in `Server.SecurityEventsDropped`, and their number
+is logged at warning level (since v1.27.0; up to v1.26.0 it ran on the accept
+loop and delayed the next `Accept`). These connections are also logged at
+warning level, as before; since v1.34.0 the log entries wait in a queue of
+their own, written by another goroutine, so a refusal is no longer logged
+before it is reported, and a `Logger` that blocks holds no report
+([Security-event capacity](#security-event-capacity-since-v1340)).
 
 `ConnectionLifecycleMetrics.OnConnectionOpened(addr, role)` is called when the
 server starts serving a `tcp` or `tcp+tls` connection (on `tcp+tls`, once its
@@ -194,8 +197,11 @@ Since v1.31.0 a goroutine of the client's delivers them, since v1.32.0 the
 same one across `Open` and `Close`: no request waits for that delivery, and
 an observer that blocks holds only the events after it. At most 256 wait; the
 others are dropped, counted in `ClientInfo.EventsDropped` when they are
-dropped (since v1.32.0; up to v1.31.0 once the observer returned) and the
-loss logged. Events can therefore arrive after the request that caused them
+dropped (since v1.32.0; up to v1.31.0 once the observer returned), since
+v1.34.0 also in `ClientInfo.SecurityEventsDropped`, and the loss logged: since
+v1.34.0 on the failure lane, never on the goroutine that delivers these
+events, which calls no `Logger` (a `ClientConnectionMetrics` that does not
+return normally is logged there too). Events can therefore arrive after the request that caused them
 has returned. `Close` waits for the client's lanes (these events, the failure
 log, `ClientSessionCache.Put`) within its bound, its own closes included, and
 counts a lane still in the application's code then in
@@ -204,10 +210,14 @@ counts a lane still in the application's code then in
 the first goroutine that delivered also delivered the events the others
 caused meanwhile, so a blocking observer could hold an unrelated request.
 
-What a request keeps is bounded: at most 256 events between two deliveries.
-The others are dropped, counted in `ClientInfo.EventsDropped`, and the loss is
-logged at warning level. A request makes a few dozen per attempt at most (the
-skipped frames of an attempt are capped at 10), so the bound is not reached in
+What a request keeps is bounded: at most 256 log entries and ordinary
+observations between two deliveries, and apart from them at most 64
+`TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports (since v1.34.0; up
+to v1.33.x the two shared the 256). The others are dropped, counted in
+`ClientInfo.EventsDropped` (the reports also in `SecurityEventsDropped`, when
+they are dropped), and the loss is logged at warning level. A request makes a
+few dozen per attempt at most (the skipped frames of an attempt are capped at
+10, `TestTCPAttemptRecordsBoundedVolume`), so neither bound is reached in
 normal operation.
 
 A re-dial that does not return stays the client's one re-dial: requests that
@@ -256,7 +266,8 @@ written on the connection's goroutine, before the request they precede is
 served (up to v1.29.0 the reader wrote them itself, so a `Logger` that
 blocked stopped the reader, and with it the cancellation of the handler's
 context when the client left). The events of the accept loop are
-delivered by a goroutine of their own. The server holds none of its locks
+delivered off it, its reports and its log entries by a goroutine each (since
+v1.34.0; up to v1.33.x one goroutine delivered both). The server holds none of its locks
 while your code runs. A callback that blocks therefore holds its own
 connection, or the delivery of the accept loop's events, and nothing else.
 These are the existing execution model, written down; v1.29.0 changes only
@@ -273,7 +284,8 @@ reader's `Logger` entries are written.
 | `ServerConfig.Authorizer` | a goroutine of the library's that the connection waits for at most `AuthorizerTimeout` (since v1.32.0; up to v1.31.0 the connection's), one request at a time | across connections; one call of it may still run, abandoned, while the connection refuses its further requests without calling it | the connection's; past the bound the request is refused with Server Device Failure (`ErrDecisionTimedOut`) |
 | `RequestHandler`, `ServerMetrics`, `AuthorizationDecisionMetrics`, `ServerPDUTap`, `ProtocolViolationMetrics` | the connection's, one request at a time | across connections; never for two requests of one connection | the connection's: cancelled by `Stop`, `Shutdown`, `CloseConnection` and when the client leaves, with the cause in `context.Cause` ([API.md § 3.3](API.md#33-requesthandler-interface)). The library sets no deadline |
 | the `Logger`, for a connection | the connection's (since v1.30.0; up to v1.29.0 also its reader) | across connections; never with that connection's other callbacks | none |
-| `ConnectionMetrics.OnConnectionRejected`, `AcceptErrorMetrics`, `ServerConnectionMetrics` for a refusal, the `Logger` for the accept loop | the goroutine that delivers the accept loop's events, one at a time, in order | no | none |
+| `ConnectionMetrics.OnConnectionRejected`, `AcceptErrorMetrics`, `ServerConnectionMetrics` for a refusal | the goroutine that delivers the accept loop's reports, one at a time, in order | no | none |
+| the `Logger` for the accept loop | the goroutine that writes the accept loop's log entries, one at a time, in order (since v1.34.0; up to v1.33.x the goroutine of the reports, each entry before its report) | no | none |
 
 **Calls into the server.** Any callback may call any method of the server:
 `Addr`, `MetricsExtensions`, `AbandonedCallbacks`, `CloseConnection` of any
@@ -301,10 +313,13 @@ decisions made without calling the hook.
 once (`RejectMaxClients`, or `RejectPerHostLimit` for a source at its
 share). The refusal is reported on the accept loop's delivery goroutine. A
 connection's reader stops reading once 16 requests wait, which leaves the
-client to TCP flow control. At most 64 accept-loop events wait for delivery,
-and at most 256 log entries of a connection's reader wait for its goroutine.
-The others are dropped, counted in `Server.EventsDropped` (since v1.30.0),
-and their number is logged at warning level once delivery catches up.
+client to TCP flow control. At most 64 accept-loop reports wait for delivery,
+at most 64 of its log entries wait for the `Logger` (since v1.34.0 apart; up
+to v1.33.x 64 events for both), and at most 256 log entries of a
+connection's reader wait for its goroutine. The others are dropped, counted
+in `Server.EventsDropped` (since v1.30.0; the reports also in
+`Server.SecurityEventsDropped`, since v1.34.0), and their number is logged at
+warning level once delivery catches up.
 
 **What `Shutdown` waits for and what it abandons.** `Shutdown(ctx)` waits for
 every goroutine of the server until `ctx` ends or `ServerConfig.StopTimeout`
@@ -357,6 +372,46 @@ it), then `OnResponse` or `OnError`, then `OnProtocolViolation` for a
 violation, then `ServerPDUTap.OnServerPDU`; then `OnConnectionClosed` and
 `OnConnectionCloseReason`. A malformed MBAP header, which never becomes a
 request, is reported to `OnProtocolViolation` right before the close.
+
+### Security-event capacity (since v1.34.0)
+
+Review rule OBS-R03 of otfabric/engineering policy 1.11: where a queue or
+another delivery mechanism of the library carries security-relevant facts
+together with ordinary observations (metrics, frames, log records), ordinary
+traffic cannot take the capacity those facts need. The security facts below
+are those of the table above that the library delivers through a mechanism of
+its own; every other one is made synchronously on the goroutine of the
+connection or request it belongs to, without a queue, and is never dropped by
+one. The Modbus specification mandates no event delivery to the application:
+every callback here is an optional observer, and none is lossless.
+
+| Mechanism | Security facts | Ordinary traffic | Admission | Saturation | Delivery | Shutdown or `Close` |
+|---|---|---|---|---|---|---|
+| Server: reports of the accept loop | `OnConnectionRejected` and `ServerConnectionMetrics` for a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`, `RejectAdmissionEvicted`), `AcceptErrorMetrics` | none: the log entries of the same events wait in a queue of their own (the next row) | the accept loop queues each report without waiting; at most 64 wait | a report beyond is dropped, counted in `Server.SecurityEventsDropped` at once (and in `EventsDropped`), and the count logged through the log lane once the reports catch up | one goroutine of the run, in order; it never calls the `Logger`: a report that does not return normally is logged through the log lane | `Stop` and `Shutdown` wait for it within `StopTimeout`; after one that gave up, the reports left are dropped and counted in `SecurityEventsDropped`, and so is the `ServerConnectionMetrics` report of a refusal whose `OnConnectionRejected` was running |
+| Server: log entries of the accept loop | none | the warnings of refusals and failed accepts, the count of dropped reports, the failures of the reports | queued without waiting; at most 64 wait | an entry beyond is dropped, counted in `Server.EventsDropped` only, and the count logged once the `Logger` takes entries again | another goroutine of the run, in order | as above; the entries left are counted in `EventsDropped` |
+| Client: connection events | every `ClientConnectionMetrics` event (dials, their failures and TLS errors included, discards, closes) | none: the loss of events and the failures of the observer are logged on the failure lane | queued without waiting by the goroutine that caused the event; at most 256 wait | an event beyond is dropped, counted in `ClientInfo.SecurityEventsDropped` at once (and in `EventsDropped`), and the count logged on the failure lane | the client's delivery goroutine, in order; it never calls the `Logger` | `Close` waits within its bound for this lane, then for the failure lane, and counts a lane still in the application's code in `AbandonedDeliveries` |
+| Client: what a request keeps while it holds its connection | `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports | the request's `Logger` entries, `AttemptMetrics.OnRetryDial`, the failures of callbacks | at most 64 reports and, apart, at most 256 ordinary entries between two deliveries: neither takes the other's places | a report beyond is dropped, counted in `ClientInfo.SecurityEventsDropped` at once (and in `EventsDropped`), and logged after the delivery; an ordinary entry beyond is counted in `EventsDropped` only | on the request's own goroutine, in the order recorded, once it has let its connection go, before it returns: a `Logger` that blocks there holds its own request, as every synchronous callback does | delivered before the request returns; the reports of a re-dial that ends its goroutine are counted as dropped |
+
+The ordinary losses (log entries, the failures of a `Dialer` connection, TLS
+session tickets) are counted in `EventsDropped` only. `EventsDropped` stays the
+total of every loss, `SecurityEventsDropped` is the part of it that was
+security facts. Both are read without any callback of the application, while
+the callbacks block. Under a sustained flood of security facts (a peer that
+connects and is refused, again and again) memory stays at the queue bounds,
+no goroutine is added per fact, and the accept loop and the requests never
+wait for a consumer: `TestServerOBSR03_SecurityFloodBounded`,
+`TestServerOBSR03_BlockedLoggerDoesNotHoldReports`,
+`TestServerOBSR03_BlockedReportsDoNotHoldLogger`,
+`TestClientOBSR03_LoggerDoesNotHoldConnectionEvents` and the other
+`OBSR03` tests ([TESTING.md](TESTING.md)).
+
+Up to v1.33.x the server delivered each refusal's warning and then its
+report on one goroutine, so a `Logger` that blocked held every later report,
+and the reports beyond 64 were dropped in one count with the log entries; the
+client's delivery goroutine for connection events logged their loss itself,
+so a `Logger` that blocked there held the events after it, and a request's
+security reports shared its 256 places with its log entries. No option brings
+that back ([docs/upgrading.md](docs/upgrading.md)).
 
 ### Connection identity and lifecycle (since v1.22.0)
 
@@ -545,12 +600,14 @@ A `Server.Shutdown` whose context ends before the server's goroutines do
 returns `ctx.Err()`, and a `Shutdown` or `Stop` that reaches
 `ServerConfig.StopTimeout` first (since v1.31.0) an error matching
 `context.DeadlineExceeded`; either leaves the application's callbacks that ignored the
-stop running, each on the goroutine it was called on (its connection's, or the
+stop running, each on the goroutine it was called on (its connection's, or
 one that delivers the accept loop's events); no goroutine of the library runs
 beside them. `Server.AbandonedCallbacks()` reports how many there are: one per
-connection and one for the accept loop's events, each taken off when it
-returns, also after the server was started again. The accept loop's events
-still waiting when the `Shutdown` returns are not delivered. A handler that
+connection, one for the accept loop's reports and one for its log entries
+(since v1.34.0), each taken off when it returns, also after the server was
+started again. The accept loop's events still waiting when the `Shutdown`
+returns are not delivered: they are dropped and counted, the reports in
+`SecurityEventsDropped`. A handler that
 returns afterwards has its outcome reported as it happened
 (`ServerMetrics.OnResponse` or `OnError`), its answer is not written, and its
 connection is reported closed with `CloseServerStopped`. A value that stays

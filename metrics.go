@@ -156,10 +156,13 @@ type ServerMetrics interface {
 // refusals of the accept loop (RejectMaxClients, RejectPerHostLimit,
 // RejectTLSHandshakeEvicted, RejectAdmissionEvicted) are reported in order by a goroutine of the
 // server, never by the accept loop, which does not wait for them: while the
-// method is slow at most 64 such events wait and the others are dropped and
-// counted (see Logger), and after a Shutdown that returned because its
-// context ended the events still waiting are dropped. It should return
-// quickly.
+// method is slow at most 64 such reports wait and the others are dropped and
+// counted in Server.SecurityEventsDropped, and after a Shutdown that returned
+// because its context ended the reports still waiting are dropped and
+// counted there. Since v1.34.0 that goroutine delivers only these reports
+// and those of AcceptErrorMetrics: the log entries of the same events wait
+// in a queue of their own, so a Logger that blocks neither delays nor drops
+// them. It should return quickly.
 // Like the ServerMetrics methods, a method that does not return normally is
 // logged at error level with the stack, and the server goes on as if it had
 // returned. It may call Stop or Shutdown (see RequestHandler).

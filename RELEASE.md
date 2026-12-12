@@ -5,13 +5,54 @@
 **Date:** 2026-12-12
 **Previous release:** v1.33.2
 
-Minor release: an `rtu://` server (one slave on a serial line), the serial line's flow control and RS-485 mode for the serial transports, and `Client.SerialPort`. Nothing changes on the wire of the client.
+Minor release: an `rtu://` server (one slave on a serial line), the serial line's flow control and RS-485 mode for the serial transports, and `Client.SerialPort` (#110, #111, #112); and the adoption of otfabric/engineering policy 1.11 and its review rule OBS-R03: the security reports the library delivers through a queue of its own have capacity that log entries and ordinary observations cannot take, and their losses are counted apart. Nothing changes on the wire of the client. The behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
 
 ### Added
 
 - `Config.SerialFlowControl` and `Config.SerialRS485` (and the same fields of `TransportConfig`): go-serial's `Config.FlowControl` and `Config.RS485` for the port of `rtu` and `ascii`. `New` refuses a flow control go-serial does not name, RTS/CTS on an RS-485 line and an RTS delay out of go-serial's range with a `*ConfigurationError`. See API.md "Serial line".
 - An `rtu://` server (`NewServer` with `URL: "rtu:///dev/ttyUSB0"`): one slave on a serial line, with the new `ServerConfig` fields `Speed`, `DataBits`, `Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings`. It reads requests by their frame's length, drops frames with a bad CRC, and answers no broadcast (unit id 0); a handler returns `ErrNoResponse` for a unit it does not serve. A Diagnostics Return Query Data request (FC08, sub-function 00 00) carries any N x 2 bytes and ends at the line's silence (Modbus Application Protocol V1.1b3 section 6.8.1). What the port received before `Start` is discarded in `Start`, so a request sent once `Start` returned is served. A callback that calls `runtime.Goexit` leaves its request unanswered (`ServerMetrics.OnError` sees `ErrCallbackExited`) and the server goes on serving the line. See API.md.
 - `Client.SerialPort`: the go-serial port of an `rtu` or `ascii` client while it is open, to read its modem lines or its receiver's state when a request failed.
+- `Server.SecurityEventsDropped`: the reports of the accept loop (`ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a refusal, `AcceptErrorMetrics`) dropped because 64 were waiting, or left when a `Shutdown` gave up. `EventsDropped` includes them.
+- `ClientInfo.SecurityEventsDropped`: the `ClientConnectionMetrics` events dropped because 256 were waiting, and the `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports a request dropped beyond 64. `EventsDropped` includes them.
+- [OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity-since-v1340), "Security-event capacity": admission, saturation, delivery and shutdown of each delivery mechanism of the library that carries security facts. [TESTING.md](TESTING.md) lists the tests per requirement.
+
+### Changed
+
+- The repository follows otfabric/engineering policy 1.11 (was 1.10): `.otfabric/policy.yaml`, AGENTS.md, and the docs check of `docs.yml` at engineering v1.11.2.
+- Server: the reports of the accept loop and its log entries are delivered by two goroutines of the run, each in order with a queue of 64. The reports never wait for the `Logger`: a report callback that does not return normally is logged through the log entries' queue. The drop of reports and the drop of log entries are logged in separate lines. When the run stops while `OnConnectionRejected` runs, the `ServerConnectionMetrics` report of the same refusal, which is not made, is counted in `SecurityEventsDropped` (up to v1.33.x not counted).
+- Client: the goroutine that delivers `ClientConnectionMetrics` events calls no `Logger`. The count of the events it dropped, and the failure of a `ClientConnectionMetrics` that does not return normally, are logged on the client's failure lane; a failure beyond the 16 that lane keeps is counted in `EventsDropped` and logged as "N more calls of ClientConnectionMetrics did not return normally". `Close` waits for the connection events first and only then for the failure lane, so the failure of an observer that runs while `Close` waits is logged within `Close`'s bound, or counted in `AbandonedDeliveries`.
+- Client: a request keeps at most 64 `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports apart from its 256 log entries and ordinary observations, in the order they were made. The security reports it drops are counted when they are dropped and logged after the delivery. A TLS handshake report of a re-dial whose `Dialer` or handshake ends its goroutine (`runtime.Goexit`) is counted as dropped (up to v1.33.x lost without a count).
+
+### Breaking
+
+Behaviour changes in a minor, as remediation of a resource-bounding defect under ADR-0021 of otfabric/engineering (OBS-R03, ADR-0022): ordinary traffic could take the capacity of security reports. Exported API is unchanged apart from the two additions. No option restores the previous behaviour: it would bring back a shared admission path for security reports, which ADR-0022 forbids. See [docs/upgrading.md](docs/upgrading.md).
+
+- **Accept loop: a warning no longer precedes its report.** Before: one goroutine wrote each refusal's or failed `Accept`'s warning and then made its report, so a `Logger` that blocked held every later report, and metrics that blocked held every later warning; 64 events shared one queue and one drop count. Now: the reports and the warnings are delivered by two goroutines in no fixed order between them, each with 64 places; a dropped report is counted in `SecurityEventsDropped` and in `EventsDropped`, a dropped warning in `EventsDropped` only, and a refusal whose report and warning are both dropped counts twice in `EventsDropped`. The line "N events of the accept loop (refused connections, failed accepts) were neither logged nor reported while the application was busy" is replaced by "N log entries of the accept loop … were not written: the Logger had 64 waiting" and "N reports of the accept loop … were not made: the application's metrics had 64 waiting". A `Stop` or `Shutdown` called from one of these callbacks waits for the other goroutine within `StopTimeout`, and `AbandonedCallbacks` counts each goroutine it gives up on. Who notices: code that joins a refusal's warning to its report by order, alerting that matches the old line, and a `Stop` from a refusal's report or warning while the other callback blocks (it returns at `StopTimeout` instead of at once).
+- **Client: the connection events' goroutine does not log.** Before: the line counting dropped connection events was written by the goroutine that delivers `ClientConnectionMetrics`, and so was the failure of a `ClientConnectionMetrics` that did not return normally: a `Logger` that blocked there held every later connection event. Now: both are logged on the client's failure lane, possibly after events that came later. Who notices: nobody whose `Logger` returns at once.
+- **Client: a request's security reports have their own 64 places.** Before: a request's log entries, ordinary observations and security reports shared 256 places between two deliveries. Now: 256 for the first two and 64, apart, for `TLSHandshakeMetrics` and `ResponseAnomalyMetrics`. A TCP attempt makes at most 21 and 10 of them, whatever the peer sends (the frames an attempt skips are capped at 10), so neither bound is reached in normal operation. Who notices: nobody, short of a change to that cap.
+
+**Consumer assessment.** The otfabric modules that require go-modbus (go-modbus-identity, go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop `own/go-sunspec`, sunspecctl) were searched in their local checkouts on 2026-12-12 for `EventsDropped`, `ConnectionMetrics`, `OnConnectionRejected`, `OnAcceptError`, `OnServerConnection`, `OnClientConnection`, `OnTLSHandshake` and `OnResponseAnomaly`. None uses them: the matches in go-sunspec are its own `ServerEventsDropped` and `WriteEventsDropped` events. None depends on the order of a refusal's warning and report or on the log lines replaced. No consumer needs a change.
+
+**Migration examples.**
+
+```go
+// Lost security reports, apart from lost log entries.
+if n := srv.SecurityEventsDropped(); n > 0 {
+	log.Printf("%d refusals or accept failures not reported (%d events lost in all)", n, srv.EventsDropped())
+}
+if info := client.Info(); info.SecurityEventsDropped > 0 {
+	log.Printf("%d connection events or TLS and anomaly reports not made", info.SecurityEventsDropped)
+}
+
+// A refusal's report and its warning arrive in no fixed order: join them by
+// address and reason, or use the ServerConnectionEvent, which carries the
+// ConnectionID.
+func (m *metrics) OnServerConnection(ev modbus.ServerConnectionEvent) {
+	if ev.Kind == modbus.ServerConnectionRejected {
+		m.refused(ev.ConnectionID, ev.RemoteAddr, ev.RejectReason)
+	}
+}
+```
 
 ### Changed
 
@@ -22,6 +63,13 @@ Minor release: an `rtu://` server (one slave on a serial line), the serial line'
 - The `rtu://` server on an in-memory serial line: requests of each length rule, broadcasts, bad CRCs, Read FIFO Queue, a request sent right after `Start`, and a handler that calls `runtime.Goexit`. `FuzzHostileRTURequest` feeds a line's bytes to the server's request reader (in `make fuzz`).
 - The serial line settings: `New` refuses each invalid flow control and RS-485 setting, and `NewServer` an RS-485 line with RTS/CTS, TLS and a `ConnectionAuthorizer` on a serial line; `Client.SerialPort` before `Open`, while open and after `Close`.
 - `cmd/modbus-cli` `TestCLI_ArgumentErrors/timeout_above_cap`: `--timeout 11m` exits 2. Built on go-modbus v1.24.0 it fails: the CLI tried to connect and exited 4.
+
+The first three tests below fail at v1.33.2 by their logic; they were run against v1.33.2 with inert stubs for the new identifiers (`SecurityEventsDropped` returning 0, the client test reading `EventsDropped`).
+
+- `server_seccapacity_test.go`: `TestServerOBSR03_BlockedLoggerDoesNotHoldReports` (at v1.33.2, 0 of 200 refusals reported while the `Logger` blocks), `TestServerOBSR03_BlockedReportsDoNotHoldLogger` (1 of 200 refusals logged while the metrics block); `TestServerOBSR03_SecurityFloodBounded`, `_ReportFailureLoggedOffTheReportLane`, `_ShutdownCountsLeftoversApart`, `_StopFromReportWhileLoggerBlocks`.
+- `client_seccapacity_test.go`: `TestClientOBSR03_LoggerDoesNotHoldConnectionEvents` (at v1.33.2, no connection event delivered after the `Logger` blocked on the drop line); `TestClientOBSR03_ObserverFailureLoggedOffTheLane`, `TestClientInfo_SecurityEventsDropped`; `TestClientOBSR03_CloseWaitsForTheObserverFailure` (an observer that panics on the close `Close` reports, with a `Logger` that blocks on its failure: `AbandonedDeliveries` is 1; 0 when `Close` takes the failure lane's mark before the connection lane has delivered).
+- `internal/deferred`: `TestSecurityCapacity`, `TestAppendSecurity`, `TestFlushThatDoesNotReturnSecurity`; `internal/session`: `TestEngine_RedialThatExits` (the TLS report of a re-dial that exited is counted); `internal/transport`: `TestTCPAttemptRecordsBoundedVolume` (a guard: one TCP attempt records at most 21 ordinary and 10 security observations, whatever the peer sends).
+- Updated for the new behaviour: `TestServerAcceptLog_EntriesBoundedAndCounted` (the new drop line, no security loss), `TestServerAdmission_RejectionReportsBoundedAndCounted`, `_ShutdownWhileRejectionObserverWaits` (the `Rejected` not made after the stop is counted), `_EventAfterDeliveryEnded` (the counts apart), `_StopFromRefusalWarning` (the report is made: it no longer follows the warning), `TestServerEventsDropped`, `TestServerMaxClientsPerHost_Churn` (reads `SecurityEventsDropped`).
 
 ---
 

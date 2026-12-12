@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/deferred"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -146,10 +147,14 @@ func TestEngine_RetryAfterDrainBegan(t *testing.T) {
 
 // A dial that ends its goroutine with runtime.Goexit ends the re-dial with
 // ErrCallbackExited: the request fails with it, and the next one dials again.
+// The security observation it recorded before (a TLS handshake) is counted
+// as dropped (since v1.34.0).
 func TestEngine_RedialThatExits(t *testing.T) {
 	var dials atomic.Int32
-	e := NewEngine(Config{Dial: func(context.Context) (aduTransport, error) {
+	var securityDropped atomic.Uint64
+	e := NewEngine(Config{SecurityDropped: &securityDropped, Dial: func(ctx context.Context) (aduTransport, error) {
 		if dials.Add(1) == 2 {
+			deferred.DoSecurity(ctx, func() { t.Error("a security observation of a dial that exited was delivered") })
 			runtime.Goexit()
 		}
 		return &mockTransport{}, nil
@@ -168,6 +173,9 @@ func TestEngine_RedialThatExits(t *testing.T) {
 	}
 	if e.gate.Abandoned() != 0 {
 		t.Error("the re-dial that exited is still the client's")
+	}
+	if n := securityDropped.Load(); n != 1 {
+		t.Errorf("security observations dropped = %d, want the 1 the dial recorded", n)
 	}
 	_ = e.Close()
 }

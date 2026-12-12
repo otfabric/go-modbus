@@ -98,6 +98,11 @@ type Config struct {
 	// request dropped since the last one (see deferred.Limit), and by the
 	// lane of Connections how many events it dropped.
 	OnDropped func(n int)
+	// SecurityDropped, when set, counts the security observations a request
+	// dropped (see deferred.SecurityLimit), as it drops them, and
+	// OnSecurityDropped is told of them after a delivery, as OnDropped is.
+	SecurityDropped   *atomic.Uint64
+	OnSecurityDropped func(n int)
 	// Dropped, when set, counts the events the lane of Connections dropped,
 	// as it drops them (OnDropped is then not to count them again).
 	Dropped *atomic.Uint64
@@ -301,7 +306,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 
 	var rec *deferred.Recorder
 	if e.cfg.Defer || e.cfg.Attempts != nil || e.conns != nil {
-		rec = deferred.New(e.cfg.OnDropped)
+		rec = deferred.New(e.cfg.OnDropped).WithSecurity(e.cfg.SecurityDropped, e.cfg.OnSecurityDropped)
 		ctx = deferred.With(ctx, rec)
 		// Last: after the turn has been released, also when a callback ends
 		// the goroutine.
@@ -669,13 +674,19 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	// A Dialer (or the connection's code, or a TLS callback) that ends this
 	// goroutine with runtime.Goexit must not leave the re-dial running for
 	// good: it ends with ErrCallbackExited, and the next request dials again.
+	// Its drops are told of by the request's Recorder it is appended to;
+	// the security ones are counted here, as they happen.
+	local := deferred.New(nil).WithSecurity(e.cfg.SecurityDropped, nil)
 	ended := false
 	defer func() {
 		if !ended {
+			// What the dial recorded is not delivered: the security
+			// observations among it (a TLS handshake) are counted as
+			// dropped; the log entries are lost, as the goroutine is.
+			local.Discard()
 			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
 		}
 	}()
-	local := deferred.New(nil)
 	cctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(e.closedCtx, func() { cancel(protocol.ErrClientNotOpen) })

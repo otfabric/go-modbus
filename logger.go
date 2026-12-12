@@ -20,13 +20,17 @@ import (
 // writes them, in order, once it has let the connection go, before it
 // returns (since v1.29.0; see ClientInfo.EventsDropped for the bound); those
 // of a re-dial it stopped waiting for are written on the dial's goroutine. The entries of a server's accept loop (refused connections,
-// failed accepts) are written by a goroutine of the server instead, in order
-// and each before the metrics report of the same event, so that admitting
-// connections never waits for the application: while it is busy at most 64
-// of these events wait and the others are dropped, and their number is
-// logged once it takes them again. Stop and Shutdown wait for that goroutine
+// failed accepts) are written by a goroutine of the server instead, in order,
+// so that admitting connections never waits for the application: while the
+// Logger is busy at most 64 of these entries wait and the others are dropped,
+// counted in Server.EventsDropped, and their number is logged once it takes
+// them again. Since v1.34.0 that goroutine writes only log entries: the
+// metrics reports of the same events are delivered by another goroutine,
+// which never waits for the Logger, so an entry is no longer written before
+// the report of its event and a Logger that blocks no longer holds the
+// reports (see Server.SecurityEventsDropped). Stop and Shutdown wait for that goroutine
 // as for the server's others; after a Shutdown that returned because its
-// context ended, the events still waiting are dropped. A method that does not return normally is
+// context ended, the entries still waiting are dropped. A method that does not return normally is
 // stopped there: the library goes on as if it had returned, and reports it
 // once, at error level with the stack, through the same Logger's Errorf (on
 // the formatted path, whatever the Logger implements); if that call does not
