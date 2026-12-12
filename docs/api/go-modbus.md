@@ -3496,7 +3496,9 @@ type ServerConfig struct {
 	// slave on the line: it reads each request, answers those its handler
 	// answers (a handler returns ErrNoResponse for a unit it does not serve,
 	// as a slave stays silent for another slave's unit id) and answers no
-	// broadcast (unit id 0), whose writes it still serves.
+	// broadcast (unit id 0), whose writes it still serves. A callback that
+	// calls runtime.Goexit leaves its request unanswered; the server goes on
+	// serving the line from the next request.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity

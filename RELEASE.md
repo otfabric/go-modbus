@@ -5,13 +5,18 @@
 **Date:** 2026-12-12
 **Previous release:** v1.33.2
 
-Minor release: the serial transports take the serial line's flow control and RS-485 mode. Nothing changes on the wire.
+Minor release: an `rtu://` server (one slave on a serial line), the serial line's flow control and RS-485 mode for the serial transports, and `Client.SerialPort`. Nothing changes on the wire of the client.
 
 ### Added
 
 - `Config.SerialFlowControl` and `Config.SerialRS485` (and the same fields of `TransportConfig`): go-serial's `Config.FlowControl` and `Config.RS485` for the port of `rtu` and `ascii`. `New` refuses a flow control go-serial does not name, RTS/CTS on an RS-485 line and an RTS delay out of go-serial's range with a `*ConfigurationError`. See API.md "Serial line".
-- An `rtu://` server (`NewServer` with `URL: "rtu:///dev/ttyUSB0"`): one slave on a serial line, with the new `ServerConfig` fields `Speed`, `DataBits`, `Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings`. It reads requests by their frame's length, drops frames with a bad CRC, and answers no broadcast (unit id 0); a handler returns `ErrNoResponse` for a unit it does not serve.
+- An `rtu://` server (`NewServer` with `URL: "rtu:///dev/ttyUSB0"`): one slave on a serial line, with the new `ServerConfig` fields `Speed`, `DataBits`, `Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings`. It reads requests by their frame's length, drops frames with a bad CRC, and answers no broadcast (unit id 0); a handler returns `ErrNoResponse` for a unit it does not serve. A Diagnostics Return Query Data request (FC08, sub-function 00 00) carries any N x 2 bytes and ends at the line's silence (Modbus Application Protocol V1.1b3 section 6.8.1). What the port received before `Start` is discarded in `Start`, so a request sent once `Start` returned is served. A callback that calls `runtime.Goexit` leaves its request unanswered (`ServerMetrics.OnError` sees `ErrCallbackExited`) and the server goes on serving the line. See API.md.
 - `Client.SerialPort`: the go-serial port of an `rtu` or `ascii` client while it is open, to read its modem lines or its receiver's state when a request failed.
+
+### Tests
+
+- The `rtu://` server on an in-memory serial line: requests of each length rule, broadcasts, bad CRCs, Read FIFO Queue, a request sent right after `Start`, and a handler that calls `runtime.Goexit`. `FuzzHostileRTURequest` feeds a line's bytes to the server's request reader (in `make fuzz`).
+- The serial line settings: `New` refuses each invalid flow control and RS-485 setting, and `NewServer` an RS-485 line with RTS/CTS, TLS and a `ConnectionAuthorizer` on a serial line; `Client.SerialPort` before `Open`, while open and after `Close`.
 
 ---
 

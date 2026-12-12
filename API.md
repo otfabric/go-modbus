@@ -1531,7 +1531,14 @@ without answering. Every unit id reaches the handler: a handler returns
 `ErrNoResponse` for a unit it does not serve, as a slave stays silent for
 another slave's requests. `MaxClients`, the per-host limits, `AllowClient` and
 the TLS settings do not apply to it; `ConnectionAuthorizer` and `ConfigureTLS`
-are configuration errors.
+are configuration errors. A Diagnostics request (FC08) has two bytes of data
+except Return Query Data (sub-function 00 00), whose data of any N x 2 bytes
+ends at the line's silence (Modbus Application Protocol V1.1b3 section
+6.8.1). What the port received before `Start` is discarded in `Start`: a
+request the master sends once `Start` returned is served. A callback that calls
+`runtime.Goexit` leaves its request unanswered and is reported to
+`ServerMetrics.OnError` as `ErrCallbackExited`; the server goes on serving the
+line from the next request.
 
 ### 3.2 Lifecycle
 

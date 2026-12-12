@@ -5,20 +5,38 @@ package modbus
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
-// serveRTU is an rtu:// server's loop on its serial line: each request read is
-// served in turn, its answer written unless the request was a broadcast (unit
-// id 0) or the handler stays silent. It ends when Stop or Shutdown closes the
-// port.
-func (ms *Server) serveRTU(run *serverRun, spw *serialPortWrapper) {
+// serveRTU is an rtu:// server's goroutine on its serial line: each request
+// read is served in turn, its answer written unless the request was a
+// broadcast (unit id 0) or the handler stays silent. It ends when Stop or
+// Shutdown closes the port.
+//
+// A callback (a handler, the Authorizer, the Logger, a ServerMetrics hook)
+// that calls runtime.Goexit ends this goroutine before its request is
+// answered. The line is not given up: unless the server is stopping, or a
+// Shutdown called from the callback released it, a new goroutine serves the
+// line from the next request on, as the server goes on after a TCP
+// connection's callback exited.
+func (ms *Server) serveRTU(run *serverRun, rt *inttrans.RTU) {
 	defer run.wg.Done()
 	share := run.wg.newShare()
-	defer run.wg.doneShare(share)
-	rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout, newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+	ended := false
+	defer func() {
+		run.wg.doneShare(share)
+		if !ended && run.ctx.Err() == nil && !share.released.Load() {
+			run.wg.Add(1)
+			go ms.serveRTU(run, rt)
+		}
+	}()
+	ms.serveRTULine(run, share, rt)
+	ended = true
+}
+
+// serveRTULine reads and serves the requests on the line until it ends.
+func (ms *Server) serveRTULine(run *serverRun, share *runShare, rt *inttrans.RTU) {
 	ctx := context.WithValue(run.ctx, connKey{}, connState{run: run, share: share, localAddr: ms.conf.URL})
 	var seq uint64
 	for {

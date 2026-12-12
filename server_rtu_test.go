@@ -3,11 +3,15 @@
 package modbus
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +32,13 @@ func (p pipePort) Read(b []byte) (int, error) {
 		return n, serial.ErrTimeout
 	}
 	return n, err
+}
+
+// Write gives up after a second, as a port's write does when nothing drains
+// the line: a net.Pipe write waits for the other end to read.
+func (p pipePort) Write(b []byte) (int, error) {
+	_ = p.SetWriteDeadline(time.Now().Add(time.Second))
+	return p.Conn.Write(b)
 }
 
 // rtuLine replaces openSerialPort: "/dev/server" and "/dev/client" are the
@@ -166,6 +177,9 @@ func TestRTUServerConfiguration(t *testing.T) {
 	for name, conf := range map[string]ServerConfig{
 		"rs485 with rts-cts": {URL: "rtu:///dev/x", SerialFlowControl: serial.FlowRTSCTS, SerialRS485: serial.RS485Config{Enabled: true}},
 		"tls on a line":      {URL: "rtu:///dev/x", ConfigureTLS: TLSConfigurerFunc(func(*tls.Config) error { return nil })},
+		"connection authorizer": {URL: "rtu:///dev/x", ConnectionAuthorizer: ConnectionAuthorizerFunc(func(context.Context, TLSHandshakeInfo) error {
+			return nil
+		})},
 	} {
 		if _, err := NewServer(&conf, h); !errors.Is(err, ErrConfigurationError) {
 			t.Errorf("%s: %v", name, err)
@@ -214,5 +228,116 @@ func TestRTUServerAnswersReadFIFOQueue(t *testing.T) {
 	defer func() { _ = cl.Close() }()
 	if v, err := cl.ReadFIFOQueue(context.Background(), 1, 4); err != nil || len(v) != 3 || v[2] != 9 {
 		t.Fatalf("%v %v", v, err)
+	}
+}
+
+// exitOnce ends its goroutine (runtime.Goexit) on the first request for
+// register 9, and serves unit 1's registers otherwise.
+type exitOnce struct {
+	unitOneRegisters
+	exited atomic.Bool
+}
+
+func (h *exitOnce) HandleHoldingRegisters(ctx context.Context, req *HoldingRegistersRequest) ([]uint16, error) {
+	if req.Addr == 9 && h.exited.CompareAndSwap(false, true) {
+		runtime.Goexit()
+	}
+	return h.unitOneRegisters.HandleHoldingRegisters(ctx, req)
+}
+
+// exitedMetrics records the errors ServerMetrics.OnError reports.
+type exitedMetrics struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (*exitedMetrics) OnRequest(uint8, FunctionCode)                 {}
+func (*exitedMetrics) OnResponse(uint8, FunctionCode, time.Duration) {}
+func (m *exitedMetrics) OnError(_ uint8, _ FunctionCode, _ time.Duration, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.errs = append(m.errs, err)
+}
+
+// A handler that calls runtime.Goexit leaves its request unanswered, which is
+// reported to OnError as ErrCallbackExited, and the server goes on serving the
+// line; Stop still ends it.
+func TestRTUServerGoesOnAfterACallbackExited(t *testing.T) {
+	rtuLine(t)
+	h := &exitOnce{}
+	h.regs[3] = 0x4321
+	m := &exitedMetrics{}
+	srv, err := NewServer(&ServerConfig{URL: "rtu:///dev/server", Speed: 115200, Metrics: m}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := New(Config{URL: "rtu:///dev/client", Speed: 115200, Timeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cl.Close() }()
+	ctx := context.Background()
+
+	if _, err := cl.ReadRegisters(ctx, 1, 9, 1, HoldingRegister); !errors.Is(err, ErrRequestTimedOut) {
+		t.Fatalf("the request whose handler exited: %v, want no answer (a timeout)", err)
+	}
+	// The client may give up before the handler runs: wait for it.
+	for deadline := time.Now().Add(5 * time.Second); !h.exited.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the handler did not run")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for range 2 {
+		if v, err := cl.ReadRegisters(ctx, 1, 3, 1, HoldingRegister); err != nil || v[0] != 0x4321 {
+			t.Fatalf("after the handler exited: %v %v, want the line served", v, err)
+		}
+	}
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.errs) != 1 || !errors.Is(m.errs[0], ErrCallbackExited) {
+		t.Fatalf("OnError saw %v, want one ErrCallbackExited", m.errs)
+	}
+}
+
+// A request sent as soon as Start returned is served: what the port received
+// before Start is discarded in Start, not later by the goroutine that serves
+// the line.
+func TestRTUServerServesARequestSentRightAfterStart(t *testing.T) {
+	for range 20 {
+		line := rtuLine(t)
+		h := &unitOneRegisters{}
+		h.regs[2] = 0xBEEF
+		srv, err := NewServer(&ServerConfig{URL: "rtu:///dev/server", Speed: 115200}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		req := adu.AssembleRTUFrame(1, 0x03, []byte{0, 2, 0, 1})
+		_ = line.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := line.Write(req); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		res := make([]byte, 7)
+		if _, err := io.ReadFull(line, res); err != nil {
+			t.Fatalf("no answer to a request sent right after Start: %v", err)
+		}
+		if want := adu.AssembleRTUFrame(1, 0x03, []byte{2, 0xBE, 0xEF}); !bytes.Equal(res, want) {
+			t.Fatalf("answer % X, want % X", res, want)
+		}
+		if err := srv.Stop(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

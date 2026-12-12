@@ -18,8 +18,20 @@ func RTURequestLength(head []byte) (total, need int) {
 	}
 	switch FunctionCode(head[1]) {
 	case FCReadCoils, FCReadDiscreteInputs, FCReadHoldingRegisters, FCReadInputRegisters,
-		FCWriteSingleCoil, FCWriteSingleRegister, FCDiagnostics:
+		FCWriteSingleCoil, FCWriteSingleRegister:
 		return 8, 2
+	case FCDiagnostics:
+		// The data of Return Query Data (sub-function 00 00) is "Any" N x 2
+		// bytes (Modbus Application Protocol V1.1b3 section 6.8.1): its
+		// frame ends at the line's silence. Every other sub-function has
+		// two bytes of data.
+		if len(head) < 4 {
+			return 0, 4
+		}
+		if head[2] == 0 && head[3] == 0 {
+			return RTURequestLengthVariable, 4
+		}
+		return 8, 4
 	case FCReadExceptionStatus, FCGetCommEventCounters, FCGetCommEventLog, FCReportServerID:
 		return 4, 2
 	case FCMaskWriteRegister:

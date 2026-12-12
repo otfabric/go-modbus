@@ -93,7 +93,7 @@ Rows C1 to C12 of the concurrency matrix of otfabric/engineering ([standards/con
 
 ## Fuzz regressions
 
-Fuzz targets: `FuzzServerRequest`, `FuzzClientResponseParse`, `FuzzClientResponseDecode`, `FuzzServerFunctions` (root package), `FuzzCompile` (`batch`), `FuzzHostileRuntimeDecode` (`codec`), `FuzzHostileTCPResponse`, `FuzzHostileRTUResponse`, `FuzzHostileASCIIResponse` (`internal/transport`) and `FuzzHostileDiscover` (`sunspec`). `make fuzz` lists its targets by name; a new target must be added there.
+Fuzz targets: `FuzzServerRequest`, `FuzzClientResponseParse`, `FuzzClientResponseDecode`, `FuzzServerFunctions` (root package), `FuzzCompile` (`batch`), `FuzzHostileRuntimeDecode` (`codec`), `FuzzHostileTCPResponse`, `FuzzHostileRTUResponse`, `FuzzHostileRTURequest`, `FuzzHostileASCIIResponse` (`internal/transport`) and `FuzzHostileDiscover` (`sunspec`). `make fuzz` lists its targets by name; a new target must be added there.
 
 `FuzzClientResponseParse` and the three `FuzzHostile…Response` targets feed bytes to the framers; `FuzzClientResponseDecode` feeds a response PDU to the client's function-level decoders through the scripted transport, with no framing in between. Each asserts more than the absence of a failure: an accepted frame is a frame of the input and fits its framing, and a call that succeeds returns a result that agrees with its request (lengths, echoes, at most one of each device identification object, at most 256 round trips). `TestFuzzClientResponseDecode_Seeds` checks that the seeds reach the accepting side of every decoder.
 

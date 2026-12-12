@@ -74,6 +74,9 @@ func TestRTUReadRequest(t *testing.T) {
 		"by its byte count":       {adu.AssembleRTUFrame(1, 0x10, []byte{0, 1, 0, 2, 4, 0, 7, 0, 8}), 0x10, 9},
 		"read/write multiple":     {adu.AssembleRTUFrame(1, 0x17, []byte{0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 9}), 0x17, 11},
 		"until the line is quiet": {adu.AssembleRTUFrame(1, 0x41, []byte{1, 2, 3}), 0x41, 3},
+		// Return Query Data loops back any N x 2 bytes (section 6.8.1).
+		"return query data":   {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0, 1, 2, 3, 4, 5, 6}), 0x08, 8},
+		"other sub-functions": {adu.AssembleRTUFrame(1, 0x08, []byte{0, 0x0B, 0, 0}), 0x08, 4},
 	} {
 		rt := rawRTU(&queueLink{data: c.frame})
 		req, _, err := rt.ReadRequest()

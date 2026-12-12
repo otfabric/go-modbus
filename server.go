@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-serial"
 
 	"github.com/otfabric/go-modbus/internal/appframe"
+	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
 // Modbus Role PEM OID (see R-21 of the MBAPS spec).
@@ -267,7 +268,9 @@ type ServerConfig struct {
 	// slave on the line: it reads each request, answers those its handler
 	// answers (a handler returns ErrNoResponse for a unit it does not serve,
 	// as a slave stays silent for another slave's unit id) and answers no
-	// broadcast (unit id 0), whose writes it still serves.
+	// broadcast (unit id 0), whose writes it still serves. A callback that
+	// calls runtime.Goexit leaves its request unanswered; the server goes on
+	// serving the line from the next request.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -895,8 +898,13 @@ func (ms *Server) Start() (err error) {
 			return
 		}
 		run.closer = spw
+		// The transport is made here, before Start returns: making it
+		// discards what the port received before (stale bytes), and a
+		// request the master sends once Start returned must not be.
+		rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
+			newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
 		run.wg.Add(1)
-		go ms.serveRTU(run, spw)
+		go ms.serveRTU(run, rt)
 
 	default:
 		run.cancel(ErrServerStopped)

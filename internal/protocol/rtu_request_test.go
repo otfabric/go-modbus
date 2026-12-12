@@ -25,6 +25,12 @@ func TestRTURequestLength(t *testing.T) {
 		{[]byte{1, 0x2B, 0x0E}, 7, 3},
 		{[]byte{1, 0x2B, 0x0D}, RTURequestLengthVariable, 2},
 		{[]byte{1, 0x41}, RTURequestLengthVariable, 2},
+		// Diagnostics: Return Query Data (00 00) carries any N x 2 bytes.
+		{[]byte{1, 0x08}, 0, 4},
+		{[]byte{1, 0x08, 0}, 0, 4},
+		{[]byte{1, 0x08, 0, 0}, RTURequestLengthVariable, 4},
+		{[]byte{1, 0x08, 0, 0x0B}, 8, 4},
+		{[]byte{1, 0x08, 0, 0x01}, 8, 4},
 	} {
 		if total, need := RTURequestLength(c.head); total != c.total || need != c.need {
 			t.Errorf("% X: %d %d, want %d %d", c.head, total, need, c.total, c.need)
