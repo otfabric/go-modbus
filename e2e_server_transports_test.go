@@ -5,6 +5,7 @@ package modbus
 import (
 	"context"
 	"errors"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
@@ -28,9 +29,18 @@ func e2eSerialLine(scheme string) bool { return scheme == "rtu" || scheme == "as
 // A serial line is an in-memory one (rtuLine). Both end with the test.
 func startScheme(t *testing.T, scheme string, h RequestHandler, mut func(*ServerConfig)) (*Server, Config) {
 	t.Helper()
+	srv, cconf, _ := startSchemeLine(t, scheme, h, mut)
+	return srv, cconf
+}
+
+// startSchemeLine is startScheme that also returns the client's end of the
+// in-memory serial line of rtu and ascii (nil for the other schemes).
+func startSchemeLine(t *testing.T, scheme string, h RequestHandler, mut func(*ServerConfig)) (*Server, Config, net.Conn) {
+	t.Helper()
 	conf := ServerConfig{URL: scheme + "://127.0.0.1:0"}
+	var line net.Conn
 	if e2eSerialLine(scheme) {
-		rtuLine(t)
+		line = rtuLine(t)
 		conf = ServerConfig{URL: scheme + ":///dev/server", Speed: 115200}
 	}
 	if mut != nil {
@@ -50,7 +60,7 @@ func startScheme(t *testing.T, scheme string, h RequestHandler, mut func(*Server
 	} else {
 		cconf.URL = scheme + "://" + srv.Addr().String()
 	}
-	return srv, cconf
+	return srv, cconf, line
 }
 
 // openClient opens a client for conf, closed with the test.
