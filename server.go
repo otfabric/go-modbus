@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-serial"
 
 	"github.com/otfabric/go-modbus/internal/appframe"
+	"github.com/otfabric/go-modbus/internal/connid"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -65,15 +66,34 @@ func (f ClientFilterFunc) AllowClient(remote net.Addr) bool { return f(remote) }
 
 // Server configuration object.
 type ServerConfig struct {
+	// URL selects the framing and where the server listens:
+	// tcp://host:port and tcp+tls://host:port (Modbus/TCP),
+	// rtuovertcp://host:port and asciiovertcp://host:port (RTU and ASCII
+	// frames on accepted TCP connections), udp://host:port (one Modbus/TCP
+	// request per datagram), rtuoverudp://host:port (one RTU frame per
+	// datagram), and rtu:///dev/ttyUSB0 and ascii:///dev/ttyUSB0 (a serial
+	// line). The settings that apply to each scheme are listed in API.md
+	// ("Server transports"); a datagram server refuses those that apply to
+	// connections only. udp, rtuovertcp, rtuoverudp, asciiovertcp and ascii
+	// since v1.35.0.
 	URL string
 	// Timeout is the idle timeout of a client connection: a connection on which
 	// no complete request arrives for this long, while no request is being
 	// served, is closed. It does not limit how long a handler may run. Each
 	// response is written under a deadline of its own, of the same duration.
-	// Defaults to 120 s.
+	// Defaults to 120 s on tcp, tcp+tls, rtuovertcp and asciiovertcp. On a
+	// datagram server (udp, rtuoverudp) it is only the deadline of each
+	// answer; on rtu it bounds how long the rest of a frame may take once its
+	// first byte arrived, and on ascii it is the inter-character timeout that
+	// drops a frame cut short (MODBUS over Serial Line V1.02, 2.5.2.1). Those
+	// default to 1 s.
 	Timeout time.Duration
 	// MaxClients limits the number of concurrent client connections. Defaults
-	// to 10. On tcp+tls a connection whose TLS handshake has not completed
+	// to 10. It applies to every scheme with connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp), as AllowClient, AllowClientTimeout,
+	// MaxClientsPerHost, MaxPendingPerHost, FirstRequestTimeout and
+	// FrameTimeout do; udp, rtuoverudp and ascii refuse them, rtu ignores
+	// them. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
@@ -87,7 +107,8 @@ type ServerConfig struct {
 	// its source's share, and a replaced one counts toward that share (see
 	// MaxPendingPerHost).
 	MaxClients uint
-	// AllowClient, when set, is asked about every tcp and tcp+tls connection
+	// AllowClient, when set, is asked about every connection (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// the server admits, with the client's address: false closes it before
 	// anything is read from it, and ConnectionMetrics reports it as
 	// RejectNotAllowed. It runs on a goroutine of its own that the
@@ -111,7 +132,8 @@ type ServerConfig struct {
 	// tcp+tls) is closed without being served or reported again, whatever it
 	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
-	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
+	// MaxClientsPerHost, when set, limits the connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// one source holds at once, served or still in admission. A source is an
 	// IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address)
 	// or, since v1.28.0, an IPv6 /64 prefix (up to v1.27.0, every IPv6
@@ -261,16 +283,23 @@ type ServerConfig struct {
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
 
-	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
-	// (default 19200), data bits (default 8), parity (default even) and stop
-	// bits (default 1), its flow control and RS-485 mode, and whether the
-	// port's settings are read back after it opens. An rtu:// server is one
-	// slave on the line: it reads each request, answers those its handler
-	// answers (a handler returns ErrNoResponse for a unit it does not serve,
-	// as a slave stays silent for another slave's unit id) and answers no
-	// broadcast (unit id 0), whose writes it still serves. A callback that
-	// calls runtime.Goexit leaves its request unanswered; the server goes on
-	// serving the line from the next request.
+	// The serial line of an rtu:// or ascii:// server (rtu:///dev/ttyUSB0):
+	// its speed (default 19200), data bits, parity and stop bits, its flow
+	// control and RS-485 mode, and whether the port's settings are read back
+	// after it opens. On rtu the data bits default to 8 and the stop bits to
+	// the port's default (1); on ascii, as on the client, to 7 and to 2
+	// without parity, 1 with (the 10-bit character of MODBUS over Serial Line
+	// V1.02, 2.5.2). Parity defaults to none on both: ParityNone is its zero
+	// value. A serial server is one slave on the line: it reads each
+	// request, answers those its handler answers (a handler returns
+	// ErrNoResponse for a unit it does not serve, as a slave stays silent
+	// for another slave's unit id) and answers no broadcast (unit id 0),
+	// whose writes it still serves (2.1). A frame it cannot use (bad CRC or
+	// LRC, malformed, cut short) is dropped and counted (FramesDropped). A
+	// callback that calls runtime.Goexit leaves its request unanswered; the
+	// server goes on serving the line from the next request. tcp and tcp+tls
+	// ignore these fields; udp, rtuovertcp, rtuoverudp and asciiovertcp
+	// refuse them.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -278,6 +307,23 @@ type ServerConfig struct {
 	SerialFlowControl    serial.FlowControl
 	SerialRS485          serial.RS485Config
 	SerialVerifySettings bool
+
+	// UnitIDs, when not empty, are the unit addresses this server is (built
+	// with NewUnitIDSet), as a slave on a serial line has one (MODBUS over
+	// Serial Line V1.02, 2.2: only the addressed slave answers). On rtu, ascii,
+	// rtuovertcp, rtuoverudp and asciiovertcp a frame whose unit id is neither
+	// 0 (a broadcast) nor one of them is dropped before it is served: the
+	// handler does not see it, it is not answered, tapped or reported to
+	// ServerMetrics, and it is counted in FramesDropped. NewUnitIDSet takes 1
+	// to 247 (0 is the broadcast address, 248 to 255 are reserved), each once.
+	// ascii requires it. On rtu, the empty set (the zero value) serves every
+	// unit, as up to v1.34.x: on a line shared with other slaves that answers
+	// their requests too (a handler that returns ErrNoResponse for them avoids
+	// it), so set it there. On rtuovertcp, rtuoverudp and asciiovertcp the
+	// empty set serves every unit, as a gateway does. On tcp, tcp+tls and udp a
+	// set that is not empty is a configuration error. It is a set rather than a
+	// slice so that ServerConfig stays comparable with ==. Since v1.35.0.
+	UnitIDs UnitIDSet
 }
 
 // CoilsRequest is passed to HandleCoils for both read (FC01) and write (FC05/FC15) requests.
@@ -618,6 +664,17 @@ type Server struct {
 	// listen opens the listener of Start; nil is net.Listen. Tests replace it
 	// with an in-memory listener.
 	listen func(network, address string) (net.Listener, error)
+	// listenPacket opens the socket of a datagram server in Start; nil is
+	// net.ListenPacket. udpConn is the socket the last Start opened.
+	listenPacket func(network, address string) (net.PacketConn, error)
+	udpConn      net.PacketConn
+
+	// framesDropped counts the request frames dropped without being served
+	// (see FramesDropped).
+	framesDropped atomic.Uint64
+	// filterUnits: ServerConfig.UnitIDs is not empty, and a frame for
+	// another unit is dropped (see otherUnit).
+	filterUnits bool
 
 	// evictedHandshakes counts the connections closed to make room for a
 	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
@@ -838,12 +895,35 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		}
 		ms.transportType = modbusTCPOverTLS
 
-	case "rtu":
-		if ms.conf.ConnectionAuthorizer != nil {
-			return nil, newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
+	case "rtuovertcp", "asciiovertcp":
+		if err = refuseFields(serverType, &ms.conf, tlsFields, serialFields); err != nil {
+			return nil, err
 		}
-		if ms.conf.ConfigureTLS != nil {
-			return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+		if ms.conf.Timeout == 0 {
+			ms.conf.Timeout = 120 * time.Second
+		}
+		if ms.conf.MaxClients == 0 {
+			ms.conf.MaxClients = 10
+		}
+		ms.transportType = modbusRTUOverTCP
+		if serverType == "asciiovertcp" {
+			ms.transportType = modbusASCIIOverTCP
+		}
+
+	case "rtu", "ascii":
+		if serverType == "ascii" {
+			err = refuseFields(serverType, &ms.conf, connectionFields, tlsFields)
+			if err == nil && ms.conf.UnitIDs.IsEmpty() {
+				// One slave address on the line (MODBUS over Serial Line
+				// V1.02, 2.2): without it the server would answer the
+				// frames of every other slave.
+				err = newConfigurationError("UnitIDs", "required for the ascii scheme: the unit addresses this server answers")
+			}
+		} else {
+			err = refuseTLS(&ms.conf)
+		}
+		if err != nil {
+			return nil, err
 		}
 		if ms.conf.Timeout == 0 {
 			ms.conf.Timeout = time.Second
@@ -854,14 +934,158 @@ func NewServer(conf *ServerConfig, reqHandler RequestHandler) (
 		if err = checkSerialLine(ms.conf.SerialFlowControl, ms.conf.SerialRS485); err != nil {
 			return nil, err
 		}
+		// The client's defaults: 2 stop bits when no parity is used, 1
+		// with parity (MODBUS over Serial Line V1.02, 2.5.1 for RTU, 2.5.2
+		// for ASCII). Up to v1.34.x an rtu server left the stop bits to
+		// the port (1) without parity; an explicit StopBits is kept.
+		if ms.conf.StopBits == 0 {
+			ms.conf.StopBits = 1
+			if ms.conf.Parity == ParityNone {
+				ms.conf.StopBits = 2
+			}
+		}
 		ms.transportType = modbusRTU
+		if serverType == "ascii" {
+			// The 10-bit character of ASCII mode: 7 data bits (2.5.2).
+			if ms.conf.DataBits == 0 {
+				ms.conf.DataBits = 7
+			}
+			ms.transportType = modbusASCII
+		}
+
+	case "udp", "rtuoverudp":
+		if err = refuseFields(serverType, &ms.conf, connectionFields, tlsFields, serialFields); err != nil {
+			return nil, err
+		}
+		if ms.conf.Timeout == 0 {
+			ms.conf.Timeout = time.Second
+		}
+		ms.transportType = modbusTCPOverUDP
+		if serverType == "rtuoverudp" {
+			ms.transportType = modbusRTUOverUDP
+		}
 
 	default:
 		err = newConfigurationError("URL", fmt.Sprintf("unsupported scheme %q", serverType))
 		return
 	}
 
+	if err = ms.setUnitIDs(serverType); err != nil {
+		return nil, err
+	}
+
 	return
+}
+
+// refuseTLS returns a configuration error when conf sets a hook of the
+// tcp+tls scheme: ConnectionAuthorizer and ConfigureTLS decide on, and
+// configure, the TLS of a connection, which no other scheme has.
+func refuseTLS(conf *ServerConfig) error {
+	if conf.ConnectionAuthorizer != nil {
+		return newConfigurationError("ConnectionAuthorizer", "requires the tcp+tls scheme")
+	}
+	if conf.ConfigureTLS != nil {
+		return newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+	}
+	return nil
+}
+
+// fieldGroup names a group of ServerConfig fields that apply to some schemes
+// only.
+type fieldGroup uint8
+
+const (
+	// connectionFields apply to the schemes with connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp): admission and the timeouts of a connection.
+	// A datagram server admits no connection, and has none to filter by its
+	// address (the source address of a datagram is not authenticated) or to
+	// time out; a serial line has none either.
+	connectionFields fieldGroup = iota
+	// tlsFields apply to tcp+tls only.
+	tlsFields
+	// serialFields apply to a serial line (rtu, ascii) only.
+	serialFields
+)
+
+// refuseFields returns a configuration error naming the first field of
+// groups that conf sets: those fields do not apply to scheme. The schemes new
+// in v1.35.0 refuse every field that does not apply to them; tcp and rtu
+// ignore them, as they did before.
+func refuseFields(scheme string, conf *ServerConfig, groups ...fieldGroup) error {
+	why := "does not apply to the " + scheme + " scheme"
+	for _, g := range groups {
+		var fields []struct {
+			field string
+			set   bool
+		}
+		switch g {
+		case connectionFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"MaxClients", conf.MaxClients != 0},
+				{"MaxClientsPerHost", conf.MaxClientsPerHost != 0},
+				{"MaxPendingPerHost", conf.MaxPendingPerHost != 0},
+				{"AllowClient", conf.AllowClient != nil},
+				{"AllowClientTimeout", conf.AllowClientTimeout != 0},
+				{"FirstRequestTimeout", conf.FirstRequestTimeout != 0},
+				{"FrameTimeout", conf.FrameTimeout != 0},
+			}
+		case tlsFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"TLSServerCert", conf.TLSServerCert != nil},
+				{"TLSClientCAs", conf.TLSClientCAs != nil},
+				{"TLSHandshakeTimeout", conf.TLSHandshakeTimeout != 0},
+				{"ConnectionAuthorizerTimeout", conf.ConnectionAuthorizerTimeout != 0},
+				{"ConnectionAuthorizer", conf.ConnectionAuthorizer != nil},
+				{"ConfigureTLS", conf.ConfigureTLS != nil},
+			}
+		case serialFields:
+			fields = []struct {
+				field string
+				set   bool
+			}{
+				{"Speed", conf.Speed != 0},
+				{"DataBits", conf.DataBits != 0},
+				{"Parity", conf.Parity != ParityNone},
+				{"StopBits", conf.StopBits != 0},
+				{"SerialFlowControl", conf.SerialFlowControl != ""},
+				{"SerialRS485", conf.SerialRS485 != (serial.RS485Config{})},
+				{"SerialVerifySettings", conf.SerialVerifySettings},
+			}
+		}
+		for _, f := range fields {
+			if f.set {
+				return newConfigurationError(f.field, why)
+			}
+		}
+	}
+	return nil
+}
+
+// setUnitIDs checks ServerConfig.UnitIDs for scheme. On tcp, tcp+tls and
+// udp, whose masters expect an answer from the server whatever the unit, a
+// set that is not empty is refused: a gateway's handler decides there.
+// NewUnitIDSet has checked each unit.
+func (ms *Server) setUnitIDs(scheme string) error {
+	if ms.conf.UnitIDs.IsEmpty() {
+		return nil
+	}
+	if ms.transportType == modbusTCP || ms.transportType == modbusTCPOverTLS || ms.transportType == modbusTCPOverUDP {
+		return newConfigurationError("UnitIDs", "does not apply to the "+scheme+" scheme: its master expects an answer to every unit")
+	}
+	ms.filterUnits = true
+	return nil
+}
+
+// otherUnit reports whether unit, a request's unit id, is another slave's:
+// UnitIDs is set and holds neither it nor is it the broadcast address 0.
+func (ms *Server) otherUnit(unit uint8) bool {
+	return ms.filterUnits && unit != 0 && !ms.conf.UnitIDs.Contains(unit)
 }
 
 // Start begins accepting client connections. It is safe to call multiple times;
@@ -880,7 +1104,7 @@ func (ms *Server) Start() (err error) {
 	ms.stopCtx, ms.stopCancel = run.ctx, run.cancel
 
 	switch ms.transportType {
-	case modbusTCP, modbusTCPOverTLS:
+	case modbusTCP, modbusTCPOverTLS, modbusRTUOverTCP, modbusASCIIOverTCP:
 		listen := ms.listen
 		if listen == nil {
 			listen = net.Listen
@@ -897,7 +1121,7 @@ func (ms *Server) Start() (err error) {
 		go ms.acceptTCPClients(run)
 		run.closer = run.listener
 
-	case modbusRTU:
+	case modbusRTU, modbusASCII:
 		spw := newSerialPortWrapper(&serialPortConfig{
 			Device: ms.conf.URL, Speed: ms.conf.Speed, DataBits: ms.conf.DataBits, Parity: ms.conf.Parity,
 			StopBits: ms.conf.StopBits, VerifySettings: ms.conf.SerialVerifySettings,
@@ -911,10 +1135,34 @@ func (ms *Server) Start() (err error) {
 		// The transport is made here, before Start returns: making it
 		// discards what the port received before (stale bytes), and a
 		// request the master sends once Start returned must not be.
-		rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
-			newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+		var lt lineTransport
+		if ms.transportType == modbusRTU {
+			rt := inttrans.NewRTU(spw, ms.conf.URL, ms.conf.Speed, ms.conf.Timeout,
+				newLogger(fmt.Sprintf("rtu-server(%s)", ms.conf.URL), ms.conf.Logger))
+			rt.OnDropped = ms.frameDropped
+			lt = rt
+		} else {
+			al := inttrans.NewASCIILine(spw, ms.conf.Timeout,
+				newLogger(fmt.Sprintf("ascii-server(%s)", ms.conf.URL), ms.conf.Logger))
+			al.OnDropped = ms.frameDropped
+			lt = al
+		}
 		run.wg.Add(1)
-		go ms.serveRTU(run, rt)
+		go ms.serveLine(run, lt, ConnectionID(connid.Next()), new(uint64))
+
+	case modbusTCPOverUDP, modbusRTUOverUDP:
+		listen := ms.listenPacket
+		if listen == nil {
+			listen = net.ListenPacket
+		}
+		pc, lerr := listen("udp", ms.conf.URL)
+		if lerr != nil {
+			run.cancel(ErrServerStopped)
+			return lerr
+		}
+		ms.udpConn = pc
+		run.closer = pc
+		ms.startDatagrams(run, pc)
 
 	default:
 		run.cancel(ErrServerStopped)
@@ -1104,7 +1352,9 @@ func (ms *Server) SecurityEventsDropped() uint64 {
 // because it was called from a callback (since v1.32.0: it then leaves one
 // connection running, see RequestHandler, "Stopping the server from a
 // handler"). Those of a connection (its RequestHandler, ServerMetrics,
-// Authorizer, AllowClient, a Logger entry, …) count one per connection, the
+// Authorizer, AllowClient, a Logger entry, …) count one per connection (on
+// a serial line, one for the line; on a datagram server, one per request
+// being served, at most 16), the
 // delivery of the accept loop's reports (ConnectionMetrics,
 // AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one, and the
 // delivery of its log entries one (since v1.34.0; up to v1.33.x one goroutine
@@ -1230,10 +1480,40 @@ func (ms *Server) abandonCloses(c *clientsClosing) {
 func (ms *Server) Addr() net.Addr {
 	ms.lock.Lock()
 	defer ms.lock.Unlock()
+	if ms.udpConn != nil {
+		return ms.udpConn.LocalAddr()
+	}
 	if ms.tcpListener == nil {
 		return nil
 	}
 	return ms.tcpListener.Addr()
+}
+
+// FramesDropped returns how many request frames the server received and
+// dropped, since NewServer, without serving them and without closing a
+// connection for them (since v1.35.0):
+//
+//   - on a serial line (rtu, ascii) and on asciiovertcp, a frame whose CRC
+//     or LRC does not match, or that is malformed, too long or cut short: the
+//     server answers nothing, as a device that detects a communication error
+//     does (Modbus Application Protocol V1.1b3, 7), and reads the next frame;
+//   - on a datagram server (udp, rtuoverudp), a datagram that is not one
+//     well-formed request (it is larger than the largest request, shorter
+//     than a header, its MBAP length or CRC does not match), and a request
+//     that found 16 requests already waiting for a handler;
+//   - with ServerConfig.UnitIDs, a frame for another unit (not logged: on a
+//     shared line it is ordinary traffic).
+//
+// A frame that ends a connection (an MBAP header the server cannot frame,
+// an rtuovertcp frame whose CRC does not match) is not counted here:
+// ConnectionCloseMetrics and ProtocolViolationMetrics report it.
+func (ms *Server) FramesDropped() uint64 {
+	return ms.framesDropped.Load()
+}
+
+// frameDropped counts a request frame dropped for err (see FramesDropped).
+func (ms *Server) frameDropped(error) {
+	ms.framesDropped.Add(1)
 }
 
 // Stop stops the server and blocks until all handler goroutines have exited,

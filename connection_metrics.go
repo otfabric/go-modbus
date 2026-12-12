@@ -15,7 +15,10 @@ import (
 // a TCP, TLS, UDP or serial link. It is allocated once per connection, before
 // the connection is dialled or as soon as it is accepted, and stays the same
 // for its whole life. A failed dial, a rejected connection and a failed TLS
-// handshake have one too, so that their reports can be told apart.
+// handshake have one too, so that their reports can be told apart. A server
+// without connections has one per Start: the serial line of an rtu or ascii
+// server (up to v1.34.x an rtu server reported 0), and the socket of a udp or
+// rtuoverudp server, whose requests from every source share it.
 //
 // Identifiers come from one counter shared by every client and server of the
 // process, starting at 1: an identifier is unique within the process for as
@@ -34,7 +37,8 @@ type ConnectionID uint64
 func (id ConnectionID) String() string { return strconv.FormatUint(uint64(id), 10) }
 
 // ServerConnectionMetrics is an optional extension of ServerMetrics: the
-// detailed lifecycle of the tcp and tcp+tls connections of a server, with
+// detailed lifecycle of the connections of a server (tcp, tcp+tls,
+// rtuovertcp, asciiovertcp; a serial line or a datagram server has none), with
 // their ConnectionID. A ServerConfig.Metrics that implements it is called at
 // the same points as ConnectionMetrics.OnConnectionRejected,
 // ConnectionLifecycleMetrics and ConnectionCloseMetrics, whether or not it

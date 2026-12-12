@@ -42,7 +42,9 @@ type ServerPDUExchange struct {
 	// example) included. It is nil when the server sends no response: a handler
 	// that returned ErrNoResponse, a request whose function code has the
 	// exception bit set (0x80-0xFF; the connection is kept), or a handler that
-	// returned ErrProtocolError, on which the server closes the connection.
+	// returned ErrProtocolError, on which the server closes the connection,
+	// and a broadcast (unit id 0) on a serial framing (rtu, ascii,
+	// rtuovertcp, rtuoverudp, asciiovertcp), which is never answered.
 	Response []byte
 	// Received is the time the server read the request from the connection,
 	// Answered the time its answer was decided, before the response is
@@ -59,8 +61,12 @@ type ServerPDUExchange struct {
 // metrics.
 //
 // OnServerPDU is called on the connection's goroutine once for every request
-// read from a tcp or tcp+tls connection, after its answer was decided and
-// before the response is written, in the order of the connection's requests.
+// the server serves, on every scheme (since v1.35.0; up to v1.34.x tcp and
+// tcp+tls only), after its answer was decided and before the response is
+// written, in the order of the connection's requests (on a serial line, of
+// the line's; a datagram server serves requests concurrently and reports them
+// in the order they are served). A broadcast on a serial framing, which is
+// not answered, is reported with a nil Response.
 // ctx is the connection's context, as the handlers receive it. A response that
 // cannot then be written closes the connection (ConnectionCloseMetrics reports
 // CloseWriteFailed). It is not called for bytes the server cannot frame as a

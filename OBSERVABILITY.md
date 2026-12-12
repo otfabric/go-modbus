@@ -335,6 +335,39 @@ abandoned callbacks until they return, also after `Start`;
 callback was abandoned keeps its `MaxClients` slot until the callback returns,
 so a restarted server starts with the slots that remain, not with fresh ones.
 
+**Servers without connections (since v1.35.0).** The table above is for the
+schemes with connections: `tcp`, `tcp+tls` and, the same way, `rtuovertcp`
+and `asciiovertcp`. A serial line (`rtu`, `ascii`) has one goroutine per
+`Start` that reads, serves and answers each request in turn: every callback
+runs on it, one request at a time, with a context that `Stop` and `Shutdown`
+cancel. A datagram server (`udp`, `rtuoverudp`) has one goroutine that reads
+the socket and runs no application code, and 16 workers that serve the
+requests: the callbacks of up to 16 requests run at once, each on its
+worker, with the context of the run. Neither has connections:
+`ConnectionMetrics`, `ConnectionLifecycleMetrics`, `ConnectionCloseMetrics`,
+`ServerConnectionMetrics`, `TLSHandshakeMetrics` and `CloseConnection` see
+nothing of them, and the requests of a `Start` share one `ConnectionID`.
+`ServerMetrics`, `Authorizer`, `AuthorizationDecisionMetrics`,
+`ProtocolViolationMetrics` (requests framed; `Closed` is false: the end of
+each frame is known) and
+`PDUTap` (since v1.35.0 also on `rtu`) report their requests as on `tcp`. The
+log entries of a datagram server's reader (a failed read, a dropped
+datagram) go through the accept loop's log lane: at most 64 wait, more are
+dropped and counted in `EventsDropped`. A failed read is logged and retried
+after a wait that grows as for `Accept`; it is not reported to
+`AcceptErrorMetrics`.
+
+**Frames dropped (since v1.35.0).** `Server.FramesDropped` counts the frames
+a server dropped without answering them and without closing a connection: on
+`rtu`, `ascii` and `asciiovertcp` a frame whose CRC or LRC does not match or
+that is malformed, too long or cut short (each also logged at warning level);
+on `udp` and `rtuoverudp` a datagram that is not one well-formed request and
+a request that found the queue full; and, with `ServerConfig.UnitIDs`, a frame
+for another unit (not logged: on a shared line it is ordinary traffic). A frame that closes a connection
+(`rtuovertcp` with a bad CRC, a malformed MBAP header) is not counted there:
+`ConnectionCloseMetrics` (`CloseMalformedFrame`) and
+`ProtocolViolationMetrics` report it.
+
 ### Security-relevant facts (since v1.21.0)
 
 The library reports what it observes; it does not decide what is an attack.
@@ -348,7 +381,8 @@ monitoring product it uses.
 | Verified tcp+tls client refused by `ServerConfig.ConnectionAuthorizer` after its handshake (since v1.23.0) | `ConnectionMetrics.OnConnectionRejected` (`RejectNotAuthorized`), `ServerConnectionMetrics` with `Err` and the role |
 | TLS handshake completed or failed: version, suite, SNI, peer chain, role, unusable role | `TLSHandshakeMetrics.OnTLSHandshake` (server and client) |
 | Connection opened, with the client's role; closed, and why (idle, first-request and frame timeouts, malformed frame, protocol error, write failure, reset, stop) | `ConnectionLifecycleMetrics`, `ConnectionCloseMetrics` |
-| Framing or structure violation: bad MBAP length or protocol ID, wrong PDU length, contradicting fields, exception function code; the answer and close the server decided on (delivery: `ConnectionCloseMetrics`) | `ProtocolViolationMetrics.OnProtocolViolation` |
+| Framing or structure violation: bad MBAP length or protocol ID, bad CRC on `rtuovertcp` (since v1.35.0), wrong PDU length, contradicting fields, exception function code; the answer and close the server decided on (delivery: `ConnectionCloseMetrics`) | `ProtocolViolationMetrics.OnProtocolViolation` |
+| Frame dropped without an answer: bad CRC or LRC on a serial line or `asciiovertcp`, malformed or oversized datagram, datagram queue full (since v1.35.0) | `Server.FramesDropped`, a warning in the log |
 | Request refused by `ServerConfig.Authorizer` | `ServerMetrics.OnError` with an error matching `ErrNotAuthorized` (no `ConnectionID`, no inputs) |
 | Every decision of `ServerConfig.Authorizer`, with its inputs (since v1.23.0) | `AuthorizationDecisionMetrics.OnAuthorizationDecision` |
 | Function code not served, value out of range, handler error | `ServerMetrics.OnError`, `ServerConfig.PDUTap` |

@@ -167,19 +167,22 @@ type AcceptErrorMetrics interface {
 }
 
 // ProtocolViolationMetrics is an optional extension of ServerMetrics. A
-// ServerConfig.Metrics that implements it is told of every request on a tcp
-// or tcp+tls connection that breaks the framing or the structure the Modbus
-// specification gives its function code, with what the server read of it and
-// what it did about it:
+// ServerConfig.Metrics that implements it is told of every request that
+// breaks the framing or the structure the Modbus specification gives its
+// function code, with what the server read of it and what it did about it:
 //
 //   - an MBAP header the server cannot frame: a length outside 2-254, or a
 //     protocol ID other than 0 (Err is ErrInvalidMBAPLength or
 //     ErrUnknownProtocolID; the connection is closed, nothing is answered);
+//   - on rtuovertcp (since v1.35.0), an RTU frame whose CRC does not match or
+//     that is longer than 256 bytes (Err is ErrBadCRC or matches
+//     ErrProtocolError; the connection is closed, nothing is answered);
 //   - a request PDU shorter or longer than the fields of its function code or
 //     than its byte count announces, which on a TCP stream is what a wrong
 //     MBAP length looks like (Err matches ErrProtocolError and
 //     ErrIllegalDataValue; answered with exception 3, or 1 for a function
-//     code the server does not serve, and the connection is closed);
+//     code the server does not serve, and on tcp and tcp+tls the connection
+//     is closed);
 //   - a complete PDU whose fields contradict one another or whose data is
 //     not what the function code takes (Err matches ErrProtocolError and
 //     ErrIllegalDataValue; answered with exception 3, the connection kept);
@@ -192,6 +195,15 @@ type AcceptErrorMetrics interface {
 // reported to ServerMetrics.OnError and ServerConfig.PDUTap. A request that
 // is reported here is also reported there, when it was framed, and
 // ConnectionCloseMetrics reports the close of a connection it ended.
+//
+// Every scheme reports the requests it framed: tcp and tcp+tls, rtu (since
+// v1.34.0, with ConnectionID 0 up to v1.34.x) and, since v1.35.0, the other
+// schemes. A frame a serial line, asciiovertcp or a datagram server drops
+// without framing it (see Server.FramesDropped), or that is addressed to
+// another unit (ServerConfig.UnitIDs), is not reported. On every scheme but
+// tcp and tcp+tls the end of a frame is known, so a PDU whose length
+// disagrees with its function code closes nothing (Closed is false; since
+// v1.35.0, up to v1.34.x rtu reported true without closing anything).
 //
 // OnProtocolViolation runs on the connection's goroutine, after
 // ServerMetrics.OnError for a framed request and before
@@ -218,7 +230,10 @@ type ProtocolViolation struct {
 	ClientAddr string
 	ClientRole string
 	// TransactionID, ProtocolID, Length and UnitID are the fields of the MBAP
-	// header as received.
+	// header as received. A framing without one (RTU, ASCII) has a zero
+	// TransactionID and ProtocolID, and Length is the length an MBAP header
+	// would carry, or, for an RTU frame that ended the connection, the bytes
+	// read of it.
 	TransactionID uint16
 	ProtocolID    uint16
 	Length        uint16

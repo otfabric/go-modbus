@@ -147,6 +147,9 @@ fuzz: ## Run back-to-back fuzz targets for FUZZTIME each (default 30s)
 	@go test -run='^$$' -fuzz='^FuzzHostileRTUResponse$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileRTURequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileASCIIResponse$$' -fuzztime=$(FUZZTIME) ./internal/transport
+	@go test -run='^$$' -fuzz='^FuzzHostileRTUStreamRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
+	@go test -run='^$$' -fuzz='^FuzzHostileASCIIRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
+	@go test -run='^$$' -fuzz='^FuzzHostileDatagramRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileDiscover$$' -fuzztime=$(FUZZTIME) ./sunspec
 
 # Duration the chaos and the stress tests each keep looping in soak mode. Override with

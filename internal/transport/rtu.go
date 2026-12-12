@@ -109,6 +109,9 @@ type RTU struct {
 	// OnAnomaly, when set, receives the bytes discarded before a request
 	// (AnomalyDiscarded).
 	OnAnomaly AnomalyFunc
+	// OnDropped, when set (server use), is told of each request frame
+	// ReadRequest dropped.
+	OnDropped DroppedFunc
 }
 
 // NewRTU returns a new RTU transport.
@@ -290,6 +293,9 @@ func (rt *RTU) ReadRequest() (*adu.Request, uint16, error) {
 				return nil, 0, err
 			}
 			rt.Logger.Warnf("request frame dropped: %v (% X)", err, buf[:max(n, 1)])
+			if rt.OnDropped != nil {
+				rt.OnDropped(err)
+			}
 			drainLink(context.Background(), rt.Link, rt.t35, rt.t35, rt.Timeout)
 			continue
 		}

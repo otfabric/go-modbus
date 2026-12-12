@@ -6,8 +6,38 @@ What it implements, function by function, is in
 
 ## Scope not implemented
 
-- **Server transports.** The server listens on Modbus TCP and TLS only. RTU,
-  ASCII, UDP and the tunnelled serial framings are client-only.
+- **Server transports.** Since v1.35.0 the server serves every scheme the
+  client has: Modbus TCP, TLS and UDP, RTU and ASCII on a serial line, and RTU
+  and ASCII frames over TCP and UDP (`asciioverudp` exists on neither side).
+  No specification defines MBAP over UDP or RTU or ASCII frames over TCP or
+  UDP: those servers follow this library's client framing
+  ([API.md](API.md#311-server-transports)).
+- **UDP servers admit no source.** A `udp` or `rtuoverudp` server cannot tell
+  a spoofed source address from a real one, so it keeps no per-source limit,
+  and its answers can be sent to a forged source: up to about 32 times the
+  size of the request on `udp` and about 64 times on `rtuoverudp` (Report
+  Server ID, FC17), depending on the function codes the handler serves. It is
+  for trusted networks. `ServerConfig.Authorizer` can refuse requests by
+  `ClientAddr`, but that authenticates nothing: it can refuse sources, never
+  grant them, since a datagram that forges an allowed source has its writes
+  executed. Every datagram is still read.
+- **RTU over TCP cannot resynchronise.** An `rtuovertcp` frame whose CRC does
+  not match closes the connection, as there is no silence on a stream to find
+  the next frame by. A Return Query Data request, a reserved or vendor
+  Diagnostics sub-function, or a function code the server does not frame ends
+  at the first length whose CRC matches, which data that contains its own CRC
+  can end early (1 in 65536 per length tried).
+- **An `rtu://` server without `UnitIDs` does not conform on a shared line.**
+  As up to v1.34.x it serves every unit id, so on a line with other slaves it
+  answers their requests (a function its handler lacks with Illegal Function,
+  a malformed request with Illegal Data Value), which only the addressed slave
+  may do (MODBUS over Serial Line V1.02, 2.2). Set `ServerConfig.UnitIDs`
+  there; `ascii://` requires it. The tunnels (`rtuovertcp`, `asciiovertcp`,
+  `rtuoverudp`) serve every unit without it, as a gateway does.
+- **The ASCII end of frame is LF.** The server does not honour Change ASCII
+  Input Delimiter (FC08 sub-function 00 03, MODBUS over Serial Line V1.02,
+  2.5.2.1): the request reaches the handler, which should answer it with
+  `ErrIllegalFunction`.
 - **Vendor and user-defined function codes.** The client has no call that
   sends an arbitrary PDU, and the server answers them with exception 1
   (illegal function).
@@ -28,11 +58,12 @@ What it implements, function by function, is in
   [INTEROPERABILITY.md](INTEROPERABILITY.md).
 - Both directions on Modbus TCP. The client only on Modbus UDP (j2mod,
   modbus4j) and RTU over TCP (j2mod, jsmodbus, modbus-esp8266, modbus4j):
-  the server has Modbus TCP, TLS and RTU on a serial line, and serves no
-  RTU over TCP or UDP and no ASCII.
-- TLS, RTU and ASCII on a serial line (the RTU server too), RTU over UDP and
-  ASCII over TCP are covered by this repository's own tests, not by an
-  independent implementation in this repository's CI.
+  the servers of `udp`, `rtuovertcp`, `rtuoverudp`, `asciiovertcp` and
+  `ascii` (since v1.35.0) are not verified against an independent client.
+- TLS, RTU and ASCII on a serial line (the RTU and ASCII servers too), RTU
+  over UDP and ASCII over TCP (both directions), and the UDP and RTU over TCP
+  servers are covered by this repository's own tests, against its own
+  client, not by an independent implementation in this repository's CI.
 - No pinned reference server serves FC12, so the client's check of its byte
   count (at most 70) is covered by this repository's tests only. That the
   server closes the connection after it answers a PDU length error with
