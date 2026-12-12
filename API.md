@@ -97,6 +97,16 @@ type Config struct {
     // Config.UncheckedAddress). Default: false. See "Serial port checks" below.
     SerialUncheckedAddress bool
 
+    // SerialFlowControl is the serial line's flow control (rtu and ascii
+    // only; go-serial Config.FlowControl). Default: none. See "Serial line"
+    // below. Since v1.34.0.
+    SerialFlowControl serial.FlowControl
+
+    // SerialRS485 puts the port in RS-485 mode, RTS driven around each frame
+    // sent (rtu and ascii only; go-serial Config.RS485). Default: off. See
+    // "Serial line" below. Since v1.34.0.
+    SerialRS485 serial.RS485Config
+
     // Timeout is the per-request I/O deadline. If 0, a sensible default is applied:
     // 300 ms for RTU, 1 s for all TCP/UDP modes. A context deadline that comes
     // earlier ends the request earlier; a later one does not extend it. On tcp and tcp+tls the connection a
@@ -188,7 +198,7 @@ type Config struct {
 ```text
 type TransportConfig struct {
     URL, Speed, DataBits, Parity, StopBits, DialTimeout, Dialer, TLSClientCert, TLSRootCAs,
-    SerialVerifySettings, SerialUncheckedAddress
+    SerialVerifySettings, SerialUncheckedAddress, SerialFlowControl, SerialRS485
 }
 
 type ExecutionConfig struct {
@@ -321,6 +331,16 @@ passed through to its `serial.Config`. Both are false by default, and a
   asked. With `SerialVerifySettings`, any other data bits or a parity fail
   there: an RTU line at 8E1 through socat, for example, or `ascii` with its
   default of 7 data bits. A macOS pseudo-terminal keeps the settings.
+
+**Serial line** — two more go-serial settings reach the port of `rtu` and
+`ascii` as they are (since v1.34.0). `New` and `ValidateConfig` refuse what
+the port cannot take with a `*ConfigurationError` (`ErrConfigurationError`)
+naming the field, before anything is opened:
+
+| Field | go-serial field | What it does | Refused |
+|---|---|---|---|
+| `SerialFlowControl` | `serial.Config.FlowControl` | `serial.FlowRTSCTS` (hardware, RTS and CTS), `serial.FlowXONXOFF` (software) or `serial.FlowDTRDSR` (Windows only; elsewhere the open fails with `serial.ErrUnsupportedPlatform`). Empty or `serial.FlowNone`: none | A value go-serial does not name; `serial.FlowRTSCTS` with `SerialRS485.Enabled`, as RS-485 drives RTS |
+| `SerialRS485` | `serial.Config.RS485` | With `Enabled`, the driver raises and drops RTS around each frame sent: `RtsHighDuringSend` and `RtsHighAfterSend` are RTS's level while and after a frame is sent, `DelayRtsBeforeSend` and `DelayRtsAfterSend` the time between RTS and the frame, `RxDuringTx` keeps the receiver on while sending. Linux and the BSDs whose driver supports it; elsewhere the open fails with `serial.ErrUnsupportedPlatform` | A delay below 0 or above `serial.MaxRS485Delay`, with `Enabled` |
 
 ### 2.2 Lifecycle
 

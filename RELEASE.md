@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.34.0
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.2
+
+Minor release: the serial transports take the serial line's flow control and RS-485 mode. Nothing changes on the wire.
+
+### Added
+
+- `Config.SerialFlowControl` and `Config.SerialRS485` (and the same fields of `TransportConfig`): go-serial's `Config.FlowControl` and `Config.RS485` for the port of `rtu` and `ascii`. `New` refuses a flow control go-serial does not name, RTS/CTS on an RS-485 line and an RTS delay out of go-serial's range with a `*ConfigurationError`. See API.md "Serial line".
+
+---
+
 ## v1.33.2
 
 **Date:** 2026-12-12

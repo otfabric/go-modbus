@@ -31,6 +31,10 @@ type serialPortConfig struct {
 	// they are (Config.SerialVerifySettings, Config.SerialUncheckedAddress).
 	VerifySettings   bool
 	UncheckedAddress bool
+	// FlowControl and RS485 are passed to serial.Config as they are
+	// (Config.SerialFlowControl, Config.SerialRS485).
+	FlowControl serial.FlowControl
+	RS485       serial.RS485Config
 }
 
 // openSerialPort opens the port of a serialPortWrapper. Tests replace it to
@@ -106,6 +110,8 @@ func (spw *serialPortWrapper) Open() error {
 
 	cfg.VerifySettings = spw.conf.VerifySettings
 	cfg.UncheckedAddress = spw.conf.UncheckedAddress
+	cfg.FlowControl = spw.conf.FlowControl
+	cfg.RS485 = spw.conf.RS485
 
 	port, err := openSerialPort(&cfg)
 	if err != nil {
