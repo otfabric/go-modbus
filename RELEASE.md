@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.33.1
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.0
+
+No library code changes.
+
+### Changed
+
+- Built on go-serial v0.7.0 (was v0.5.0) (go-serial RELEASE.md, v0.6.0 and v0.7.0). This reaches the serial transports (RTU, ASCII, RTU over a serial line). Both go-serial releases are additive: a port opened with go-serial's defaults behaves as before. A serial port now also implements go-serial's `ModemLines` (DTR, RTS, CTS, DSR, RI, DCD) and `LineErrorCounter` (framing and parity errors, overruns, breaks), and go-serial's `Config.FlowControl` exists; go-modbus does not set or expose them in this release. On Linux, `Open` of a serial port also reads the driver's error counters once (`TIOCGICOUNT`), ignoring a port that keeps none.
+
+---
+
 ## v1.33.0
 
 **Date:** 2026-12-05
