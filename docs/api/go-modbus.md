@@ -1313,7 +1313,10 @@ const (
 	CloseIdleTimeout
 	// CloseMalformedFrame is a connection closed because the client sent an
 	// MBAP header the server cannot frame: err is ErrInvalidMBAPLength or
-	// ErrUnknownProtocolID.
+	// ErrUnknownProtocolID. On rtuovertcp (since v1.35.0) it is an RTU frame
+	// whose CRC does not match (err is ErrBadCRC) or that is longer than the
+	// 256 bytes of an RTU frame (err matches ErrProtocolError): a TCP stream
+	// has no delimiter to find the next frame by.
 	CloseMalformedFrame
 	// CloseProtocolError is a connection closed because a request PDU was
 	// shorter or longer than the fields of its function code or than its byte
@@ -1715,7 +1718,7 @@ type ConnectionCloseMetrics interface {
 }
 ```
 
-ConnectionCloseMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told why the server stopped serving a tcp or tcp+tls connection: OnConnectionCloseReason is called once for every connection reported to ConnectionLifecycleMetrics.OnConnectionOpened (whether or not the value implements that interface), right after OnConnectionClosed, with the same exception: a connection a Shutdown called from one of its own callbacks stopped is not reported. err is the error that ended the connection; it is never nil. It runs on the connection's goroutine and must not block; one that does not return normally is logged, and the server goes on as if it had returned.
+ConnectionCloseMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told why the server stopped serving a connection (tcp, tcp+tls, rtuovertcp, asciiovertcp): OnConnectionCloseReason is called once for every connection reported to ConnectionLifecycleMetrics.OnConnectionOpened (whether or not the value implements that interface), right after OnConnectionClosed, with the same exception: a connection a Shutdown called from one of its own callbacks stopped is not reported. err is the error that ended the connection; it is never nil. It runs on the connection's goroutine and must not block; one that does not return normally is logged, and the server goes on as if it had returned.
 
 ### type ConnectionID
 
@@ -1723,7 +1726,7 @@ ConnectionCloseMetrics is an optional extension of ServerMetrics. A ServerConfig
 type ConnectionID uint64
 ```
 
-ConnectionID identifies one transport connection of a client or a server: a TCP, TLS, UDP or serial link. It is allocated once per connection, before the connection is dialled or as soon as it is accepted, and stays the same for its whole life. A failed dial, a rejected connection and a failed TLS handshake have one too, so that their reports can be told apart.
+ConnectionID identifies one transport connection of a client or a server: a TCP, TLS, UDP or serial link. It is allocated once per connection, before the connection is dialled or as soon as it is accepted, and stays the same for its whole life. A failed dial, a rejected connection and a failed TLS handshake have one too, so that their reports can be told apart. A server without connections has one per Start: the serial line of an rtu or ascii server (up to v1.34.x an rtu server reported 0), and the socket of a udp or rtuoverudp server, whose requests from every source share it.
 
 Identifiers come from one counter shared by every client and server of the process, starting at 1: an identifier is unique within the process for as long as it runs and is never reused, but it means nothing across processes or restarts, and its value carries no other information (ordering between identifiers reflects allocation order, nothing more). 0 means no connection: the field of a report that is not tied to one.
 
@@ -1746,7 +1749,7 @@ type ConnectionLifecycleMetrics interface {
 }
 ```
 
-ConnectionLifecycleMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told when the server starts serving a tcp or tcp+tls connection (on tcp+tls, once its TLS handshake has completed), with the client's address and role, and when it stops serving it. Every opened connection is closed once, except one a Shutdown called from one of its own callbacks stopped: no callback runs on it after that.
+ConnectionLifecycleMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told when the server starts serving a connection (tcp, tcp+tls, rtuovertcp, asciiovertcp; on tcp+tls, once its TLS handshake has completed), with the client's address and role, and when it stops serving it. Every opened connection is closed once, except one a Shutdown called from one of its own callbacks stopped: no callback runs on it after that.
 
 ### type ConnectionMetrics
 
@@ -2568,7 +2571,10 @@ type ProtocolViolation struct {
 	ClientAddr string
 	ClientRole string
 	// TransactionID, ProtocolID, Length and UnitID are the fields of the MBAP
-	// header as received.
+	// header as received. A framing without one (RTU, ASCII) has a zero
+	// TransactionID and ProtocolID, and Length is the length an MBAP header
+	// would carry, or, for an RTU frame that ended the connection, the bytes
+	// read of it.
 	TransactionID uint16
 	ProtocolID    uint16
 	Length        uint16
@@ -2603,14 +2609,17 @@ type ProtocolViolationMetrics interface {
 }
 ```
 
-ProtocolViolationMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told of every request on a tcp or tcp+tls connection that breaks the framing or the structure the Modbus specification gives its function code, with what the server read of it and what it did about it:
+ProtocolViolationMetrics is an optional extension of ServerMetrics. A ServerConfig.Metrics that implements it is told of every request that breaks the framing or the structure the Modbus specification gives its function code, with what the server read of it and what it did about it:
 
   - an MBAP header the server cannot frame: a length outside 2-254, or a protocol ID other than 0 (Err is ErrInvalidMBAPLength or ErrUnknownProtocolID; the connection is closed, nothing is answered);
+  - on rtuovertcp (since v1.35.0), an RTU frame whose CRC does not match or that is longer than 256 bytes (Err is ErrBadCRC or matches ErrProtocolError; the connection is closed, nothing is answered);
   - a request PDU shorter or longer than the fields of its function code or than its byte count announces, which on a TCP stream is what a wrong MBAP length looks like (Err matches ErrProtocolError and ErrIllegalDataValue; answered with exception 3, or 1 for a function code the server does not serve, and the connection is closed);
   - a complete PDU whose fields contradict one another or whose data is not what the function code takes (Err matches ErrProtocolError and ErrIllegalDataValue; answered with exception 3, the connection kept);
   - a request whose function code has the exception bit set, 0x80-0xFF (Err matches ErrIllegalFunction; not answered, the connection kept).
 
 Not reported here: a function code the server does not serve, a value out of range (a quantity of 0, an address beyond 0xFFFF) and the errors of the handlers, ErrProtocolError included. Those are ordinary outcomes, reported to ServerMetrics.OnError and ServerConfig.PDUTap. A request that is reported here is also reported there, when it was framed, and ConnectionCloseMetrics reports the close of a connection it ended.
+
+Until v1.34.x only tcp and tcp+tls reported here; since v1.35.0 every scheme reports the requests it framed. A frame a serial line, asciiovertcp or a datagram server drops without framing it (see Server.FramesDropped) is not reported. A server without connections (rtu, ascii, udp, rtuoverudp) closes nothing: Closed reports what a connection would have had.
 
 OnProtocolViolation runs on the connection's goroutine, after ServerMetrics.OnError for a framed request and before ConnectionLifecycleMetrics.OnConnectionClosed. It must not block; one that does not return normally is logged, and the server goes on as if it had returned. It may call Stop or Shutdown (see RequestHandler).
 
@@ -2712,10 +2721,10 @@ const (
 	// not completed, closed to make room for a newer connection (see
 	// ServerConfig.MaxClients and ServerConfig.MaxPendingPerHost).
 	RejectTLSHandshakeEvicted
-	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
+	// RejectNotAllowed is a connection the server closed before
 	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
-	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
+	// RejectPerHostLimit is a connection the server closed as
 	// soon as it was accepted, because its source (an IPv4 address or an
 	// IPv6 /64) already held ServerConfig.MaxClientsPerHost connections or,
 	// with every slot taken, its share of connections in admission
@@ -3136,6 +3145,12 @@ type Server struct {
 	// listen opens the listener of Start; nil is net.Listen. Tests replace it
 	// with an in-memory listener.
 
+	// listenPacket opens the socket of a datagram server in Start; nil is
+	// net.ListenPacket. udpConn is the socket the last Start opened.
+
+	// framesDropped counts the request frames dropped without being served
+	// (see FramesDropped).
+
 	// evictedHandshakes counts the connections closed to make room for a
 	// newer one (RejectTLSHandshakeEvicted) whose goroutine has not ended:
 	// their handshake may still be running the application's code. Guarded
@@ -3197,7 +3212,7 @@ NewServer returns a new modbus server for conf and reqHandler, or a \*Configurat
 func (ms *Server) AbandonedCallbacks() int
 ```
 
-AbandonedCallbacks returns how many of the application's callbacks are still running that a Shutdown or Stop stopped waiting for: because its context ended or ServerConfig.StopTimeout passed (since v1.31.0), or because it was called from a callback (since v1.32.0: it then leaves one connection running, see RequestHandler, "Stopping the server from a handler"). Those of a connection (its RequestHandler, ServerMetrics, Authorizer, AllowClient, a Logger entry, …) count one per connection, the delivery of the accept loop's reports (ConnectionMetrics, AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one, and the delivery of its log entries one (since v1.34.0; up to v1.33.x one goroutine delivered both). Each is taken off when it returns, also after the server was started again. No goroutine of the library runs beside them: each runs on its connection's goroutine, or on the goroutine that delivered the event. Since v1.29.0. AbandonedCallbacksTotal counts them cumulatively.
+AbandonedCallbacks returns how many of the application's callbacks are still running that a Shutdown or Stop stopped waiting for: because its context ended or ServerConfig.StopTimeout passed (since v1.31.0), or because it was called from a callback (since v1.32.0: it then leaves one connection running, see RequestHandler, "Stopping the server from a handler"). Those of a connection (its RequestHandler, ServerMetrics, Authorizer, AllowClient, a Logger entry, …) count one per connection (on a serial line, one for the line; on a datagram server, one per request being served, at most 16), the delivery of the accept loop's reports (ConnectionMetrics, AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one, and the delivery of its log entries one (since v1.34.0; up to v1.33.x one goroutine delivered both). Each is taken off when it returns, also after the server was started again. No goroutine of the library runs beside them: each runs on its connection's goroutine, or on the goroutine that delivered the event. Since v1.29.0. AbandonedCallbacksTotal counts them cumulatively.
 
 #### func (Server) AbandonedCallbacksTotal
 
@@ -3250,6 +3265,19 @@ func (ms *Server) EventsDropped() uint64
 ```
 
 EventsDropped returns how many log entries and reports the server dropped since NewServer, because a bounded queue was full while the application's code was slow, or because the run they belonged to had stopped: the reports of the accept loop beyond the 64 waiting for delivery (ConnectionMetrics.OnConnectionRejected and ServerConnectionMetrics for a refusal, AcceptErrorMetrics), its log entries beyond the 64 waiting for the Logger, and the log entries of a connection's reader beyond 256 waiting for the connection's goroutine. It is the total: the reports it counts are also counted in SecurityEventsDropped. Each loss is also logged at warning level once delivery goes on. Since v1.30.0. Since v1.34.0 a refusal's report and its log entry wait apart, each in its own queue of 64, and each one dropped counts once (up to v1.33.x they waited together, and counted once for both).
+
+#### func (Server) FramesDropped
+
+```go
+func (ms *Server) FramesDropped() uint64
+```
+
+FramesDropped returns how many request frames the server received and dropped, since NewServer, without serving them and without closing a connection for them (since v1.35.0):
+
+  - on a serial line (rtu, ascii) and on asciiovertcp, a frame whose CRC or LRC does not match, or that is malformed, too long or cut short: the server answers nothing, as a device that detects a communication error does (Modbus Application Protocol V1.1b3, 7), and reads the next frame;
+  - on a datagram server (udp, rtuoverudp), a datagram that is not one well-formed request (it is larger than the largest request, shorter than a header, its MBAP length or CRC does not match), and a request that found 16 requests already waiting for a handler.
+
+A frame that ends a connection (an MBAP header the server cannot frame, an rtuovertcp frame whose CRC does not match) is not counted here: ConnectionCloseMetrics and ProtocolViolationMetrics report it.
 
 #### func (Server) MetricsExtensions
 
@@ -3321,15 +3349,33 @@ TLSHandshakesPastDeadlineTotal returns how many TLS handshakes have run past the
 
 ```go
 type ServerConfig struct {
+	// URL selects the framing and where the server listens:
+	// tcp://host:port and tcp+tls://host:port (Modbus/TCP),
+	// rtuovertcp://host:port and asciiovertcp://host:port (RTU and ASCII
+	// frames on accepted TCP connections), udp://host:port (one Modbus/TCP
+	// request per datagram), rtuoverudp://host:port (one RTU frame per
+	// datagram), and rtu:///dev/ttyUSB0 and ascii:///dev/ttyUSB0 (a serial
+	// line). The settings that apply to each scheme are listed in API.md
+	// ("Server transports"); a datagram server refuses those that apply to
+	// connections only. udp, rtuovertcp, rtuoverudp, asciiovertcp and ascii
+	// since v1.35.0.
 	URL string
 	// Timeout is the idle timeout of a client connection: a connection on which
 	// no complete request arrives for this long, while no request is being
 	// served, is closed. It does not limit how long a handler may run. Each
 	// response is written under a deadline of its own, of the same duration.
-	// Defaults to 120 s.
+	// Defaults to 120 s on tcp, tcp+tls, rtuovertcp and asciiovertcp. On a
+	// datagram server (udp, rtuoverudp) it is only the deadline of each
+	// answer; on rtu it bounds how long the rest of a frame may take once its
+	// first byte arrived, and on ascii it is the inter-character timeout that
+	// drops a frame cut short (MODBUS over Serial Line V1.02, 2.5.2.1). Those
+	// default to 1 s.
 	Timeout time.Duration
 	// MaxClients limits the number of concurrent client connections. Defaults
-	// to 10. On tcp+tls a connection whose TLS handshake has not completed
+	// to 10. It applies to every scheme with connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp), as AllowClient, AllowClientTimeout,
+	// MaxClientsPerHost, MaxPendingPerHost, FirstRequestTimeout and
+	// FrameTimeout do; a datagram server refuses them. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
@@ -3343,7 +3389,8 @@ type ServerConfig struct {
 	// its source's share, and a replaced one counts toward that share (see
 	// MaxPendingPerHost).
 	MaxClients uint
-	// AllowClient, when set, is asked about every tcp and tcp+tls connection
+	// AllowClient, when set, is asked about every connection (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// the server admits, with the client's address: false closes it before
 	// anything is read from it, and ConnectionMetrics reports it as
 	// RejectNotAllowed. It runs on a goroutine of its own that the
@@ -3367,7 +3414,8 @@ type ServerConfig struct {
 	// tcp+tls) is closed without being served or reported again, whatever it
 	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
-	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
+	// MaxClientsPerHost, when set, limits the connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// one source holds at once, served or still in admission. A source is an
 	// IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address)
 	// or, since v1.28.0, an IPv6 /64 prefix (up to v1.27.0, every IPv6
@@ -3517,16 +3565,22 @@ type ServerConfig struct {
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
 
-	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
-	// (default 19200), data bits (default 8), parity (default even) and stop
-	// bits (default 1), its flow control and RS-485 mode, and whether the
-	// port's settings are read back after it opens. An rtu:// server is one
-	// slave on the line: it reads each request, answers those its handler
-	// answers (a handler returns ErrNoResponse for a unit it does not serve,
-	// as a slave stays silent for another slave's unit id) and answers no
-	// broadcast (unit id 0), whose writes it still serves. A callback that
-	// calls runtime.Goexit leaves its request unanswered; the server goes on
-	// serving the line from the next request.
+	// The serial line of an rtu:// or ascii:// server (rtu:///dev/ttyUSB0):
+	// its speed (default 19200), data bits, parity and stop bits, its flow
+	// control and RS-485 mode, and whether the port's settings are read back
+	// after it opens. On rtu the data bits default to 8 and the stop bits to
+	// the port's default (1); on ascii, as on the client, to 7 and to 2
+	// without parity, 1 with (the 10-bit character of MODBUS over Serial Line
+	// V1.02, 2.5.2). Parity defaults to none on both: ParityNone is its zero
+	// value. A serial server is one slave on the line: it reads each
+	// request, answers those its handler answers (a handler returns
+	// ErrNoResponse for a unit it does not serve, as a slave stays silent
+	// for another slave's unit id) and answers no broadcast (unit id 0),
+	// whose writes it still serves (2.1). A frame it cannot use (bad CRC or
+	// LRC, malformed, cut short) is dropped and counted (FramesDropped). A
+	// callback that calls runtime.Goexit leaves its request unanswered; the
+	// server goes on serving the line from the next request. The other
+	// schemes ignore these fields.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -3615,7 +3669,7 @@ type ServerConnectionMetrics interface {
 }
 ```
 
-ServerConnectionMetrics is an optional extension of ServerMetrics: the detailed lifecycle of the tcp and tcp+tls connections of a server, with their ConnectionID. A ServerConfig.Metrics that implements it is called at the same points as ConnectionMetrics.OnConnectionRejected, ConnectionLifecycleMetrics and ConnectionCloseMetrics, whether or not it implements those, which keep their signatures and are still called:
+ServerConnectionMetrics is an optional extension of ServerMetrics: the detailed lifecycle of the connections of a server (tcp, tcp+tls, rtuovertcp, asciiovertcp; a serial line or a datagram server has none), with their ConnectionID. A ServerConfig.Metrics that implements it is called at the same points as ConnectionMetrics.OnConnectionRejected, ConnectionLifecycleMetrics and ConnectionCloseMetrics, whether or not it implements those, which keep their signatures and are still called:
 
   - ServerConnectionRejected for every connection reported to OnConnectionRejected, right after it (on the connection's goroutine for RejectNotAuthorized);
   - ServerConnectionOpened for every connection reported to OnConnectionOpened (on tcp+tls, once its TLS handshake completed), right after it;
@@ -3721,7 +3775,9 @@ type ServerPDUExchange struct {
 	// example) included. It is nil when the server sends no response: a handler
 	// that returned ErrNoResponse, a request whose function code has the
 	// exception bit set (0x80-0xFF; the connection is kept), or a handler that
-	// returned ErrProtocolError, on which the server closes the connection.
+	// returned ErrProtocolError, on which the server closes the connection,
+	// and a broadcast (unit id 0) on a serial framing (rtu, ascii,
+	// rtuovertcp, rtuoverudp, asciiovertcp), which is never answered.
 	Response []byte
 	// Received is the time the server read the request from the connection,
 	// Answered the time its answer was decided, before the response is
@@ -3747,7 +3803,7 @@ type ServerPDUTap interface {
 
 ServerPDUTap is an optional callback that sees the raw PDUs of every request a server dispatches (ServerConfig.PDUTap). It is meant for audit trails and recordings of what a client asked and was answered, not for metrics.
 
-OnServerPDU is called on the connection's goroutine once for every request read from a tcp or tcp+tls connection, after its answer was decided and before the response is written, in the order of the connection's requests. ctx is the connection's context, as the handlers receive it. A response that cannot then be written closes the connection (ConnectionCloseMetrics reports CloseWriteFailed). It is not called for bytes the server cannot frame as a request (CloseMalformedFrame), nor after a Shutdown called from one of the connection's own callbacks.
+OnServerPDU is called on the connection's goroutine once for every request the server serves, on every scheme (since v1.35.0; up to v1.34.x tcp and tcp+tls only), after its answer was decided and before the response is written, in the order of the connection's requests (on a serial line, of the line's; a datagram server serves requests concurrently and reports them in the order they are served). A broadcast on a serial framing, which is not answered, is reported with a nil Response. ctx is the connection's context, as the handlers receive it. A response that cannot then be written closes the connection (ConnectionCloseMetrics reports CloseWriteFailed). It is not called for bytes the server cannot frame as a request (CloseMalformedFrame), nor after a Shutdown called from one of the connection's own callbacks.
 
 Implementations must be non-blocking and safe for concurrent use: the connections of a server call it at the same time, and a slow tap delays the connection it reports. One that does not return normally is stopped there and logged at error level with its stack, through ServerConfig.Logger; the response is sent as if it had returned.
 

@@ -172,7 +172,7 @@ type ConnectionMetrics interface {
 
 // ConnectionLifecycleMetrics is an optional extension of ServerMetrics. A
 // ServerConfig.Metrics that implements it is told when the server starts
-// serving a tcp or tcp+tls connection (on tcp+tls, once its TLS handshake has
+// serving a connection (tcp, tcp+tls, rtuovertcp, asciiovertcp; on tcp+tls, once its TLS handshake has
 // completed), with the client's address and role, and when it stops serving
 // it. Every opened connection is closed once, except one a Shutdown called
 // from one of its own callbacks stopped: no callback runs on it after that.
@@ -183,7 +183,7 @@ type ConnectionLifecycleMetrics interface {
 
 // ConnectionCloseMetrics is an optional extension of ServerMetrics. A
 // ServerConfig.Metrics that implements it is told why the server stopped
-// serving a tcp or tcp+tls connection: OnConnectionCloseReason is called once
+// serving a connection (tcp, tcp+tls, rtuovertcp, asciiovertcp): OnConnectionCloseReason is called once
 // for every connection reported to ConnectionLifecycleMetrics.OnConnectionOpened
 // (whether or not the value implements that interface), right after
 // OnConnectionClosed, with the same exception: a connection a Shutdown called
@@ -212,7 +212,10 @@ const (
 	CloseIdleTimeout
 	// CloseMalformedFrame is a connection closed because the client sent an
 	// MBAP header the server cannot frame: err is ErrInvalidMBAPLength or
-	// ErrUnknownProtocolID.
+	// ErrUnknownProtocolID. On rtuovertcp (since v1.35.0) it is an RTU frame
+	// whose CRC does not match (err is ErrBadCRC) or that is longer than the
+	// 256 bytes of an RTU frame (err matches ErrProtocolError): a TCP stream
+	// has no delimiter to find the next frame by.
 	CloseMalformedFrame
 	// CloseProtocolError is a connection closed because a request PDU was
 	// shorter or longer than the fields of its function code or than its byte
@@ -302,10 +305,10 @@ const (
 	// not completed, closed to make room for a newer connection (see
 	// ServerConfig.MaxClients and ServerConfig.MaxPendingPerHost).
 	RejectTLSHandshakeEvicted
-	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
+	// RejectNotAllowed is a connection the server closed before
 	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
-	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
+	// RejectPerHostLimit is a connection the server closed as
 	// soon as it was accepted, because its source (an IPv4 address or an
 	// IPv6 /64) already held ServerConfig.MaxClientsPerHost connections or,
 	// with every slot taken, its share of connections in admission

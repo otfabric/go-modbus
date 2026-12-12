@@ -193,8 +193,10 @@ import (
 //      once, so only the TLS handshake part of DialTimeout can be made to expire.
 //   2. Connection pooling on tcp+tls://: the client does not pool that transport
 //      (MaxConns is forced to 1), which TestE2E_Client_SingleConnectionSerialises asserts.
-//   3. rtu://, ascii://, rtuovertcp://, rtuoverudp://, asciiovertcp:// and udp://:
-//      the server only listens on tcp:// and tcp+tls://.
+//   3. rtu://, ascii://, rtuovertcp://, rtuoverudp://, asciiovertcp:// and udp://
+//      in this matrix: the scenarios here are about connections, pooling and TLS.
+//      Every function code over each of those schemes, broadcasts and the
+//      request identity are in e2e_server_transports_test.go (since v1.35.0).
 //   4. Two Modbus Role extensions in one client certificate: crypto/x509 rejects
 //      such a certificate during the handshake, before the server sees it.
 //   5. MBAP transaction ID wrap-around: it takes 65536 requests on one connection.

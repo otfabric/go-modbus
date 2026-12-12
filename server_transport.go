@@ -1131,8 +1131,8 @@ type serverTransport interface {
 // handleTransport reads requests from the transport, dispatches them to the
 // appropriate handler, and writes responses, strictly one after the other. It
 // is the serving loop for a transport that cannot be read while a response is
-// pending. TCP and TLS connections, the only ones the server accepts today, are
-// served by serveConn; the unit tests drive the dispatch logic through this loop,
+// pending. Connections (tcp, tcp+tls, rtuovertcp, asciiovertcp) are served by
+// serveConn, serial lines by serveLine and datagrams by serveDatagrams; the unit tests drive the dispatch logic through this loop,
 // which neither taps requests (ServerConfig.PDUTap) nor reports close reasons.
 func (ms *Server) handleTransport(connCtx context.Context, t serverTransport, clientAddr string, clientRole string) {
 	var seq uint64

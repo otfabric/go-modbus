@@ -15,15 +15,19 @@ application provides the optional handler · **no** not implemented.
 |------|--------|--------|
 | Modbus TCP (MBAP), IPv4 and IPv6 | yes | yes |
 | Modbus over TLS (MBAPS), role from the client certificate | yes | yes |
-| Modbus RTU, Modbus ASCII (serial line) | yes | no |
-| RTU over TCP, RTU over UDP, ASCII over TCP, Modbus UDP | yes | no |
+| Modbus RTU, Modbus ASCII (serial line) | yes | yes (ASCII since v1.35.0) |
+| RTU over TCP, RTU over UDP, ASCII over TCP, Modbus UDP | yes | yes (since v1.35.0) |
 
 The interop suite covers Modbus TCP in both directions. It also covers the
 client over Modbus UDP (against j2mod and modbus4j) and over RTU over TCP
 (against j2mod, jsmodbus, modbus-esp8266 and modbus4j); those are the
-references that declare the transport. The server has Modbus TCP only.
-Modbus over TLS, RTU and ASCII on a serial line, RTU over UDP and ASCII
-over TCP are covered by this repository's own tests only.
+references that declare the transport. The server is verified against
+independent clients on Modbus TCP only: its RTU and ASCII serial servers and
+its Modbus UDP, RTU over TCP, RTU over UDP and ASCII over TCP servers (since
+v1.35.0) are not verified against any independent stack. Modbus over TLS,
+RTU and ASCII on a serial line, RTU over UDP and ASCII over TCP, and every
+server framing but Modbus TCP are covered by this repository's own tests
+only.
 
 ## Function codes
 

@@ -6,8 +6,22 @@ What it implements, function by function, is in
 
 ## Scope not implemented
 
-- **Server transports.** The server listens on Modbus TCP and TLS only. RTU,
-  ASCII, UDP and the tunnelled serial framings are client-only.
+- **Server transports.** Since v1.35.0 the server serves every scheme the
+  client has: Modbus TCP, TLS and UDP, RTU and ASCII on a serial line, and RTU
+  and ASCII frames over TCP and UDP (`asciioverudp` exists on neither side).
+  No specification defines MBAP over UDP or RTU or ASCII frames over TCP or
+  UDP: those servers follow this library's client framing
+  ([API.md](API.md#311-server-transports)).
+- **UDP servers admit no source.** A `udp` or `rtuoverudp` server cannot tell
+  a spoofed source address from a real one, so it keeps no per-source limit,
+  and its answers (up to about 21 times the size of a request) can be sent to
+  a forged source. It is for trusted networks; `ServerConfig.Authorizer` can
+  refuse requests by `ClientAddr`, but not stop a request from being read.
+- **RTU over TCP cannot resynchronise.** An `rtuovertcp` frame whose CRC does
+  not match closes the connection, as there is no silence on a stream to find
+  the next frame by. A Return Query Data request (or a function code the
+  server does not frame) ends at the first length whose CRC matches, which
+  data that contains its own CRC can end early (1 in 65536 per length tried).
 - **Vendor and user-defined function codes.** The client has no call that
   sends an arbitrary PDU, and the server answers them with exception 1
   (illegal function).
@@ -28,11 +42,12 @@ What it implements, function by function, is in
   [INTEROPERABILITY.md](INTEROPERABILITY.md).
 - Both directions on Modbus TCP. The client only on Modbus UDP (j2mod,
   modbus4j) and RTU over TCP (j2mod, jsmodbus, modbus-esp8266, modbus4j):
-  the server has Modbus TCP, TLS and RTU on a serial line, and serves no
-  RTU over TCP or UDP and no ASCII.
-- TLS, RTU and ASCII on a serial line (the RTU server too), RTU over UDP and
-  ASCII over TCP are covered by this repository's own tests, not by an
-  independent implementation in this repository's CI.
+  the servers of `udp`, `rtuovertcp`, `rtuoverudp`, `asciiovertcp` and
+  `ascii` (since v1.35.0) are not verified against an independent client.
+- TLS, RTU and ASCII on a serial line (the RTU and ASCII servers too), RTU
+  over UDP and ASCII over TCP (both directions), and the UDP and RTU over TCP
+  servers are covered by this repository's own tests, against its own
+  client, not by an independent implementation in this repository's CI.
 - No pinned reference server serves FC12, so the client's check of its byte
   count (at most 70) is covered by this repository's tests only. That the
   server closes the connection after it answers a PDU length error with

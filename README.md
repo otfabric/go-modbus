@@ -197,7 +197,7 @@ The library is organized into five distinct API tiers, from lowest to highest le
 | **1. Raw Modbus** | `modbus` | Direct function-code methods (`ReadCoils`, `WriteRegisters`, …) returning native Go types. Full control over unit IDs, addresses, and quantities. | Integrators who know their device's register map |
 | **2. Typed Codec** | `modbus/codec` | Layout-aware encode/decode of multi-register values (`Uint32Codec`, `Float64Codec`, `AsciiCodec`, time codecs, …). Compile-time generics and runtime codec support for descriptor-driven workflows. | Applications that need typed register access |
 | **3. SunSpec** | `modbus/sunspec` | SunSpec marker detection, model-chain enumeration, and device fingerprinting. Transport-level only — no point/schema decoding. | Solar/energy system integrators |
-| **4. Server** | `modbus` | `RequestHandler`-based Modbus TCP/TLS server with per-connection contexts, recovery of handlers that do not return normally, optional `MaskWriteHandler`, `ReadWriteHandler`, and `DeviceIdentificationHandler` interfaces for FC22/FC23/FC43. | Simulating or embedding Modbus devices |
+| **4. Server** | `modbus` | `RequestHandler`-based Modbus server on every transport with per-connection contexts, recovery of handlers that do not return normally, optional `MaskWriteHandler`, `ReadWriteHandler`, and `DeviceIdentificationHandler` interfaces for FC22/FC23/FC43. | Simulating or embedding Modbus devices |
 | **5. CLI** | `cmd/modbus-cli` | Command-line client for read/write, scanning, pinging, and codec probing. Supports `--json` for structured output. | Operators and CI/CD pipelines |
 
 Each tier builds on the one below. For example, the Codec API uses the Raw Modbus API
@@ -215,12 +215,12 @@ or `ServerConfig.URL`.
 |---|---|:---:|:---:|
 | `tcp://<host:port>` | Modbus TCP (MBAP) | ✓ | ✓ |
 | `tcp+tls://<host:port>` | Modbus TCP over TLS (MBAPS / Modbus Security) | ✓ | ✓ |
-| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | — |
+| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | ✓ |
 | `rtu://<device>` | Modbus RTU over serial (RS-232 / RS-485) | ✓ | ✓ |
-| `rtuovertcp://<host:port>` | Modbus RTU framing tunnelled over TCP | ✓ | — |
-| `rtuoverudp://<host:port>` | Modbus RTU framing tunnelled over UDP | ✓ | — |
-| `ascii://<device>` | Modbus ASCII over serial (RS-232 / RS-485) | ✓ | — |
-| `asciiovertcp://<host:port>` | Modbus ASCII framing tunnelled over TCP | ✓ | — |
+| `rtuovertcp://<host:port>` | Modbus RTU framing tunnelled over TCP | ✓ | ✓ |
+| `rtuoverudp://<host:port>` | Modbus RTU framing tunnelled over UDP | ✓ | ✓ |
+| `ascii://<device>` | Modbus ASCII over serial (RS-232 / RS-485) | ✓ | ✓ |
+| `asciiovertcp://<host:port>` | Modbus ASCII framing tunnelled over TCP | ✓ | ✓ |
 
 > **Note:** UDP transports are not part of the official Modbus specification. Both
 > MBAP-over-UDP (`udp://`) and RTU-over-UDP (`rtuoverudp://`) are provided because
@@ -230,6 +230,11 @@ or `ServerConfig.URL`.
 > each request/response maps to a single datagram with no loss, reordering, or
 > multiplexing. It is not recommended for high-reliability production use unless
 > specifically validated against the target device(s).
+>
+> The server serves every scheme (UDP, ASCII and the tunnelled framings since
+> v1.35.0). A UDP server answers whatever source a datagram names; serve it on
+> a trusted network only ([SECURITY.md](SECURITY.md)). The settings each server
+> scheme takes are in [API.md § 3.1.1](API.md#311-server-transports).
 >
 > Standard ports: use `modbus.PortModbusTCP` (502) or `modbus.PortModbusTLS` (802) in URLs or docs; RTU over TCP has no standard port.
 
@@ -714,11 +719,11 @@ Create a client with a `tcp://`, `rtu://` or other transport URL, call `Open()`,
 
 ### Does go-modbus support Modbus TCP, RTU, ASCII and TLS?
 
-Yes. Modbus TCP, serial RTU and ASCII (RS-232/RS-485), Modbus TCP over TLS (MBAPS), UDP, RTU-over-TCP, RTU-over-UDP and ASCII-over-TCP are supported by the client. The server supports TCP, TLS and RTU on a serial line (one slave on the line). See [Transport modes](#transport-modes).
+Yes. Modbus TCP, serial RTU and ASCII (RS-232/RS-485), Modbus TCP over TLS (MBAPS), UDP, RTU-over-TCP, RTU-over-UDP and ASCII-over-TCP are supported by the client and, since v1.35.0, by the server (on a serial line as one slave on the line). The server framings other than TCP, TLS and RTU on a serial line are tested against this library's own client only. See [Transport modes](#transport-modes).
 
 ### Can I run a Modbus server in Go for testing or simulation?
 
-Yes. Implement the `RequestHandler` interface and start a TCP or TLS server. Runnable samples are in [Examples](#examples).
+Yes. Implement the `RequestHandler` interface and start a server on any of the transports, for example `tcp://127.0.0.1:0`, or `udp://`, `rtuovertcp://` and `asciiovertcp://` to simulate a gateway. Runnable samples are in [Examples](#examples).
 
 ### How do I handle byte order and word order (endianness)?
 

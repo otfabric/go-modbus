@@ -30,10 +30,10 @@ Security fixes: see [SECURITY.md](../SECURITY.md).
 | Modbus TCP (MBAP), IPv4 and IPv6 | ✅ | ✅ | ✅ e2e, chaos, stress | libmodbus, PyModbus, digitalpetri/modbus, NModbus, tokio-modbus, j2mod, jsmodbus, modbus-esp8266 (client and server); modbus4j |
 | Modbus over TLS (MBAPS) | ✅ | ✅ | ✅ e2e | none |
 | Modbus RTU | ✅ | ✅ one slave on a serial line | ✅ pseudo-terminal; server on an in-memory line | none |
-| Modbus ASCII | ✅ | — | ✅ pseudo-terminal | none |
-| RTU over TCP | ✅ | — | ✅ | client: j2mod, jsmodbus, modbus-esp8266; modbus4j |
-| Modbus UDP | ✅ | — | ✅ | client: j2mod; modbus4j |
-| RTU over UDP, ASCII over TCP | ✅ | — | ✅ | none |
+| Modbus ASCII | ✅ | ✅ one slave on a serial line (since v1.35.0) | ✅ pseudo-terminal; server on an in-memory line | none |
+| RTU over TCP | ✅ | ✅ since v1.35.0 | ✅ e2e | client: j2mod, jsmodbus, modbus-esp8266; modbus4j. Server: none |
+| Modbus UDP | ✅ | ✅ since v1.35.0 | ✅ e2e | client: j2mod; modbus4j. Server: none |
+| RTU over UDP, ASCII over TCP | ✅ | ✅ since v1.35.0 | ✅ e2e | none |
 | Standard function codes | ✅ | ◐ the optional ones need a handler | ✅ e2e | Modbus TCP, per stack in [INTEROPERABILITY.md](../INTEROPERABILITY.md#verification-status) |
 | Vendor and user-defined function codes | — | — | n/a | n/a |
 | FC43 sub-type 13 (CANopen general reference) | — | — | n/a | n/a |

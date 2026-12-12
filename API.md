@@ -50,13 +50,13 @@ transport type and the address using the `<scheme>://<address>` format.
 | Scheme | Transport | Client | Server |
 |---|---|---|---|
 | `rtu://<device>` | Modbus RTU over serial | ✓ | ✓ |
-| `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | — |
-| `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | — |
-| `ascii://<device>` | Modbus ASCII over serial | ✓ | — |
-| `asciiovertcp://<host:port>` | Modbus ASCII framing over TCP | ✓ | — |
+| `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | ✓ (since v1.35.0) |
+| `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | ✓ (since v1.35.0) |
+| `ascii://<device>` | Modbus ASCII over serial | ✓ | ✓ (since v1.35.0) |
+| `asciiovertcp://<host:port>` | Modbus ASCII framing over TCP | ✓ | ✓ (since v1.35.0) |
 | `tcp://<host:port>` | Modbus TCP (MBAP) | ✓ | ✓ |
 | `tcp+tls://<host:port>` | Modbus TCP over TLS (MBAPS) | ✓ | ✓ |
-| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | — |
+| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | ✓ (since v1.35.0) |
 
 **Standard ports:** `PortModbusTCP` (502) and `PortModbusTLS` (802) are package constants for use in URLs or documentation. Modbus RTU over TCP has no standard port.
 
@@ -1330,8 +1330,11 @@ is offered for Restart Communications Option (0x0001) or Change ASCII Input Deli
 
 ```go
 type ServerConfig struct {
-    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802",
-    // or the serial port an rtu:// server is a slave on: "rtu:///dev/ttyUSB0"
+    // URL defines the framing and where to listen. e.g. "tcp://[::]:502",
+    // "tcp+tls://[::]:802", "udp://[::]:502", "rtuovertcp://[::]:5020",
+    // "rtuoverudp://[::]:5020", "asciiovertcp://[::]:5021", or the serial
+    // port an rtu:// or ascii:// server is a slave on: "rtu:///dev/ttyUSB0".
+    // See § 3.1.1 for the settings each scheme takes.
     URL string
 
     // Timeout is the idle session timeout: a connection on which no complete
@@ -1339,7 +1342,9 @@ type ServerConfig struct {
     // It does not limit how long a handler may run. Each response is written
     // under a separate deadline of the same duration; a response that cannot
     // be written in full by then (a client that does not read) closes the
-    // connection. Default: 120 s.
+    // connection. Default: 120 s. On udp and rtuoverudp only the deadline of
+    // each answer, on rtu and ascii the frame and inter-character timeout
+    // (see § 3.1.1); default 1 s there.
     Timeout time.Duration
 
     // MaxClients limits concurrent client connections. Default: 10. On
@@ -1525,7 +1530,7 @@ const UnlimitedPendingPerHost = ^uint(0)
 ```
 
 **An `rtu://` server** is one slave on a serial line. `Speed` (default 19200),
-`DataBits` (default 8), `Parity` (default even), `StopBits` (default 1),
+`DataBits` (default 8), `Parity` (default none, the zero value of `Parity`), `StopBits` (default: the port's, 1),
 `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings` set its port as
 the client's fields of the same names do; `Timeout` (default 1 s) bounds how
 long the rest of a frame may take once its first byte arrived. The server reads
@@ -1544,7 +1549,91 @@ ends at the line's silence (Modbus Application Protocol V1.1b3 section
 request the master sends once `Start` returned is served. A callback that calls
 `runtime.Goexit` leaves its request unanswered and is reported to
 `ServerMetrics.OnError` as `ErrCallbackExited`; the server goes on serving the
-line from the next request.
+line from the next request. Since v1.35.0 it calls `PDUTap` (a broadcast with a
+nil `Response`), reports a per-`Start` `ConnectionID` (0 up to v1.34.x), counts
+dropped frames in `FramesDropped`, and a `Stop` or `Shutdown` called from one of
+its callbacks returns at once (up to v1.34.x it waited `StopTimeout`).
+
+#### 3.1.1 Server transports
+
+Every scheme serves the same `RequestHandler`, `Authorizer`, `Metrics` (its
+extensions included), `PDUTap` and `Logger`; the request identity
+(`ConnectionID`, `RequestSeq`), the callback guards (a panic answers Server
+Device Failure, `runtime.Goexit` leaves the request unanswered and is reported
+as `ErrCallbackExited`) and `Stop`/`Shutdown`/`StopTimeout` behave alike. What
+differs is the framing, what a connection-less server can take, and which
+frames are answered.
+
+| Scheme | Framing | Connection settings¹ | TLS settings | Serial settings | Broadcast (unit 0) | Frame it cannot use |
+|---|---|---|---|---|---|---|
+| `tcp`, `tcp+tls` | MBAP on each accepted connection | apply | `tcp+tls` only | ignored | served and answered | connection closed (`CloseMalformedFrame`) |
+| `rtuovertcp` | RTU frame (CRC) on each accepted connection | apply | refused² | ignored | served, not answered | connection closed (`CloseMalformedFrame`) |
+| `asciiovertcp` | ASCII frame (LRC) on each accepted connection | apply | refused² | ignored | served, not answered | dropped and counted, connection kept |
+| `udp` | one MBAP request per datagram | refused | refused | ignored | served and answered | dropped and counted |
+| `rtuoverudp` | one RTU frame per datagram | refused | refused | ignored | served, not answered | dropped and counted |
+| `rtu` | RTU on a serial line | ignored | refused² | apply | served, not answered | dropped and counted |
+| `ascii` | ASCII on a serial line | ignored | refused² | apply | served, not answered | dropped and counted |
+
+¹ `MaxClients`, `MaxClientsPerHost`, `MaxPendingPerHost`, `AllowClient`,
+`AllowClientTimeout`, `FirstRequestTimeout`, `FrameTimeout`. ² `ConnectionAuthorizer`
+and `ConfigureTLS` are configuration errors; `TLSServerCert`, `TLSClientCAs` and
+`TLSHandshakeTimeout` are ignored, as on `tcp`. "Refused" means `NewServer`
+returns a `*ConfigurationError` naming the field.
+
+A broadcast is not answered on the serial framings because a serial line
+defines it so (MODBUS over Serial Line V1.02 section 2.1); its writes are still
+served. `udp` and `tcp` give unit id 0 no such meaning. A frame whose CRC or
+LRC does not match is not answered, as a device that detects a communication
+error does not answer (Modbus Application Protocol V1.1b3 section 7).
+
+No specification defines MBAP over UDP or RTU or ASCII frames over TCP or UDP;
+these servers read exactly what this library's client of the same scheme
+writes:
+
+- **`udp`, `rtuoverudp`**: one request per datagram, answered to the datagram's
+  source. A datagram larger than the largest request (260 bytes MBAP, 256 RTU),
+  shorter than a header, whose MBAP length is not the rest of the datagram,
+  whose protocol ID is not 0 or whose CRC does not match is dropped, counted in
+  `FramesDropped` and logged, never answered. One goroutine reads the socket
+  and runs no application code; 16 workers serve the requests, with at most 16
+  more waiting: a request beyond them is dropped and counted. `Timeout`
+  (default 1 s) is the deadline of each answer. `Addr` returns the socket's
+  address. The server has no connections: every request of a `Start` shares
+  one `ConnectionID`, `ClientAddr` is the datagram's source, and
+  `ConnectionMetrics`, `ConnectionLifecycleMetrics`, `ConnectionCloseMetrics`
+  and `CloseConnection` see nothing of it.
+- **`rtuovertcp`**: a request ends where the length its function code and byte
+  count give says. A request whose length its frame does not give (Return
+  Query Data, FC08 sub-function 00 00, whose data is any N x 2 bytes, Modbus
+  Application Protocol V1.1b3 section 6.8.1; a function code the server does not
+  frame) ends at the first length, up to 256 bytes, at which the CRC matches:
+  data whose own last two bytes happen to be its CRC (a chance of 1 in 65536
+  for each length tried) ends the request early. The server never reads past
+  a well-formed frame, so pipelined requests are each answered in order. A
+  frame whose CRC does not match, or that reaches 256 bytes without one,
+  closes the connection: a TCP stream has no silence to find the next frame
+  by. It is reported as `CloseMalformedFrame` and to
+  `ProtocolViolationMetrics`.
+- **`asciiovertcp`**, **`ascii`**: a frame starts at `:` (a second `:` restarts
+  it) and ends at CR LF (MODBUS over Serial Line V1.02 section 2.5.2.1); bytes
+  outside a frame are skipped. A frame whose LRC does not match, that is
+  malformed or longer than 513 characters is dropped and counted, and the next
+  frame is read. On `ascii`, `Timeout` (default 1 s) is the inter-character
+  timeout: a frame with a longer gap is dropped. `ascii` takes the serial
+  settings of `rtu` with the client's defaults: `DataBits` 7, `StopBits` 2
+  without parity and 1 with it (section 2.5.2).
+- **`rtuovertcp`, `asciiovertcp`** take the defaults and the connection
+  settings of `tcp` (`Timeout` 120 s, `MaxClients` 10).
+
+**UDP and spoofing.** The source address of a datagram is not authenticated:
+a `udp` or `rtuoverudp` server admits no source and keeps no per-source state,
+because a spoofed source would take another's share. A request of 12 bytes can
+draw an answer of up to 260 (about 21 times as many bytes) to whatever source
+it names, so a reachable UDP server can be used to amplify traffic towards
+a third party. Choosing the scheme is the explicit choice of an unauthenticated
+transport, as `tcp://` is. Serve it on a trusted network only, behind a
+firewall that drops datagrams from elsewhere, and use `Authorizer` (which sees
+`ClientAddr`) to refuse requests; see [SECURITY.md](SECURITY.md).
 
 ### 3.2 Lifecycle
 
@@ -1569,6 +1658,7 @@ func (ms *Server) DecisionStats() ServerDecisionStats               // since v1.
 func (ms *Server) TLSHandshakesPastDeadline() int                   // since v1.33.0
 func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64           // since v1.33.0
 func (ms *Server) AbandonedCloses() uint64                          // since v1.33.0
+func (ms *Server) FramesDropped() uint64                            // since v1.35.0
 ```
 
 `NewServer` validates the configuration and handler (handler must be non-nil).
@@ -1594,6 +1684,11 @@ accept loop's reports and its log entries wait apart, 64 each, and
 `SecurityEventsDropped` counts the reports dropped (refusals of the accept
 loop, failed accepts), which `EventsDropped` includes
 ([OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity-since-v1340)).
+`FramesDropped` (since v1.35.0) counts the frames the server dropped without
+answering and without closing a connection: on `rtu`, `ascii` and
+`asciiovertcp` a frame whose CRC or LRC does not match or that is malformed,
+too long or cut short; on `udp` and `rtuoverudp` a datagram that is not one
+well-formed request and a request beyond the bounded queue (§ 3.1.1).
 `TLSHandshakesPastDeadline` counts the TLS handshakes still running more than
 `TLSHandshakeTimeout` plus 100 ms after they began, which only the
 application's code (a verification callback of `ConfigureTLS`, the key of

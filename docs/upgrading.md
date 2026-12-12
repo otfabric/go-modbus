@@ -2,6 +2,17 @@
 
 Behaviour changes that a minor release makes, and what an application does about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.35.0: the `rtu://` server reports like the others
+
+What changed, on `rtu://` servers only (the other new server schemes are new):
+
+- `ServerConfig.PDUTap` is called for every request the server serves (up to v1.34.x it was not called on `rtu`), a broadcast with a nil `Response`.
+- The requests of one `Start` carry a `ConnectionID` of their own in `ServerPDUExchange`, `AuthorizationRequest`, `ProtocolViolation` and the handler's request (up to v1.34.x 0).
+- A frame dropped for a bad CRC (and the other frames the line drops) is counted in the new `Server.FramesDropped`, and still logged.
+- A `Stop` or `Shutdown` called from one of the server's callbacks returns at once, as on `tcp`; up to v1.34.x it waited for `StopTimeout` (10 s by default) and then returned an error matching `context.DeadlineExceeded`.
+
+What to do: nothing, unless an application treated `ConnectionID` 0 as "the serial line" (compare `ClientAddr`, the device path, instead), or set no `PDUTap` expecting `rtu` to skip it.
+
 ## v1.34.0: security reports have capacity of their own
 
 What changed (otfabric/engineering OBS-R03):

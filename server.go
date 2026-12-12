@@ -66,15 +66,33 @@ func (f ClientFilterFunc) AllowClient(remote net.Addr) bool { return f(remote) }
 
 // Server configuration object.
 type ServerConfig struct {
+	// URL selects the framing and where the server listens:
+	// tcp://host:port and tcp+tls://host:port (Modbus/TCP),
+	// rtuovertcp://host:port and asciiovertcp://host:port (RTU and ASCII
+	// frames on accepted TCP connections), udp://host:port (one Modbus/TCP
+	// request per datagram), rtuoverudp://host:port (one RTU frame per
+	// datagram), and rtu:///dev/ttyUSB0 and ascii:///dev/ttyUSB0 (a serial
+	// line). The settings that apply to each scheme are listed in API.md
+	// ("Server transports"); a datagram server refuses those that apply to
+	// connections only. udp, rtuovertcp, rtuoverudp, asciiovertcp and ascii
+	// since v1.35.0.
 	URL string
 	// Timeout is the idle timeout of a client connection: a connection on which
 	// no complete request arrives for this long, while no request is being
 	// served, is closed. It does not limit how long a handler may run. Each
 	// response is written under a deadline of its own, of the same duration.
-	// Defaults to 120 s.
+	// Defaults to 120 s on tcp, tcp+tls, rtuovertcp and asciiovertcp. On a
+	// datagram server (udp, rtuoverudp) it is only the deadline of each
+	// answer; on rtu it bounds how long the rest of a frame may take once its
+	// first byte arrived, and on ascii it is the inter-character timeout that
+	// drops a frame cut short (MODBUS over Serial Line V1.02, 2.5.2.1). Those
+	// default to 1 s.
 	Timeout time.Duration
 	// MaxClients limits the number of concurrent client connections. Defaults
-	// to 10. On tcp+tls a connection whose TLS handshake has not completed
+	// to 10. It applies to every scheme with connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp), as AllowClient, AllowClientTimeout,
+	// MaxClientsPerHost, MaxPendingPerHost, FirstRequestTimeout and
+	// FrameTimeout do; a datagram server refuses them. On tcp+tls a connection whose TLS handshake has not completed
 	// counts too, but when every slot is taken a new connection replaces the
 	// oldest one still handshaking (see TLSHandshakeTimeout): a connection
 	// that completed its handshake is never closed to make room. The
@@ -88,7 +106,8 @@ type ServerConfig struct {
 	// its source's share, and a replaced one counts toward that share (see
 	// MaxPendingPerHost).
 	MaxClients uint
-	// AllowClient, when set, is asked about every tcp and tcp+tls connection
+	// AllowClient, when set, is asked about every connection (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// the server admits, with the client's address: false closes it before
 	// anything is read from it, and ConnectionMetrics reports it as
 	// RejectNotAllowed. It runs on a goroutine of its own that the
@@ -112,7 +131,8 @@ type ServerConfig struct {
 	// tcp+tls) is closed without being served or reported again, whatever it
 	// answers. A function serves as one through ClientFilterFunc.
 	AllowClient ClientFilter
-	// MaxClientsPerHost, when set, limits the tcp and tcp+tls connections
+	// MaxClientsPerHost, when set, limits the connections (tcp, tcp+tls,
+	// rtuovertcp, asciiovertcp)
 	// one source holds at once, served or still in admission. A source is an
 	// IPv4 address (an IPv4-mapped IPv6 address counts as the IPv4 address)
 	// or, since v1.28.0, an IPv6 /64 prefix (up to v1.27.0, every IPv6
@@ -262,16 +282,22 @@ type ServerConfig struct {
 	// ServerPDUTap). Nil (the default) disables it; nothing is copied then.
 	PDUTap ServerPDUTap
 
-	// The serial line of an rtu:// server (rtu:///dev/ttyUSB0): its speed
-	// (default 19200), data bits (default 8), parity (default even) and stop
-	// bits (default 1), its flow control and RS-485 mode, and whether the
-	// port's settings are read back after it opens. An rtu:// server is one
-	// slave on the line: it reads each request, answers those its handler
-	// answers (a handler returns ErrNoResponse for a unit it does not serve,
-	// as a slave stays silent for another slave's unit id) and answers no
-	// broadcast (unit id 0), whose writes it still serves. A callback that
-	// calls runtime.Goexit leaves its request unanswered; the server goes on
-	// serving the line from the next request.
+	// The serial line of an rtu:// or ascii:// server (rtu:///dev/ttyUSB0):
+	// its speed (default 19200), data bits, parity and stop bits, its flow
+	// control and RS-485 mode, and whether the port's settings are read back
+	// after it opens. On rtu the data bits default to 8 and the stop bits to
+	// the port's default (1); on ascii, as on the client, to 7 and to 2
+	// without parity, 1 with (the 10-bit character of MODBUS over Serial Line
+	// V1.02, 2.5.2). Parity defaults to none on both: ParityNone is its zero
+	// value. A serial server is one slave on the line: it reads each
+	// request, answers those its handler answers (a handler returns
+	// ErrNoResponse for a unit it does not serve, as a slave stays silent
+	// for another slave's unit id) and answers no broadcast (unit id 0),
+	// whose writes it still serves (2.1). A frame it cannot use (bad CRC or
+	// LRC, malformed, cut short) is dropped and counted (FramesDropped). A
+	// callback that calls runtime.Goexit leaves its request unanswered; the
+	// server goes on serving the line from the next request. The other
+	// schemes ignore these fields.
 	Speed                uint
 	DataBits             uint
 	Parity               Parity
@@ -1221,7 +1247,9 @@ func (ms *Server) SecurityEventsDropped() uint64 {
 // because it was called from a callback (since v1.32.0: it then leaves one
 // connection running, see RequestHandler, "Stopping the server from a
 // handler"). Those of a connection (its RequestHandler, ServerMetrics,
-// Authorizer, AllowClient, a Logger entry, …) count one per connection, the
+// Authorizer, AllowClient, a Logger entry, …) count one per connection (on
+// a serial line, one for the line; on a datagram server, one per request
+// being served, at most 16), the
 // delivery of the accept loop's reports (ConnectionMetrics,
 // AcceptErrorMetrics, ServerConnectionMetrics for a refusal) one, and the
 // delivery of its log entries one (since v1.34.0; up to v1.33.x one goroutine
@@ -1367,7 +1395,7 @@ func (ms *Server) Addr() net.Addr {
 //   - on a datagram server (udp, rtuoverudp), a datagram that is not one
 //     well-formed request (it is larger than the largest request, shorter
 //     than a header, its MBAP length or CRC does not match), and a request
-//     that found datagramQueue requests waiting for a handler.
+//     that found 16 requests already waiting for a handler.
 //
 // A frame that ends a connection (an MBAP header the server cannot frame,
 // an rtuovertcp frame whose CRC does not match) is not counted here:

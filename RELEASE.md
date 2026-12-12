@@ -1,5 +1,39 @@
 # go-modbus Releases
 
+## v1.35.0
+
+**Date:** 2026-12-12
+**Previous release:** v1.34.1
+
+Minor release: the server serves every framing the client has (#109). Beside `tcp`, `tcp+tls` and `rtu`, `NewServer` takes `udp://` (one Modbus/TCP request per datagram), `ascii://` (one slave on a serial line), `rtuovertcp://` and `asciiovertcp://` (RTU and ASCII frames on accepted TCP connections) and `rtuoverudp://` (one RTU frame per datagram). The handler, `Authorizer`, metrics, `PDUTap` and the lifecycle are the same on each. No specification defines MBAP over UDP or RTU or ASCII frames over TCP or UDP: those servers read what this library's client writes. The new server framings are tested against this library's client only, not against an independent stack. Nothing changes on the wire of the client or of the `tcp` and `tcp+tls` servers.
+
+### Added
+
+- `udp://` server: each datagram is one request, answered to its source. A datagram larger than the largest request, shorter than a header, whose MBAP length is not the rest of the datagram or whose protocol ID is not 0 is dropped and counted, never answered. One goroutine reads the socket and runs no application code; 16 workers serve the requests, with 16 more waiting, beyond which a request is dropped and counted. The source address of a datagram is not authenticated, so the server admits no source and keeps no per-source state; `MaxClients`, `MaxClientsPerHost`, `MaxPendingPerHost`, `AllowClient`, `AllowClientTimeout`, `FirstRequestTimeout`, `FrameTimeout`, the TLS fields and `ConnectionAuthorizer`/`ConfigureTLS` are configuration errors. `Timeout` (default 1 s) is the deadline of each answer. A UDP server can amplify traffic to a forged source (an answer is up to about 21 times its request): SECURITY.md says how to deploy it.
+- `rtuoverudp://` server: the same, with one RTU frame per datagram (a bad CRC drops it), and no answer to a broadcast (unit id 0).
+- `rtuovertcp://` server: RTU frames on each accepted connection, with the defaults, limits and admission of `tcp`. A request ends at the length its function code and byte count give; a Return Query Data request (FC08 sub-function 00 00, any N x 2 bytes, Modbus Application Protocol V1.1b3 section 6.8.1) or a function code the server does not frame ends at the first length, up to 256 bytes, at which the CRC matches. A frame whose CRC does not match closes the connection (`CloseMalformedFrame`, and `ProtocolViolationMetrics` with the unit id and function code), as a stream has no silence to resynchronise on. Broadcasts are served and not answered (MODBUS over Serial Line V1.02 section 2.1).
+- `asciiovertcp://` server: ASCII frames (`:` … CR LF, section 2.5.2.1) on each accepted connection, with the defaults, limits and admission of `tcp`. A frame with a bad LRC, malformed or too long is dropped and counted, and the connection kept. Broadcasts are not answered.
+- `ascii://` server: one slave on a serial line, with the serial settings of `rtu` and the client's ASCII defaults (7 data bits, 2 stop bits without parity, 1 with); `Timeout` (default 1 s) is the inter-character timeout. Frames it cannot use are dropped and counted; broadcasts are not answered.
+- `Server.FramesDropped`: the frames a server dropped without answering them and without closing a connection (bad CRC or LRC, malformed, too long or cut short frames on `rtu`, `ascii` and `asciiovertcp`; malformed or oversized datagrams and requests beyond the queue on `udp` and `rtuoverudp`).
+- API.md § 3.1.1 "Server transports": the framing, settings, broadcast rule and handling of bad frames of each scheme.
+
+### Changed
+
+- `rtu://` server: `ServerConfig.PDUTap` is now called for its requests (a broadcast with a nil `Response`), its requests carry a `ConnectionID` per `Start` (was 0), and the frames it drops are counted in `FramesDropped`. See [docs/upgrading.md](docs/upgrading.md).
+- `ProtocolViolationMetrics`, `ServerPDUTap`, `ConnectionCloseMetrics` (`CloseMalformedFrame`), `ConnectionID` and the `ServerConfig` field docs describe each scheme; the doc of `ServerConfig.Parity` now says what the `rtu` server does: no parity by default (the doc said even; `ParityNone` is the zero value, and the behaviour is unchanged).
+
+### Fixed
+
+- A `Stop` or `Shutdown` called from a callback of an `rtu://` server (its handler, `ServerMetrics`, the `Logger`) waited for `StopTimeout` and returned an error matching `context.DeadlineExceeded`, because the serial line's goroutine was counted twice. It now returns at once, as on `tcp`.
+
+### Tests
+
+- `e2e_server_transports_test.go`: every client function over `udp`, `rtuovertcp`, `rtuoverudp` and `asciiovertcp` on loopback and over `rtu` and `ascii` on an in-memory serial line, with the request identity, `PDUTap`, `ServerMetrics` and broadcasts on each.
+- `server_transports_test.go`: configuration refused per scheme and defaults; malformed, oversized and short datagrams; bad CRC and LRC per framing; pipelined requests with Return Query Data; the bounded datagram queue; callbacks that exit or panic; `Stop` from a handler on each new scheme; concurrent `Stop` calls, the port released by `Stop`, and goroutine leaks; socket faults.
+- `internal/transport/server_readers_test.go`: the readers of each framing. New fuzz targets `FuzzHostileRTUStreamRequest`, `FuzzHostileASCIIRequest` and `FuzzHostileDatagramRequest`, with seed corpora, in `make fuzz`.
+
+---
+
 ## v1.34.1
 
 **Date:** 2026-12-12

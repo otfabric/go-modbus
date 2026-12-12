@@ -82,13 +82,37 @@ The server is split the same way:
 | File | Concern |
 |---|---|
 | `server.go` | Struct, config, lifecycle, the handler interfaces for the data model and FC07/0B/0C |
-| `server_transport.go` | Per-connection loop, dispatch by function code, exceptions, metrics |
+| `server_transport.go` | Accept loop, admission, per-connection loop (`serveConn`), dispatch by function code, exceptions, metrics |
+| `tcp_transport.go` | The framing of a connection by scheme (`newServerStream`): MBAP, RTU or ASCII |
+| `server_line.go` | The serving loop of a serial line (`rtu`, `ascii`) |
+| `server_datagram.go` | The reader and bounded workers of a datagram server (`udp`, `rtuoverudp`) |
 | `server_bits.go`, `server_registers.go` | FC01–06, FC15/16, FC22/23 |
 | `server_device_id.go` | Device identification (FC43) |
 | `server_functions.go` | FC08, FC17, FC20/21 and FC24 |
 
 Every function code the client implements has a server handler; the e2e suite
-enforces it (`TestE2E_EveryClientFunctionIsServed`).
+enforces it (`TestE2E_EveryClientFunctionIsServed`, and on every other scheme
+`TestE2E_ServerTransports_EveryClientFunction`).
+
+The server reads requests through three shapes of transport, all dispatching
+through `serveRequest`:
+
+- **Connections** (`tcp`, `tcp+tls`, `rtuovertcp`, `asciiovertcp`): the accept
+  loop, admission and `serveConn` are shared; only the reader differs, an
+  `internal/transport.ServerStream` (`TCP` for MBAP, `RTUStream`,
+  `ASCIIStream`). A reader goroutine per connection frames requests ahead of
+  the serving loop (pipelining).
+- **Serial lines** (`rtu`, `ascii`): one goroutine per run reads, serves and
+  answers each request in turn (`serveLine`, over `RTU` or `ASCIILine`).
+- **Datagrams** (`udp`, `rtuoverudp`): one goroutine reads the socket and runs
+  no application code; it parses each datagram (`ParseMBAPDatagram`,
+  `ParseRTUDatagram`) and hands it to a queue of 16 served by 16 worker
+  goroutines. A full queue drops the request. Answers are written under one
+  mutex, each with its own deadline.
+
+Serial framings (every scheme but `tcp`, `tcp+tls` and `udp`) answer no
+broadcast; the decision is made after `serveRequest`, so the handler and the
+reports see the request.
 
 ### Locking model
 
@@ -107,7 +131,8 @@ sockets after, the TLS ones concurrently, within its context; `CloseConnection` 
 after unlocking). Each
 `Start` creates a `serverRun` (stop context, listener, WaitGroup) that the accept loop,
 the connection goroutines and the goroutines that deliver the accept loop's events of
-that cycle are counted in; `Shutdown` waits for that WaitGroup, which is why it cannot
+that cycle are counted in (and the goroutine of a serial line, the reader and
+the workers of a datagram server); `Shutdown` waits for that WaitGroup, which is why it cannot
 be waited for from a handler or a hook. The accept loop runs no application code
 (since v1.27.0): it gives a connection its slot and its goroutine, which asks
 `AllowClient`, and hands the reports of its refusals and failed `Accept` calls to
