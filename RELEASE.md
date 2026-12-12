@@ -1,5 +1,22 @@
 # go-modbus Releases
 
+## v1.33.3
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.2
+
+No library code changes.
+
+### Changed
+
+- `modbus-cli` is built on go-modbus v1.33.2 (was v1.24.0) (RELEASE.md, v1.25.0..v1.33.2). The CLI is a client that sets only the URL, the serial line settings and `Timeout`, with no `RetryPolicy`, `Dialer`, TLS hooks or server, so of the behaviour changes in these releases one reaches it: a `--timeout` above 10 minutes (`MaxTimeout`, since v1.32.0) is refused with exit code 2 (usage) and the message `Timeout: must not exceed MaxTimeout (10m0s)`, where it used to be accepted. Up to v1.33.2 it had been built on v1.24.0 because the nested module requires a published go-modbus.
+
+### Tests
+
+- `cmd/modbus-cli` `TestCLI_ArgumentErrors/timeout_above_cap`: `--timeout 11m` exits 2. Built on go-modbus v1.24.0 it fails: the CLI tried to connect and exited 4.
+
+---
+
 ## v1.33.2
 
 **Date:** 2026-12-12

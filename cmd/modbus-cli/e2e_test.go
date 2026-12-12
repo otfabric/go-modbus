@@ -236,6 +236,8 @@ func TestCLI_ArgumentErrors(t *testing.T) {
 		{"stop bits", []string{"--target", target, "--stop-bits", "3", "rc:0"}, "stop bits 3 out of range", ExitUsage},
 		{"timeout syntax", []string{"--target", target, "--timeout", "soon", "rc:0"}, "failed to parse timeout", ExitUsage},
 		{"timeout zero", []string{"--target", target, "--timeout", "0s", "rc:0"}, "must be greater than 0", ExitUsage},
+		// go-modbus v1.32.0 caps Config.Timeout at MaxTimeout (10 min).
+		{"timeout above cap", []string{"--target", target, "--timeout", "11m", "rc:0"}, "must not exceed MaxTimeout", ExitUsage},
 		{"timeout negative", []string{"--target", target, "--timeout", "-1s", "rc:0"}, "must be greater than 0", ExitUsage},
 		{"unit id", []string{"--target", target, "--unit-id", "256", "rc:0"}, "unit ID 256 out of range", ExitUsage},
 		{"endianness", []string{"--target", target, "--endianness", "middle", "rc:0"}, "unknown endianness", ExitUsage},

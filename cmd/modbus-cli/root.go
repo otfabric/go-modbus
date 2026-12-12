@@ -61,7 +61,7 @@ Operations are given as trailing arguments using a colon-separated DSL.
 	f.UintVar(&opts.dataBits, "data-bits", 0, "data bits per character: 0 (auto: 8 for rtu, 7 for ascii), 5-8")
 	f.StringVar(&opts.parity, "parity", "none", "parity bit: none, even, odd (rtu, ascii)")
 	f.UintVar(&opts.stopBits, "stop-bits", 0, "stop bits: 0 (auto), 1, 2 (rtu, ascii)")
-	f.StringVar(&opts.timeout, "timeout", "3s", "request timeout (e.g. 3s, 500ms)")
+	f.StringVar(&opts.timeout, "timeout", "3s", "request timeout (e.g. 3s, 500ms; at most 10m)")
 	f.StringVar(&opts.endianness, "endianness", "big", "register endianness: big, little")
 	f.StringVar(&opts.wordOrder, "word-order", "highfirst", "word order: highfirst|hf, lowfirst|lf")
 	f.UintVar(&opts.unitID, "unit-id", 1, "unit/slave ID (0-255)")
