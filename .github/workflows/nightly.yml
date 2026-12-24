@@ -29,10 +29,16 @@ env:
   GOPRIVATE: github.com/otfabric/*
 
 jobs:
+  # Two jobs of seven targets: all fourteen at 5 minutes each take 70 minutes,
+  # more than the time limit of one job.
   fuzz:
-    name: Fuzz
+    name: Fuzz (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [library, transport]
     steps:
       - uses: actions/checkout@v7
       # Go 1.26 up to 1.26.11 can report "context deadline exceeded" as a
@@ -51,11 +57,11 @@ jobs:
         env:
           TOKEN: ${{ secrets.OTFABRIC_READ_TOKEN }}
         run: git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
-      - run: make fuzz FUZZTIME=${{ inputs.fuzz-time || '5m' }}
+      - run: make fuzz-${{ matrix.part }} FUZZTIME=${{ inputs.fuzz-time || '5m' }}
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-corpus-nightly
+          name: fuzz-corpus-nightly-${{ matrix.part }}
           path: "**/testdata/fuzz/"
 
   soak:
