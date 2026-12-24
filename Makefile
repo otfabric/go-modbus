@@ -2,7 +2,7 @@
 # This will output the help for each task
 # thanks to https://marmelab.com/blog/2016/02/29/auto-documented-makefile.html
 
-.PHONY: help all build build-cmd build-examples fmt fmt-check lint lint-ci vet vuln test coverage cover fuzz bench soak stress-load check clean interop test-interop coverage-check cross e2e coverage-pkg-check docs-check
+.PHONY: help all build build-cmd build-examples fmt fmt-check lint lint-ci vet vuln test coverage cover fuzz fuzz-library fuzz-transport bench soak stress-load check clean interop test-interop coverage-check cross e2e coverage-pkg-check docs-check
 help: ## This help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
@@ -135,14 +135,22 @@ COVER_MIN := 95
 # Per-package floor (TEST-012): what the weakest package measures now, rounded down.
 COVER_PKG_MIN := 90
 FUZZTIME ?= 30s
-fuzz: ## Run back-to-back fuzz targets for FUZZTIME each (default 30s)
-	@echo "Fuzzing (FUZZTIME=$(FUZZTIME))"
+fuzz: fuzz-library fuzz-transport ## Run back-to-back fuzz targets for FUZZTIME each (default 30s)
+
+# The two halves of fuzz: nightly.yml runs them as two jobs at 5 minutes per
+# target. Keep them about as long: a job has room for 10 targets.
+fuzz-library: ## Run the fuzz targets outside internal/transport
+	@echo "Fuzzing the library (FUZZTIME=$(FUZZTIME))"
 	@go test -run='^$$' -fuzz='^FuzzServerRequest$$' -fuzztime=$(FUZZTIME) .
 	@go test -run='^$$' -fuzz='^FuzzClientResponseParse$$' -fuzztime=$(FUZZTIME) .
 	@go test -run='^$$' -fuzz='^FuzzClientResponseDecode$$' -fuzztime=$(FUZZTIME) .
 	@go test -run='^$$' -fuzz='^FuzzServerFunctions$$' -fuzztime=$(FUZZTIME) .
 	@go test -run='^$$' -fuzz='^FuzzCompile$$' -fuzztime=$(FUZZTIME) ./batch
 	@go test -run='^$$' -fuzz='^FuzzHostileRuntimeDecode$$' -fuzztime=$(FUZZTIME) ./codec
+	@go test -run='^$$' -fuzz='^FuzzHostileDiscover$$' -fuzztime=$(FUZZTIME) ./sunspec
+
+fuzz-transport: ## Run the fuzz targets of internal/transport
+	@echo "Fuzzing internal/transport (FUZZTIME=$(FUZZTIME))"
 	@go test -run='^$$' -fuzz='^FuzzHostileTCPResponse$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileRTUResponse$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileRTURequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
@@ -150,7 +158,6 @@ fuzz: ## Run back-to-back fuzz targets for FUZZTIME each (default 30s)
 	@go test -run='^$$' -fuzz='^FuzzHostileRTUStreamRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileASCIIRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
 	@go test -run='^$$' -fuzz='^FuzzHostileDatagramRequest$$' -fuzztime=$(FUZZTIME) ./internal/transport
-	@go test -run='^$$' -fuzz='^FuzzHostileDiscover$$' -fuzztime=$(FUZZTIME) ./sunspec
 
 # Duration the chaos and the stress tests each keep looping in soak mode. Override with
 # SOAKTIME=... (e.g. SOAKTIME=30m). A failing chaos run logs its seed; replay it with
