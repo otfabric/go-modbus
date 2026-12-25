@@ -10,6 +10,8 @@
 
 **go-modbus is a production-ready Modbus client and server library for Go.** It supports Modbus TCP, Modbus RTU and Modbus ASCII (RS-232/RS-485), Modbus over TLS (MBAPS), UDP, RTU-over-TCP, RTU-over-UDP and ASCII-over-TCP, in pure Go with no CGO.
 
+New to Modbus? Start with [PROTOCOL.md](PROTOCOL.md).
+
 Use it to talk to PLCs, energy meters, solar inverters (SunSpec), sensors and other industrial devices from SCADA, industrial IoT (IIoT), energy-management and automation software, or to simulate Modbus devices for testing.
 
 Beyond basic register reads and writes, go-modbus adds what production systems need: typed register codecs with explicit byte/word order, connection pooling, automatic retries, `context.Context` cancellation, structured logging, metrics hooks and a CLI.
