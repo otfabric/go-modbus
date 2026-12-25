@@ -352,7 +352,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 		}
 		attemptStart := time.Now()
 		res, used, closeUsed, err := e.executeOnce(ctx, req, pool, attempt)
-		abandoned := e.endAttempt()
+		lost, inDrain := e.endAttempt()
 		if held {
 			e.releaseTurn()
 			held = false
@@ -387,8 +387,11 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			// Closing a connection takes a moment, and a TLS one tells the peer first:
 			// a response can still arrive once Close has begun. An attempt the
 			// drain counted abandoned fails too, also when it ended before
-			// Close closed its connection.
-			if abandoned || e.isClosed() {
+			// Close closed its connection, and so does one whose callbacks
+			// (Config.Attempts, Config.Defer) closed the client after it
+			// ended. One that ended while Close drained, which Drain counted
+			// finished, succeeds however late it gets here.
+			if lost || (!inDrain && e.isClosed()) {
 				return nil, protocol.ErrClientNotOpen
 			}
 			return res, nil
@@ -546,17 +549,24 @@ func (e *Engine) beginAttempt() bool {
 }
 
 // endAttempt counts an attempt that ended, and tells Drain when it was the
-// last. It reports whether a Drain had counted the attempt abandoned.
-func (e *Engine) endAttempt() (abandoned bool) {
+// last. It reports whether the attempt is lost: a Drain had counted it
+// abandoned, or Close had already closed the engine when it ended (its
+// response arrived as Close tore the connections down). It also reports
+// whether it ended while Close drained: Drain then counts it finished, and
+// once the last attempt has ended Close goes on and closes the engine, which
+// such an attempt must not take for a Close after its end. Both are read
+// under the lock that ends the attempt.
+func (e *Engine) endAttempt() (lost, inDrain bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	abandoned = e.abandonedAt
+	lost = e.abandonedAt || e.closed
+	inDrain = e.draining
 	e.inflight--
 	if e.draining && e.inflight == 0 && !e.drainedClosed {
 		e.drainedClosed = true
 		close(e.drained)
 	}
-	return abandoned
+	return lost, inDrain
 }
 
 // Drain begins Close gracefully: no attempt starts any more, the requests

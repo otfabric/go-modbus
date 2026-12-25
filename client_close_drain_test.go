@@ -29,10 +29,20 @@ func TestClientC4_CloseLetsRequestsInFlightFinish(t *testing.T) {
 	for _, maxConns := range []int{1, 2} {
 		t.Run(map[int]string{1: "single", 2: "pool"}[maxConns], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				// Closed once every request in flight has reached its
+				// device: one only would leave the other still waiting for
+				// its connection of the pool when Close begins.
 				entered := make(chan struct{})
-				var once sync.Once
+				var (
+					mu      sync.Mutex
+					arrived int
+				)
 				d := &isoDialer{stale: func(_, _ int) bool {
-					once.Do(func() { close(entered) })
+					mu.Lock()
+					if arrived++; arrived == maxConns {
+						close(entered)
+					}
+					mu.Unlock()
 					time.Sleep(answerAfter)
 					return false
 				}}
