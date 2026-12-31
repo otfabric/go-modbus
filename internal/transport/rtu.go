@@ -112,6 +112,9 @@ type RTU struct {
 	// OnDropped, when set (server use), is told of each request frame
 	// ReadRequest dropped.
 	OnDropped DroppedFunc
+	// BroadcastDelay, when set (client use), makes a write to unit id 0 a
+	// broadcast: no answer is read, and the line stays quiet that long.
+	BroadcastDelay time.Duration
 }
 
 // NewRTU returns a new RTU transport.
@@ -237,6 +240,15 @@ func (rt *RTU) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Respo
 		return nil, err
 	}
 	rt.lastActivity = ts.Add(time.Duration(len(frame)) * rt.t1)
+	if rt.BroadcastDelay > 0 {
+		if res := broadcastAnswer(req); res != nil {
+			if err := turnaround(ctx, rt.lastActivity, rt.BroadcastDelay); err != nil {
+				return nil, err
+			}
+			rt.drain = false
+			return res, nil
+		}
+	}
 	postTxGap := time.Until(rt.lastActivity.Add(rt.t35))
 	if postTxGap > 0 {
 		if err := sleepCtx(ctx, postTxGap); err != nil {

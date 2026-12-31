@@ -1527,6 +1527,17 @@ type Config struct {
 	// the BSDs the driver supports it on; elsewhere the open fails with
 	// serial.ErrUnsupportedPlatform. Since v1.34.0.
 	SerialRS485 serial.RS485Config
+	// BroadcastDelay, when set, makes unit id 0 the broadcast address of the
+	// serial line (rtu and ascii only; MODBUS over Serial Line V1.02, 2.1 and
+	// 2.2): a write to unit 0 (function codes 05, 06, 0F, 10, 15 and 16 hex)
+	// is sent once, no answer is awaited since no slave sends one, and the
+	// line then stays quiet for BroadcastDelay, the turnaround delay in which
+	// the slaves process it (2.4.1: typically 100 to 200 ms). The write then
+	// succeeds: it was sent, and nothing says that a slave took it. Zero (the
+	// default) gives unit 0 no meaning: such a write waits for an answer. A
+	// negative value, one above MaxTimeout, or one set on another transport
+	// is a configuration error. Since v1.36.0.
+	BroadcastDelay time.Duration
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -3963,6 +3974,9 @@ type TransportConfig struct {
 	// name (rtu and ascii only). Since v1.34.0.
 	SerialFlowControl serial.FlowControl
 	SerialRS485       serial.RS485Config
+	// BroadcastDelay: see Config.BroadcastDelay (rtu and ascii only). Since
+	// v1.36.0.
+	BroadcastDelay time.Duration
 }
 ```
 

@@ -41,6 +41,9 @@ type ASCII struct {
 	// OnAnomaly, when set (client use), receives the bytes discarded before a
 	// request (AnomalyDiscarded).
 	OnAnomaly AnomalyFunc
+	// BroadcastDelay, when set (client use), makes a write to unit id 0 a
+	// broadcast: no answer is read, and the line stays quiet that long.
+	BroadcastDelay time.Duration
 }
 
 // asciiDrainWindow is how long the link is read and discarded, at least,
@@ -127,6 +130,15 @@ func (at *ASCII) ExecuteRequest(ctx context.Context, req *adu.Request) (*adu.Res
 	at.drain = true
 	if err := writeFull(at.Link, frame); err != nil {
 		return nil, err
+	}
+	if at.BroadcastDelay > 0 {
+		if res := broadcastAnswer(req); res != nil {
+			if err := turnaround(ctx, time.Now(), at.BroadcastDelay); err != nil {
+				return nil, err
+			}
+			at.drain = false
+			return res, nil
+		}
 	}
 
 	unitID, fc, payload, err := at.readFrame(ctx, deadline)
