@@ -830,7 +830,7 @@ func TestSerialServerLineFaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := &serverRun{wg: &runGroup{}}
+	run := &serverRun{wg: &runGroup{}, failed: make(chan struct{})}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	defer run.cancel(nil)
 	line := &fakeLine{
@@ -874,7 +874,7 @@ func TestSerialServerLineReadAfterStop(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			run := &serverRun{wg: &runGroup{}}
+			run := &serverRun{wg: &runGroup{}, failed: make(chan struct{})}
 			run.ctx, run.cancel = context.WithCancelCause(context.Background())
 			defer run.cancel(nil)
 			share := run.wg.newShare()

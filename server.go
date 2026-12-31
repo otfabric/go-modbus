@@ -755,6 +755,10 @@ type serverRun struct {
 	// abandoned is set when a Shutdown of this cycle returned because its
 	// context ended: what is still queued for the application is dropped.
 	abandoned atomic.Bool
+	// failed is closed once the serial line the run serves has failed, with
+	// failure the reason (see Server.Wait). Set in Start.
+	failed  chan struct{}
+	failure error
 }
 
 // runShare is one count of serverRun.wg: one connection (its goroutine and
@@ -1099,7 +1103,7 @@ func (ms *Server) Start() (err error) {
 		return
 	}
 
-	run := &serverRun{wg: &runGroup{}}
+	run := &serverRun{wg: &runGroup{}, failed: make(chan struct{})}
 	run.ctx, run.cancel = context.WithCancelCause(context.Background())
 	ms.stopCtx, ms.stopCancel = run.ctx, run.cancel
 
@@ -1534,6 +1538,33 @@ func (ms *Server) frameDropped(error) {
 // "Stopping the server from a handler").
 func (ms *Server) Stop() error {
 	return ms.Shutdown(context.Background())
+}
+
+// Wait blocks until the server no longer serves, and says why (since
+// v1.36.0): ErrServerStopped once Shutdown or Stop was called, or, on an rtu
+// or ascii server, an error matching ErrSerialLineFailed when its port failed
+// (a USB adapter was unplugged, say). A server whose line failed serves
+// nothing more, and does not open the port again by itself: Stop it, then
+// Start it once the port is back. Wait returns ctx.Err() when ctx ends first,
+// and ErrServerStopped at once when the server is not started. It covers the
+// Start before the call: a later Start needs a Wait of its own. Any number of
+// goroutines may wait.
+func (ms *Server) Wait(ctx context.Context) error {
+	ms.lock.Lock()
+	run := ms.run
+	started := ms.started
+	ms.lock.Unlock()
+	if run == nil || !started {
+		return ErrServerStopped
+	}
+	select {
+	case <-run.ctx.Done():
+		return ErrServerStopped
+	case <-run.failed:
+		return run.failure
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ValidateServerConfig checks the server configuration and handler for errors

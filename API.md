@@ -1729,6 +1729,7 @@ func (ms *Server) TLSHandshakesPastDeadline() int                   // since v1.
 func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64           // since v1.33.0
 func (ms *Server) AbandonedCloses() uint64                          // since v1.33.0
 func (ms *Server) FramesDropped() uint64                            // since v1.35.0
+func (ms *Server) Wait(ctx context.Context) error                  // since v1.36.0
 ```
 
 `NewServer` validates the configuration and handler (handler must be non-nil).
@@ -1761,6 +1762,13 @@ too long or cut short; on `udp` and `rtuoverudp` a datagram that is not one
 well-formed request and a request beyond the bounded queue; and with `UnitIDs`
 a frame for another unit (§ 3.1.1). Frames for other units are not logged: on
 a shared line they are ordinary traffic.
+`Wait(ctx)` (since v1.36.0) blocks until the server no longer serves and says
+why: `ErrServerStopped` after `Shutdown` or `Stop` (at once when the server is
+not started), or, on `rtu` and `ascii`, an error matching `ErrSerialLineFailed`
+that wraps the port's own when the serial port failed, as it does when a USB
+adapter is unplugged. A server whose line failed logs a warning, serves nothing
+more and does not open the port again by itself: `Stop` it, then `Start` it once
+the port is back.
 `TLSHandshakesPastDeadline` counts the TLS handshakes still running more than
 `TLSHandshakeTimeout` plus 100 ms after they began, which only the
 application's code (a verification callback of `ConfigureTLS`, the key of

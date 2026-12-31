@@ -236,6 +236,12 @@ var ErrNotAuthorized = errors.New("modbus: request not authorized")
 ErrNotAuthorized is matched by the error ServerMetrics.OnError receives for a request that ServerConfig.Authorizer refused, and by ServerConnectionEvent.Err for a connection ServerConfig.ConnectionAuthorizer refused (RejectNotAuthorized). The error also wraps the one the authorizer returned.
 
 ```go
+var ErrSerialLineFailed = errors.New("modbus: the server's serial line failed")
+```
+
+ErrSerialLineFailed is matched by the error Server.Wait returns when the serial port of an rtu or ascii server failed: the error wraps the port's own. Since v1.36.0.
+
+```go
 var ErrSerialPortNotOpen = errors.New("modbus: serial port not open")
 ```
 
@@ -3348,6 +3354,14 @@ func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64
 ```
 
 TLSHandshakesPastDeadlineTotal returns how many TLS handshakes have run past their deadline, as TLSHandshakesPastDeadline counts them, since NewServer, whether or not they have returned since. It never decreases. Since v1.33.0.
+
+#### func (Server) Wait
+
+```go
+func (ms *Server) Wait(ctx context.Context) error
+```
+
+Wait blocks until the server no longer serves, and says why (since v1.36.0): ErrServerStopped once Shutdown or Stop was called, or, on an rtu or ascii server, an error matching ErrSerialLineFailed when its port failed (a USB adapter was unplugged, say). A server whose line failed serves nothing more, and does not open the port again by itself: Stop it, then Start it once the port is back. Wait returns ctx.Err() when ctx ends first, and ErrServerStopped at once when the server is not started. It covers the Start before the call: a later Start needs a Wait of its own. Any number of goroutines may wait.
 
 ### type ServerConfig
 

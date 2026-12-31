@@ -4,11 +4,16 @@ package modbus
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
-	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
+
+// ErrSerialLineFailed is matched by the error Server.Wait returns when the
+// serial port of an rtu or ascii server failed: the error wraps the port's
+// own. Since v1.36.0.
+var ErrSerialLineFailed = errors.New("modbus: the server's serial line failed")
 
 // lineTransport is the framing of a serial line a server is a slave on:
 // inttrans.RTU (rtu://) or inttrans.ASCIILine (ascii://).
@@ -59,8 +64,10 @@ func (ms *Server) serveLineRequests(run *serverRun, share *runShare, lt lineTran
 	for {
 		req, _, err := lt.ReadRequest()
 		if err != nil {
-			if run.ctx.Err() == nil && !errors.Is(err, inttrans.ErrLinkClosed) {
-				ms.logger.Warningf("serial line %s: %v", ms.conf.URL, err)
+			if run.ctx.Err() == nil {
+				run.failure = fmt.Errorf("%w: %w", ErrSerialLineFailed, err)
+				close(run.failed)
+				ms.logger.Warningf("serial line %s is no longer served: %v", ms.conf.URL, err)
 			}
 			return
 		}
