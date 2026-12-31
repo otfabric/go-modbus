@@ -112,6 +112,17 @@ type Config struct {
 	// the BSDs the driver supports it on; elsewhere the open fails with
 	// serial.ErrUnsupportedPlatform. Since v1.34.0.
 	SerialRS485 serial.RS485Config
+	// BroadcastDelay, when set, makes unit id 0 the broadcast address of the
+	// serial line (rtu and ascii only; MODBUS over Serial Line V1.02, 2.1 and
+	// 2.2): a write to unit 0 (function codes 05, 06, 0F, 10, 15 and 16 hex)
+	// is sent once, no answer is awaited since no slave sends one, and the
+	// line then stays quiet for BroadcastDelay, the turnaround delay in which
+	// the slaves process it (2.4.1: typically 100 to 200 ms). The write then
+	// succeeds: it was sent, and nothing says that a slave took it. Zero (the
+	// default) gives unit 0 no meaning: such a write waits for an answer. A
+	// negative value, one above MaxTimeout, or one set on another transport
+	// is a configuration error. Since v1.36.0.
+	BroadcastDelay time.Duration
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -335,6 +346,9 @@ type TransportConfig struct {
 	// name (rtu and ascii only). Since v1.34.0.
 	SerialFlowControl serial.FlowControl
 	SerialRS485       serial.RS485Config
+	// BroadcastDelay: see Config.BroadcastDelay (rtu and ascii only). Since
+	// v1.36.0.
+	BroadcastDelay time.Duration
 }
 
 // ExecutionConfig groups execution and retry settings. Use with NewConfig
@@ -384,6 +398,7 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 		SerialUncheckedAddress: tc.SerialUncheckedAddress,
 		SerialFlowControl:      tc.SerialFlowControl,
 		SerialRS485:            tc.SerialRS485,
+		BroadcastDelay:         tc.BroadcastDelay,
 	}
 }
 
@@ -718,6 +733,14 @@ func New(conf Config) (mc *Client, err error) {
 
 	if err = checkSerialLine(mc.conf.SerialFlowControl, mc.conf.SerialRS485); err != nil {
 		return nil, err
+	}
+	if d := mc.conf.BroadcastDelay; d != 0 {
+		if d < 0 || d > MaxTimeout {
+			return nil, newConfigurationError("BroadcastDelay", fmt.Sprintf("%v is outside 0..%v", d, MaxTimeout))
+		}
+		if mc.transportType != modbusRTU && mc.transportType != modbusASCII {
+			return nil, newConfigurationError("BroadcastDelay", "requires the rtu or ascii scheme")
+		}
 	}
 
 	if len(mc.conf.AllowedFunctionCodes) > 0 {
@@ -1165,6 +1188,7 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 		rt := inttrans.NewRTU(
 			spw, mc.endpoint, mc.conf.Speed, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("rtu-transport(%s)", mc.endpoint), mc.conf.Logger))
+		rt.BroadcastDelay = mc.conf.BroadcastDelay
 		rt.OnAnomaly = mc.anomalyFunc(connIDFrom(ctx))
 		return rt, nil
 
@@ -1211,6 +1235,7 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 		at := inttrans.NewASCII(
 			spw, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("ascii-transport(%s)", mc.endpoint), mc.conf.Logger))
+		at.BroadcastDelay = mc.conf.BroadcastDelay
 		at.OnAnomaly = mc.anomalyFunc(connIDFrom(ctx))
 		return at, nil
 

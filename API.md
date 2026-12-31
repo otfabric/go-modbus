@@ -107,6 +107,11 @@ type Config struct {
     // "Serial line" below. Since v1.34.0.
     SerialRS485 serial.RS485Config
 
+    // BroadcastDelay makes unit id 0 the line's broadcast address (rtu and
+    // ascii only): a write to it awaits no answer. Default: off. See
+    // "Broadcasts" below. Since v1.36.0.
+    BroadcastDelay time.Duration
+
     // Timeout is the per-request I/O deadline. If 0, a sensible default is applied:
     // 300 ms for RTU, 1 s for all TCP/UDP modes. A context deadline that comes
     // earlier ends the request earlier; a later one does not extend it. On tcp and tcp+tls the connection a
@@ -198,7 +203,8 @@ type Config struct {
 ```text
 type TransportConfig struct {
     URL, Speed, DataBits, Parity, StopBits, DialTimeout, Dialer, TLSClientCert, TLSRootCAs,
-    SerialVerifySettings, SerialUncheckedAddress, SerialFlowControl, SerialRS485
+    SerialVerifySettings, SerialUncheckedAddress, SerialFlowControl, SerialRS485,
+    BroadcastDelay
 }
 
 type ExecutionConfig struct {
@@ -341,6 +347,20 @@ naming the field, before anything is opened:
 |---|---|---|---|
 | `SerialFlowControl` | `serial.Config.FlowControl` | `serial.FlowRTSCTS` (hardware, RTS and CTS), `serial.FlowXONXOFF` (software) or `serial.FlowDTRDSR` (Windows only; elsewhere the open fails with `serial.ErrUnsupportedPlatform`). Empty or `serial.FlowNone`: none | A value go-serial does not name; `serial.FlowRTSCTS` with `SerialRS485.Enabled`, as RS-485 drives RTS |
 | `SerialRS485` | `serial.Config.RS485` | With `Enabled`, the driver raises and drops RTS around each frame sent: `RtsHighDuringSend` and `RtsHighAfterSend` are RTS's level while and after a frame is sent, `DelayRtsBeforeSend` and `DelayRtsAfterSend` the time between RTS and the frame, `RxDuringTx` keeps the receiver on while sending. Linux and the BSDs whose driver supports it; elsewhere the open fails with `serial.ErrUnsupportedPlatform` | A delay below 0 or above `serial.MaxRS485Delay`, with `Enabled` |
+
+**Broadcasts** — with `Config.BroadcastDelay` set, on `rtu` and `ascii`, unit
+id 0 is the broadcast address of the serial line (MODBUS over Serial Line
+V1.02, 2.1 and 2.2; since v1.36.0). A write to it (`WriteCoil`, `WriteCoils`,
+`WriteRegister`, `WriteRegisters`, `MaskWriteRegister`, `WriteFileRecords`) is
+sent once, no answer is awaited, since no slave sends one, and the line stays
+quiet for `BroadcastDelay`, the turnaround delay in which the slaves process it
+(2.4.1: typically 100 to 200 ms). It then succeeds, which says that it was sent
+and not that a slave took it. A context that ends within the delay ends the
+write with the context's error, although it was sent. A read of unit 0 is no
+broadcast and waits for an answer. Without it (the default) unit 0 has no
+meaning of its own and a write to it waits for an answer too. Another scheme, a
+negative value and one above `MaxTimeout` are refused with a
+`*ConfigurationError`.
 
 ### 2.2 Lifecycle
 
