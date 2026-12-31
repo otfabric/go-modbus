@@ -1,5 +1,26 @@
 # go-modbus Releases
 
+## v1.36.0
+
+**Date:** 2026-12-31
+**Previous release:** v1.35.1
+
+Minor release: `Server.Wait` says when, and why, a server no longer serves, so that an application can open a serial line again after its port failed. Nothing changes on the wire.
+
+### Added
+
+- `Server.Wait(ctx)`: blocks until the server no longer serves. It returns `ErrServerStopped` after `Shutdown` or `Stop`, and on an `rtu://` or `ascii://` server an error matching the new `ErrSerialLineFailed`, wrapping the port's own, when the serial port failed (a USB adapter was unplugged, for one). Up to v1.35.x such a server ended silently and nothing told the application.
+
+### Changed
+
+- An `rtu://` or `ascii://` server whose serial port failed logs a warning, once per `Start`. Up to v1.35.x it logged nothing.
+
+### Tests
+
+- `server_wait_test.go`: `Wait` before `Start`, while serving, after the line failed, after `Stop` and across a second `Start`, on `rtu`, `ascii` and `tcp`.
+
+---
+
 ## v1.35.1
 
 **Date:** 2026-12-12
