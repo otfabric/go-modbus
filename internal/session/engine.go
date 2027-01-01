@@ -151,7 +151,9 @@ type Engine struct {
 	// flight, when it counts them: each of those fails with
 	// ErrClientNotOpen whatever its own outcome, so that the count Drain
 	// returned is exact (since v1.32.0).
-	abandonedAt   bool
+	abandonedAt bool
+	// fromCallback: the Close was called from a callback (CloseFromCallback).
+	fromCallback  bool
 	closing       chan struct{}
 	inflight      int
 	drained       chan struct{}
@@ -387,8 +389,10 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			// Closing a connection takes a moment, and a TLS one tells the peer first:
 			// a response can still arrive once Close has begun. An attempt the
 			// drain counted abandoned fails too, also when it ended before
-			// Close closed its connection.
-			if abandoned || e.isClosed() {
+			// Close closed its connection. One that ended before either
+			// keeps its response, whatever Close has done since, unless
+			// its own OnAttempt closed the client.
+			if abandoned || (obs != nil && e.closedInside()) {
 				return nil, protocol.ErrClientNotOpen
 			}
 			return res, nil
@@ -520,6 +524,22 @@ func (e *dialBoundError) Timeout() bool { return true }
 // Temporary reports true, as a timeout of package net does.
 func (e *dialBoundError) Temporary() bool { return true }
 
+// CloseFromCallback tells the engine, before Drain, that the Close which
+// begins was called from a callback of the library.
+func (e *Engine) CloseFromCallback() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.fromCallback = true
+}
+
+// closedInside reports whether a Close called from a callback has closed the
+// engine.
+func (e *Engine) closedInside() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed && e.fromCallback
+}
+
 func (e *Engine) isClosed() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -546,11 +566,15 @@ func (e *Engine) beginAttempt() bool {
 }
 
 // endAttempt counts an attempt that ended, and tells Drain when it was the
-// last. It reports whether a Drain had counted the attempt abandoned.
+// last. It reports whether Close had given the attempt up by then: a Drain had
+// counted it abandoned, or the engine was closed. This is decided here, under
+// the lock that ends the drain, and not later: once the last attempt has
+// ended Close goes on, and may have closed the engine before the request of
+// that attempt returns.
 func (e *Engine) endAttempt() (abandoned bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	abandoned = e.abandonedAt
+	abandoned = e.abandonedAt || e.closed
 	e.inflight--
 	if e.draining && e.inflight == 0 && !e.drainedClosed {
 		e.drainedClosed = true

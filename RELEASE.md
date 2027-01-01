@@ -1,5 +1,22 @@
 # go-modbus Releases
 
+## v1.35.2
+
+**Date:** 2027-01-01
+**Previous release:** v1.35.1
+
+Patch release: a request that finished while `Client.Close` was draining keeps its response, and debug log entries that nobody receives are no longer formatted. Exported API, wire format and the entries that are written are unchanged.
+
+### Fixed
+
+- A request whose response had arrived within the drain of `Client.Close` could fail with `ErrClientNotOpen` when `Close` went on before the request had returned. It now returns its response, as the documentation of `Close` says since v1.31.0. A write reported as failed this way had been carried out by the device. A request whose own `AttemptMetrics.OnAttempt` calls `Close` reports `ErrClientNotOpen` as before. Requests that the drain abandoned still fail with `ErrClientNotOpen` and are counted in `ClientInfo.AbandonedRequests`.
+
+### Changed
+
+- Without a `Logger` (the default), and with a `NewSlogLogger` or `NewSlogFieldLogger` whose `slog.Handler` is not enabled for debug, the debug entry of each frame is not formatted. A client request of 125 registers makes 15 allocations instead of 23 without a logger, and 29 instead of 39 with `NewSlogLogger` at info (`BenchmarkClientLogging`, tcp, 2027-01-01, Apple M1, go1.27.5); no gain in processor time is claimed, as it was within the spread of the measurement. The handler's `Enabled` is asked once more for each debug entry, at the point where the logger was called already, so a level that changes at run time takes effect as before. A `Logger` of the application's own still receives every debug entry.
+
+---
+
 ## v1.35.1
 
 **Date:** 2026-12-12

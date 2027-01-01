@@ -30,7 +30,7 @@ Built-in constructors: `NewStdLogger`, `NewSlogLogger`, `NewSlogFieldLogger`,
 
 ### Debug frame payloads
 
-When a logger is set and debug is enabled, the transport may log raw TX/RX frames.
+When a logger is set and debug is enabled, the transport may log raw TX/RX frames. Without a logger, or with a `NewSlogLogger` or `NewSlogFieldLogger` whose handler is not enabled for debug, these entries are not formatted. A `Logger` of your own receives every debug entry, and formats or drops it itself.
 Useful for troubleshooting; high volume and potentially sensitive (register/coil
 values). Prefer short diagnostic windows in production.
 
