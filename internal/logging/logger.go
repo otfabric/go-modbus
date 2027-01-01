@@ -191,6 +191,7 @@ type PrefixedLogger struct {
 	prefix string
 	inner  Logger
 	field  FieldLogger // non-nil when inner implements FieldLogger
+	silent bool        // inner is a no-op logger of this package
 }
 
 // NewPrefixedLogger creates a prefixing logger. If l is nil, a no-op logger is
@@ -205,6 +206,10 @@ func NewPrefixedLogger(prefix string, l Logger) *PrefixedLogger {
 		l = NopLogger()
 	}
 	pl := &PrefixedLogger{prefix: prefix, inner: l}
+	switch l.(type) {
+	case *nopLogger, *nopFieldLogger:
+		pl.silent = true
+	}
 	if fl, ok := l.(FieldLogger); ok {
 		pl.field = pl.with(fl)
 	}
@@ -239,6 +244,9 @@ func (l *PrefixedLogger) loggerFailed(method string, r any) {
 }
 
 func (l *PrefixedLogger) Debug(msg string) {
+	if l.silent {
+		return
+	}
 	if l.field != nil {
 		defer l.rescue("DebugKV")
 		appframe.Call(func() { l.field.DebugKV(msg) })
@@ -248,14 +256,44 @@ func (l *PrefixedLogger) Debug(msg string) {
 	appframe.Call(func() { l.inner.Debugf("%s [debug]: %s", l.prefix, msg) })
 }
 
+// Debugf is called for every frame: an entry that is not written is not
+// formatted either.
 func (l *PrefixedLogger) Debugf(format string, args ...any) {
+	if l.silent {
+		return
+	}
 	if l.field != nil {
 		defer l.rescue("DebugKV")
-		appframe.Call(func() { l.field.DebugKV(fmt.Sprintf(format, args...)) })
+		appframe.Call(func() {
+			if takesDebug(l.field) {
+				l.field.DebugKV(fmt.Sprintf(format, args...))
+			}
+		})
 		return
 	}
 	defer l.rescue("Debugf")
-	appframe.Call(func() { l.inner.Debugf("%s [debug]: "+format, logPrepend(l.prefix, args)...) })
+	appframe.Call(func() {
+		if takesDebug(l.inner) {
+			l.inner.Debugf("%s [debug]: "+format, logPrepend(l.prefix, args)...)
+		}
+	})
+}
+
+// takesDebug reports whether l writes debug entries now. Only the slog
+// loggers of this package can tell; any other is taken to. It asks the
+// slog.Handler, which is the application's code: it is called where l itself
+// is, guarded and through appframe.Call, never where an entry is only
+// recorded (see deferred.Logger). The level may change at any time, so the
+// answer is not kept.
+func takesDebug(l Logger) bool {
+	switch sl := l.(type) {
+	case *slogLogger:
+		return sl.sl.Enabled(context.Background(), slog.LevelDebug)
+	case *slogFieldLogger:
+		return sl.sl.Enabled(context.Background(), slog.LevelDebug)
+	default:
+		return true
+	}
 }
 
 func (l *PrefixedLogger) Info(msg string) {

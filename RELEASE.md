@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.35.2
+
+**Date:** 2027-01-01
+**Previous release:** v1.35.1
+
+Patch release: debug log entries that nobody receives are no longer formatted. Exported API, wire format and the entries that are written are unchanged.
+
+### Changed
+
+- Without a `Logger` (the default), and with a `NewSlogLogger` or `NewSlogFieldLogger` whose `slog.Handler` is not enabled for debug, the debug entry of each frame is not formatted. A client request of 125 registers makes 15 allocations instead of 23 without a logger, and 29 instead of 39 with `NewSlogLogger` at info (`BenchmarkClientLogging`, tcp, 2027-01-01, Apple M1, go1.27.5); no gain in processor time is claimed, as it was within the spread of the measurement. The handler's `Enabled` is asked once more for each debug entry, at the point where the logger was called already, so a level that changes at run time takes effect as before. A `Logger` of the application's own still receives every debug entry.
+
+---
+
 ## v1.35.1
 
 **Date:** 2026-12-12
