@@ -345,8 +345,14 @@ func (rt *RTU) readRequestFrame(buf []byte) (int, error) {
 
 // readUntilSilence reads a frame of a length it does not know until the line
 // is silent for t3.5.
+//
+// As in readVariableLengthResponse, a read whose deadline passed before it ran
+// reports a timeout even when bytes are waiting. A timeout is therefore taken
+// for the silence only when the frame read so far is whole (its CRC matches)
+// or a second read, with a fresh deadline, times out too.
 func (rt *RTU) readUntilSilence(buf []byte, have int) (int, error) {
 	silence := max(rt.t35, 20*time.Millisecond)
+	quiet := false
 	for have < len(buf) {
 		if err := rt.Link.SetDeadline(time.Now().Add(silence)); err != nil {
 			return have, err
@@ -357,8 +363,13 @@ func (rt *RTU) readUntilSilence(buf []byte, have int) (int, error) {
 		}
 		have += n
 		if err != nil {
+			if os.IsTimeout(err) && !quiet && (have < 4 || !adu.ValidateRTUCRC(buf[:have])) {
+				quiet = true
+				continue
+			}
 			break
 		}
+		quiet = false
 	}
 	if have < 4 {
 		return have, protocol.ErrShortFrame
