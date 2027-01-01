@@ -81,6 +81,42 @@ func TestClientC4_CloseLetsRequestsInFlightFinish(t *testing.T) {
 	}
 }
 
+// A request that got its response before Close closed the client keeps it,
+// also when Close ends before the request has returned: here the whole of
+// Close runs between the two, on another goroutine while OnAttempt waits. (A
+// Close that OnAttempt calls itself is TestClientL10_CallbackCallsClose.) Up to v1.35.1 such a request
+// failed with ErrClientNotOpen, though its exchange was complete and it was
+// not counted as abandoned.
+func TestClientC4_CloseKeepsTheOutcomeOfAFinishedRequest(t *testing.T) {
+	for _, maxConns := range []int{1, 2} {
+		t.Run(map[int]string{1: "single", 2: "pool"}[maxConns], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var c *Client
+				attempts := 0
+				m := &isoMetrics{attempt: func(_ int, err error) {
+					attempts++
+					if err != nil {
+						t.Errorf("attempt: %v", err)
+					}
+					if err := <-isoGo(c.Close); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				}}
+				c = isoClient(t, Config{Dialer: (&isoDialer{}).Dial, MaxConns: maxConns, Metrics: m})
+				if _, err := isoRead(c); err != nil {
+					t.Errorf("finished request: %v, want its response", err)
+				}
+				if n := c.Info().AbandonedRequests; n != 0 || attempts != 1 {
+					t.Errorf("AbandonedRequests = %d after %d attempts, want 0 after 1", n, attempts)
+				}
+				if _, err := isoRead(c); !errors.Is(err, ErrClientNotOpen) {
+					t.Errorf("request after Close: %v, want ErrClientNotOpen", err)
+				}
+			})
+		})
+	}
+}
+
 // readHoldConn is a connection whose Read blocks until release is closed,
 // whatever its deadline: the application's code that does not end.
 type readHoldConn struct {

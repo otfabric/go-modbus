@@ -5,7 +5,11 @@
 **Date:** 2027-01-01
 **Previous release:** v1.35.1
 
-Patch release: debug log entries that nobody receives are no longer formatted. Exported API, wire format and the entries that are written are unchanged.
+Patch release: a request that finished while `Client.Close` was draining keeps its response, and debug log entries that nobody receives are no longer formatted. Exported API, wire format and the entries that are written are unchanged.
+
+### Fixed
+
+- A request whose response had arrived within the drain of `Client.Close` could fail with `ErrClientNotOpen` when `Close` went on before the request had returned. It now returns its response, as the documentation of `Close` says since v1.31.0. A write reported as failed this way had been carried out by the device. A request whose own `AttemptMetrics.OnAttempt` calls `Close` reports `ErrClientNotOpen` as before. Requests that the drain abandoned still fail with `ErrClientNotOpen` and are counted in `ClientInfo.AbandonedRequests`.
 
 ### Changed
 

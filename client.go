@@ -1320,6 +1320,9 @@ func (mc *Client) Close() error {
 	mc.state.closing = closing
 	mc.lock.Unlock()
 
+	if inside {
+		eng.CloseFromCallback()
+	}
 	// A graceful drain first: Modbus has no release service, so the
 	// attempts in flight finish, within Config.Timeout, or are abandoned
 	// when the connections are closed under them, and counted. The
