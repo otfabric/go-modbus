@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.35.4
+
+**Date:** 2027-01-02
+**Previous release:** v1.35.3
+
+Patch release: an `rtu://` server on a loaded host no longer drops valid requests whose end is the line's silence. Exported API and wire format are unchanged.
+
+### Fixed
+
+- **`rtu://` server:** a request whose length the frame does not say (Return Query Data, FC08 sub-function 00 00, and function codes the library does not know) could be dropped when the server's goroutine was held up for more than 20 ms while it read the frame: the read reported a timeout although the rest of the frame was waiting, and the server took that for the line's silence. The client then timed out. A timeout now ends the request only when its CRC matches or a second read times out too, as the client has read such responses already. A complete request is answered as soon as before; a frame that was cut short is dropped 20 ms later. The `rtu://` server has had this since v1.34.0, its first release. The other server schemes do not use the silence.
+
+---
+
 ## v1.35.3
 
 **Date:** 2027-01-01

@@ -111,6 +111,8 @@ Fuzz targets: `FuzzServerRequest`, `FuzzClientResponseParse`, `FuzzClientRespons
 
 Allocation is tested apart from fuzzing: `TestResponseReaders_AllocationBudget` feeds each framer the largest length its field can declare (MBAP length `0xFFFF`, RTU byte count 255, FIFO byte count `0xFFFF`, a 64 KiB ASCII line) and bounds the allocations and the bytes allocated per request.
 
+The `rtu` server's reader ends a request whose length the frame does not say at the line's silence. `TestRTUReadRequest_LateReaderKeepsTheFrame` (`internal/transport/rtu_request_late_test.go`, since v1.35.4, under `testing/synctest`) holds the reader up past that silence while the rest of the frame waits: the request is returned whole (fails on v1.35.3, which dropped it), and one read on time is returned as soon as before. `TestRTUReadRequest_CutFrameEndsAtTheSilence` bounds the wait for a frame cut short.
+
 The server's request readers of v1.35.0 have one target each: `FuzzHostileRTUStreamRequest` (the `rtuovertcp` reader: every request it returns is the next part of the input with a matching CRC, it stops at the first frame it cannot frame, never reads past the input), `FuzzHostileASCIIRequest` (the `asciiovertcp` and `ascii` readers: every request has a matching LRC and is in the input, and both return the same requests) and `FuzzHostileDatagramRequest` (the `udp` and `rtuoverudp` parsers: a request parses to exactly its datagram or is refused). Their seed corpora are in `internal/transport/testdata/fuzz/<target>/`.
 
 A failing input is written to `testdata/fuzz/<target>/`. Commit that file with the fix: `go test` replays it from then on.
