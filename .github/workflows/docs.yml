@@ -14,7 +14,7 @@ permissions:
 jobs:
   docs:
     name: Docs (library)
-    uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/docs-check.yml@v4.0.0
     with:
       docsync-version: v0.4.0
       policy-version: v1.12.0
@@ -22,7 +22,7 @@ jobs:
 
   docs-cli:
     name: Docs (cmd/modbus-cli)
-    uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/docs-check.yml@v4.0.0
     with:
       module-dir: cmd/modbus-cli
       docsync-version: v0.4.0
