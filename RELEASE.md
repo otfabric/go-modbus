@@ -1,5 +1,18 @@
 # go-modbus Releases
 
+## v1.35.5
+
+**Date:** 2027-01-02
+**Previous release:** v1.35.4
+
+Patch release of the `modbus-cli` binaries: the nested module `cmd/modbus-cli` is built on go-modbus v1.35.4. The library is unchanged.
+
+### Changed
+
+- `modbus-cli` is built on go-modbus v1.35.4 (was v1.35.2) (RELEASE.md, v1.35.3..v1.35.4). v1.35.4 changes only the `rtu://` server, and the CLI is a client, so it behaves as before.
+
+---
+
 ## v1.35.4
 
 **Date:** 2027-01-02
