@@ -238,6 +238,14 @@ func TestAbandonedGaugesHaveTotals(t *testing.T) {
 	})
 }
 
+// bubbleGoroutines counts the goroutines of testing/synctest bubbles that have
+// not ended. runtime.NumGoroutine counts those of the whole process, and for a
+// moment one that has ended already, also after synctest.Wait.
+func bubbleGoroutines() int {
+	buf := make([]byte, 1<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), ", synctest bubble ")
+}
+
 // ClientConnectionMetrics is called on one lane of the client's, across Open
 // and Close: an observer that blocks is called once at a time, however many
 // times the client is opened and closed, and leaves one goroutine, not one
@@ -283,7 +291,7 @@ func TestClientC6_ConnObserverLaneAcrossOpenAndClose(t *testing.T) {
 			if info := c.Info(); info.AbandonedDeliveries != 1 || info.AbandonedDeliveriesTotal != 1 {
 				t.Errorf("after Close %d: AbandonedDeliveries %d, AbandonedDeliveriesTotal %d, want 1, 1 (the observer's one call)", i, info.AbandonedDeliveries, info.AbandonedDeliveriesTotal)
 			}
-			goroutines = append(goroutines, runtime.NumGoroutine())
+			goroutines = append(goroutines, bubbleGoroutines())
 		}
 		if n := most.Load(); n != 1 {
 			t.Errorf("ClientConnectionMetrics ran %d calls at once over %d Open/Close cycles, want one at a time", n, cycles)
